@@ -1,0 +1,42 @@
+name: Document CI
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+concurrency:
+  group: document-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  documents:
+    name: Document checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
+          filter: blob:none
+          persist-credentials: false
+      - name: Select and run document checks
+        run: python3 eng/ci/run.py --install-dependencies
+  verification:
+    # The required PR context must never be satisfied by a push run.
+    name: ${{ github.event_name == 'pull_request' && 'CI / Verification' || 'Branch verification' }}
+    needs: documents
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout: eng/ci
+      - name: Verify document check completion
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 eng/ci/verification.py

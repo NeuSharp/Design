@@ -1,0 +1,249 @@
+# Cloudflare D1 and Durable Object SQLite
+
+Run the C# query engine in the Worker. The Worker binding executes the SQL in D1 or in the receiving Durable Object (DO). Keep the [schema, query model, visitor and bind plan](../contracts/architecture.md) shared with [local SQLite](local.md). No local SQLite binary, native loader, JDBC or ADO.NET connection belongs in this Worker.
+
+## Pinned Worker and entry points
+
+Use [SharpFlare 0.2.1](https://github.com/sebastienros/SharpFlare/tree/88b9809fc8d9d5eebc8f53dede2d2a9756c38941), [SDK settings](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.props) and [SDK target selection](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.targets). Use .NET SDK 11.0.101 as the host, explicitly target `net10.0-netwasm` in the Worker and pin NetWasm.Sdk 0.16.1. Set `SharpFlareDisableImplicitReference=true` under Kx central package management, add a versionless SharpFlare reference and put 0.2.1 in the central version file. Inspect resolved guest assets and keep a lock per compiler host. The experimental WASI target is outside this baseline. Review [toolchain terms](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/docs/_content/SharpFlare/guide/licensing.md) before adopting the compiler for distribution.
+
+```csharp
+// Worker's FetchAsync
+using var db = env.GetD1("DB");
+var ctx = CloudflareContexts.D1(db);
+var rows = await ctx.Select(User.Id, User.Name).From(User).Where(User.Id.Eq(id)).FetchAsync();
+
+// Inside the DurableObjectBase instance's FetchAsync
+var local = CloudflareContexts.DurableObject(State.Storage);
+var count = local.SelectCount().From(User).FetchSingle().Value1();
+```
+
+Expose `CloudflareContexts.D1(CfD1Database database)` and `CloudflareContexts.DurableObject(CfDurableObjectStorage storage)` returning `DslContext`. Require the `SharpFlare.Bindings` wrappers in this adapter only. The context borrows its handle for the current operation scope. Reject null, unavailable, disposed or expired handles. Release every adapter-owned statement, session, cursor and callback in reverse acquisition order. Never hold a request binding in a global cache. Acquire the DO storage inside the addressed instance. A namespace or stub only routes a request. Migrate the class with `new_sqlite_classes`. An existing KV-only class cannot be assumed to offer SQL.
+
+## Operation mapping
+
+| Logical operation | D1 | DO SQLite |
+| --- | --- | --- |
+| Materialized select | `Prepare(sql)`, then `Bind(params object?[] values)` when nonempty, then `RawJsonAsync(includeColumnNames: true)`. Split header from value arrays. | `State.Storage.Sql.Exec(sql, params object?[] bindings)` for a known, unique shape. For arbitrary names and storage classes use the ordinal bridge below. |
+| DML | Use `RunAsync()` for a status result, raw rows for a returning projection and the same-batch count protocol for direct counts. | Synchronous `Exec` or ordinal bridge, followed immediately by `SELECT changes()` when required. |
+| Fixed atomic batch | `CfD1Database.BatchAsync(params CfD1PreparedStatement[] statements)` or the session equivalent. Keep statements alive until completion. | Run all commands synchronously inside a single `storage.transactionSync`. |
+| Transaction callbacks | Reject before invoking the delegate. | Two separately qualified bridge routes, sync and async. See [transactions](transactions.md). |
+| Session | Use the dedicated session handle for every prepare and batch. | No D1 session. Object identity defines storage. |
+| Lazy or streaming fetch | `raw` buffers. Expose a buffered adapter for client enumeration and reject required server streaming. | A native cursor may iterate **within a synchronous turn**. Materialize before an await. A result enumerated later owns a buffer. |
+
+Use [SharpFlare D1 bindings](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/Bindings/CfD1Database.cs) and [DO bindings](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/Bindings/CfDurableObject.cs#L426-L636). D1 `Bind` returns a **new** disposable statement. Dispose it and the unbound statement exactly once, including failure and cancellation paths. Never use `FirstAsync` for a terminal that must detect a second row. DO `Exec` materializes object rows. D1 `AllAsync`, `RunAsync` and batch also use object rows. Do not enumerate object keys to determine projection order.
+
+For duplicate names use native ordinal data first. D1 `raw({columnNames:true})` and DO `cursor.raw()` preserve duplicates. For an object-only batch assign deterministic, unique physical names at the final legal projection, retain the original ordered labels, rewrite any alias references consistently and read by physical key. Reject an unknown or ambiguous object projection if renaming would change semantics. Never fall back to the last property with the same name. Verify zero rows, zero values, duplicate aliases, stars, NULL, JSON, BLOB and two identically named joined fields.
+
+Validate one complete parsed statement per prepared operation, including plain SQL. A multi-statement input may return only the last result. Preserve trigger body semicolons via the grammar. Do not split strings, run free-form maintenance scripts with `ExecAsync`, issue `BEGIN` or `SAVEPOINT`, use cross-call last-insert state or fetch a generated key in a second unscoped call.
+
+### D1 sessions
+
+The adapter provides extension methods `D1Session WithSession(this DslContext ctx, string constraintOrBookmark = "first-unconstrained")`, `DslContext D1Session.Dsl()` and `string? D1Session.GetBookmark()`. The wrapper implements `IDisposable`. Fail before I/O on a non-D1 context, null or empty input, nested session creation or use after disposal.
+
+```csharp
+using var session = ctx.WithSession(previousBookmark ?? "first-primary");
+var scoped = session.Dsl();
+await scoped.Update(User).Set(User.Name, nextName).Where(User.Id.Eq(id)).ExecuteAsync();
+var row = await scoped.Select(User.Id, User.Name).From(User).Where(User.Id.Eq(id)).FetchSingleAsync();
+var bookmark = session.GetBookmark();
+```
+
+Create exactly one `database.withSession(input)` handle. Serially run both `prepare` and `batch` on it. Concurrent use fails immediately. Return the native bookmark unchanged, including null when unavailable. Keep bookmark values opaque, scoped to the correct database and user flow, never logged or shared from a global cache. Default database calls use the primary. `first-primary` starts a session there, `first-unconstrained` permits any replica, and a prior bookmark provides a lower bound. [D1 sessions](https://developers.cloudflare.com/d1/worker-api/d1-database/) provide [sequential consistency](https://developers.cloudflare.com/d1/best-practices/read-replication/). A later failure cannot roll back an earlier successful session call. Local Wrangler can verify binding behavior. Geographic replica routing requires separate remote evidence.
+
+## Value transport
+
+A `SqlValue` represents the intended SQLite storage class, value and NULL state. Preserve the logical bind occurrences in the [compiler](../contracts/architecture.md). The Worker visitor emits the following **physical tokens**, without replacing text in a rendered SQL string. Count bytes and limits after this step.
+
+| Logical input | Physical token | Bound value |
+| --- | --- | --- |
+| NULL | `?` or the typed marker of its prepared template | null, never undefined |
+| Integer, bool | `(+CAST(? AS INTEGER))` | Signed 64-bit range-checked, invariant decimal text. Bool maps to `"0"` or `"1"`. |
+| Real | `(+CAST(? AS REAL))` | Finite binary64 number. Reject non-finite values before serialization. |
+| Text | `?` | Unmodified Unicode string, including quotes and SQL-looking text |
+| Blob | `?` | Owned byte array, converted to typed bytes at the JS boundary |
+
+Never cast arbitrary strings to recover integer semantics. Validate type and range before encoding, because SQLite CAST may clamp or truncate. SQLite gives a cast [expression affinity](https://www.sqlite.org/datatype3.html#affinity_of_expressions). Unary plus removes that affinity and preserves the converted storage class. In local D1 and DO probes, binding JS numbers 5 and 2 made `? / ?` equal 2.5. With the integer markers it was 2. For text bind `"1"`, `'1'=CAST(? AS INTEGER)` returned 1 while `'1'=+CAST(? AS INTEGER)` returned 0, matching a native integer parameter. An explicit user-authored CAST remains outside the marker. Include storage class in the physical template key for untyped bind sets.
+
+On reads apply [D1 type conversion](https://developers.cloudflare.com/d1/worker-api/) and [DO cursor semantics](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) before calling a generated mapper.
+
+* Reject numeric INTEGER results outside ±9,007,199,254,740,991 or with fractional bits. A value already rounded by JS cannot be repaired. For full signed range select `CAST(id AS TEXT)` in the transport projection and parse the validated decimal string with checked Int64 conversion. Retain original numeric comparison and ordering, grouping, distinctness, set semantics and limits. Only synthesize this transport change where equivalence is proven. Otherwise require an explicit text projection or report `PrecisionLoss`. Preserve nested JSON text for managed parsing without passing it through JS number conversion. Apply the same safe-number check to generated keys and [D1 metadata](https://developers.cloudflare.com/d1/worker-api/return-object/).
+* Numeric 1 and 1.0 can arrive with the same JS representation. A typed projection needs a verified SQL result contract or an explicit conversion. For a dynamic column requiring storage-class fidelity, project a companion `typeof(value)` from a single evaluated value and protect integer payloads as text. Keep companion slots private. Never duplicate volatile expressions or change the output of a DISTINCT or compound query. Reject a missing discriminator when the storage class is ambiguous. Fail on a non-finite result before JSON conversion can replace it with null.
+* D1 blobs arrive as byte arrays. The [SharpFlare DO host](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/runtime/sharpflare-host.mjs#L752-L774) converts blob properties to base64 strings. Decode only declared or tagged blobs. The ordinal bridge must detect ArrayBuffer or a typed view before JSON and tag the exact byte range, distinguishing empty bytes, empty text and NULL. Check each returned byte. Never infer blob type from base64-looking text.
+* The [SDK parameter serializer](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/Internal/SqlParameterSerializer.cs) can send large integers as strings. Applying it alone leaves SQL affinity and result precision unresolved. Apply the shared codecs before host serialization. Use closed mappers and source-generated JSON metadata or explicit readers. Do not load reflection metadata at runtime.
+
+## Capability and limit checks
+
+Use the [D1 limits](https://developers.cloudflare.com/d1/platform/limits/), [DO limits](https://developers.cloudflare.com/durable-objects/platform/limits/) and the [pinned local engine](https://github.com/cloudflare/workerd/blob/7eef6fae3a32acd7063619ef211bb18420e31c48/src/workerd/util/sqlite.c%2B%2B#L1489-L1511) as separate sources. Requalify on a Worker compatibility date, SDK, runtime or service change. These are per-statement limits unless stated otherwise.
+
+| Dimension | D1 service profile | DO service profile and observed local restrictions |
+| --- | --- | --- |
+| SQL bytes, bind slots, table columns | 100,000 bytes, 100 slots, 100 columns | 100 KB, 100 slots, 100 columns. Local workerd uses 100,000 bytes. |
+| Output width, compound SELECT terms | 100 columns, 5 terms | Local workerd uses 100 and 5. Six VALUES rows still work. |
+| Function arguments | 127 | Documented 32. Local workerd accepted 127 and rejected 128. Retain 32 in the portable profile. |
+| LIKE or GLOB pattern | 50 UTF-8 bytes | 50 UTF-8 bytes |
+| Text, blob or row | 2,000,000 bytes | 8 MB. Budget for row overhead and the smaller usable transport size. |
+| Time and result | 30 seconds per query and 50 MB result, subject to Worker limits | Apply DO CPU and isolate memory budgets. The D1 query result cap is not a DO quota. |
+| Invocation | D1 queries per Worker invocation, 50 Free or 1,000 Paid. A batch counts once for this limit. | Budget storage calls and billing separately. |
+
+Enforce profile and application ceilings on the final lowered plan, including generated columns, bind repetition and helper queries. Count each compound block separately. Local workerd also bounds expression depth to 100 and trigger depth to 10. Report `LimitExceeded` with the dimension, limit and attempted size where known. Avoid silently splitting a query, changing row multiplicity, inlining values or dropping columns. Permit a one-slot `json_each` list rewrite only after proofs for empty lists, NULL/NOT IN, numeric and text affinity, duplicates, JSON precision and result ordering. Unknown row sizes or provider-only limits still require provider error tests. Bound object materialization and base64/JSON expansion within Worker memory.
+
+The [D1 SQL reference](https://developers.cloudflare.com/d1/sql-api/sql-statements/) and [DO reference](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) document JSON, FTS5 and math subsets. Probe exact functions, arity and PRAGMAs. The [local authorizer](https://github.com/cloudflare/workerd/blob/7eef6fae3a32acd7063619ef211bb18420e31c48/src/workerd/util/sqlite.c%2B%2B#L397-L606) limits functions and PRAGMAs. The [virtual table filter](https://github.com/cloudflare/workerd/blob/7eef6fae3a32acd7063619ef211bb18420e31c48/src/workerd/util/sqlite.c%2B%2B#L1423-L1438) includes FTS5 and RTree modules. Local probes succeeded on `jsonb`, `json_each`, `sqrt`, `pow`, FTS5 and RTree creation. Both rejected `sqlite_version()`, `PRAGMA user_version` and `PRAGMA compile_options`. Use per-feature smoke queries and a migration ledger table. Never infer a remote SQLite version. Fail denied controls and reserved internal names before dispatch.
+
+## Bridge generation and failure boundaries
+
+SharpFlare 0.2.1 exposes neither D1 sessions nor DO transaction callbacks on the public wrappers. Its [generated shim](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Tasks/GenerateSharpFlareWorkerTask.cs#L649-L721) creates `sharpflare.host` and the session used for JS exports. Keep a small, pinned companion generated at Worker build time.
+
+1. Emit reachable, typed `[JSImport]` methods plus one synchronous and one asynchronous `[JSExport]` dispatcher in the guest. Use the public database and storage `Handle` only under NETWASM. Keep the shared library independent of JS. Verify the real `interop.json` import/export names and signatures in Release after trimming.
+2. After SharpFlare emits its worker bundle, generate a sibling entry module from the pinned shim. Validate input SDK, host ABI, expected module structure and single insertion points. Compose the original host with namespaced imports and bind dispatchers to **that session's** exports. Preserve all generated named DO exports, imports and the default Worker. Point Wrangler at the sibling. Never patch installed packages. Reject missing, ambiguous or changed inputs at build time. Repeat the build and compare generated bytes.
+3. The session bridge owns a real `withSession` handle. Its prepared, batch and bookmark calls retain the same handle until disposal. The ordinal bridge consumes `cursor.raw()` once, pairs values with `columnNames`, normalizes tagged bytes and finite numbers, then reads `rowsRead` and `rowsWritten`. Guard against object-name collisions and non-finite values before stringification. Where the SDK JSON wrappers erase required information, perform conversion in the bridge.
+4. Register each transaction callback using a unique token scoped to the current Wasm instance, operation and object. Invoke the managed export *inside* the host transaction. Store the managed result or exception in the operation frame, return an explicit success/failure status, and throw from JS on failure **inside the closure**. Propagate the original failure after rollback. Only the async route may await. Trap invalid, reused, missing or late tokens and mismatched invocation identity. Dispose tokens in finally on either side, including rejected promises and session loss. Do not retain request handles beyond a live callback.
+5. If a bridge capability is missing, keep verified direct operations usable. Fail a dependent operation as `CapabilityUnavailable` before dispatch. A packaging or probe failure blocks claiming that capability. Never mix requests to fake transactions, sequential consistency or cursor semantics.
+6. Translate [D1 errors](https://developers.cloudflare.com/d1/observability/debug-d1/), false success flags, malformed response lengths and DO exceptions into the [shared error contract](../contracts/services.md). Record stage, operation index and provider code when trustworthy. Keep raw messages containing SQL out of logs. D1 sync calls fail without blocking. Check cancellation before dispatch. Once submitted, settle the real task and preserve the known or unknown write outcome. No automatic retry of a write, callback or batch. Keep service retry metrics distinct from client dispatches.
+
+## Disposable bridge experiment
+
+On 2026-12-19, macOS arm64, .NET SDK 11.0.101, SharpFlare.Sdk 0.2.1, NetWasm 0.16.1, Node 24.23.0, Wrangler 4.176.0 and workerd 1.20261216.1, the following local HTTP experiment passed in Release. D1 returned `[true,42,true,43]`. A session changed from no bookmark to a bookmark and executed a prepared read and batch. DO returned `2,-2,2,3,3`. A failed nested synchronous transaction removed its insert. The outer transaction retained two rows. A failed asynchronous transaction after an awaited storage read left two rows. A subsequent async commit brought the count to three. Separate runs also forced duplicate-key and managed failures in both routes and rolled back an outer scope after a nested success.
+
+Repeat the nesting test for sync-in-sync, sync-in-async and async-in-async. In an outer scope insert 1, let a child insert 2 and abort, catch the error in the parent and assert one row. Let a second child insert 3 and succeed, then commit the outer scope. In a new outer transaction insert 4 in a successful child and assert three rows before aborting the parent. An async callback must await a same-object storage read between the write and the exit. Local runs of all three combinations retained only two rows after the final outer rollback. An async child in a synchronous parent must be rejected.
+
+This is a mechanism check. The fixture has fixed routes, a small token map and sentinel values. It deliberately omits the product's full bridge ABI, diagnostics, mapping, lifecycle and concurrency guards. No deployed D1 instance, remote storage or Kx implementation was tested. Run the block in a **fresh temporary directory** with ports 28915 and 28916 free, outside Kx and its central package policy. The shell creates an isolated project and checks both responses. Use the product lockfiles and full acceptance suite for qualification.
+
+```sh
+set -eu
+test "$(dotnet --version)" = 11.0.101
+npm install --no-audit --no-fund --save-exact wrangler@4.176.0
+cat > Probe.csproj <<'EOF'
+<Project Sdk="SharpFlare.Sdk/0.2.1">
+  <PropertyGroup>
+    <TargetFramework>net10.0-netwasm</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+</Project>
+EOF
+cat > wrangler.jsonc <<'EOF'
+{
+  "name": "bridge-probe", "main": "build/worker/bridge.mjs",
+  "compatibility_date": "2026-12-01",
+  "d1_databases": [{"binding":"DB","database_name":"probe",
+                    "database_id":"00000000-0000-4000-8000-000000000002"}],
+  "durable_objects": {"bindings":[{"name":"OBJECTS","class_name":"Probe"}]},
+  "migrations": [{"tag":"v1","new_sqlite_classes":["Probe"]}]
+}
+EOF
+cat > Probe.cs <<'EOF'
+using SharpFlare;
+using SharpFlare.Bindings;
+using System.Runtime.InteropServices.JavaScript;
+
+[Worker]
+public sealed partial class Worker : WorkerEntrypoint
+{
+    [JSImport("d1Probe", "sharpflare.host")]
+    internal static partial Task<string> D1(JSObject db);
+
+    public override async Task<CfResponse> FetchAsync(CfRequest req, CfEnv env, CfExecutionContext ctx)
+    {
+        if (req.Path == "/d1")
+        {
+            using var db = env.GetD1("DB");
+            return CfResponse.Text(await D1(db.Handle));
+        }
+        using var stub = env.GetDurableObject("OBJECTS").GetByName("a");
+        return await stub.FetchAsync(req);
+    }
+}
+
+[DurableObject("Probe")]
+public sealed partial class Probe : DurableObjectBase
+{
+    [JSImport("syncProbe", "sharpflare.host")]
+    internal static partial int Sync(JSObject db, int key);
+    [JSImport("asyncProbe", "sharpflare.host")]
+    internal static partial Task<int> Async(JSObject db, int key);
+    static int next;
+    static readonly Dictionary<int, Probe> owners = new();
+
+    void Add(int n) => State.Storage.Sql.Exec("insert into t values (?)", n);
+    int Count() => State.Storage.Sql.Exec("select count(*) n from t").Rows[0].GetProperty("n").GetInt32();
+
+    [JSExport("probe_sync")]
+    public static int Callback(int key)
+    {
+        var p = owners[Math.Abs(key)];
+        if (key < 0) { p.Add(2); return -1; }
+        p.Add(1);
+        if (Sync(p.State.Storage.Handle, -key) != -2 || p.Count() != 1) return -1;
+        p.Add(3);
+        return p.Count();
+    }
+
+    [JSExport("probe_async")]
+    public static async Task<int> CallbackAsync(int key)
+    {
+        var p = owners[Math.Abs(key)];
+        p.Add(4);
+        await p.State.Storage.GetRawJsonAsync("absent");
+        if (key < 0) return -1;
+        return p.Count();
+    }
+
+    public override async Task<CfResponse> FetchAsync(CfRequest request)
+    {
+        var s = State.Storage;
+        s.Sql.Exec("create table if not exists t(i integer primary key)");
+        s.Sql.Exec("delete from t");
+        int id = ++next;
+        owners.Add(id, this);
+        try
+        {
+            int a = Sync(s.Handle, id);
+            int b = await Async(s.Handle, -id);
+            int c = Count();
+            int d = await Async(s.Handle, id);
+            return CfResponse.Text($"{a},{b},{c},{d},{Count()}");
+        }
+        finally { owners.Remove(id); }
+    }
+}
+EOF
+dotnet build Probe.csproj -c Release
+python3 - <<'PY'
+from pathlib import Path
+root = Path("build/worker")
+shim = (root / "shim.mjs").read_text()
+assert shim.count("createSharpFlareHost()") == shim.count("  return session;") == 1
+source = shim.replace("createSharpFlareHost()", """{
+  ...createSharpFlareHost(),
+  async d1Probe(db) {
+    const s = db.withSession("first-primary");
+    const a = s.getBookmark();
+    const [[v]] = await s.prepare("select ?").bind(42).raw();
+    const b = s.getBookmark();
+    const [r] = await s.batch([s.prepare("select ? as x").bind(43)]);
+    return JSON.stringify([a === null, v, b != null, r.results[0].x]);
+  },
+  syncProbe(db, id) {
+    try { return db.transactionSync(() => check(api.probe_sync(id))); }
+    catch (e) { if (e !== abort) throw e; return -2; }
+  },
+  async asyncProbe(db, id) {
+    try { return await db.transaction(async () => check(await api.probe_async(id))); }
+    catch (e) { if (e !== abort) throw e; return -2; }
+  }
+}""")
+prefix = """let api;
+const abort = new Error("abort");
+function check(code) { if (code === -1) throw abort; return code; }
+"""
+source = source.replace("  return session;", "  api = session.exports; return session;")
+(root / "bridge.mjs").write_text(prefix + source)
+PY
+WRANGLER_SEND_METRICS=false ./node_modules/.bin/wrangler dev --local --no-latest \
+  --ip 127.0.0.1 --port 28915 --inspector-port 28916 --persist-to ./state \
+  --no-show-interactive-dev-session > worker.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+test "$(curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:28915/d1)" = '[true,42,true,43]'
+test "$(curl -fsS http://127.0.0.1:28915/do)" = '2,-2,2,3,3'
+```

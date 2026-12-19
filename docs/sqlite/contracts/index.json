@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "status": "candidate",
+  "implementation_authorized": false,
+  "upstream": {
+    "jooq": "3.21.10",
+    "commit": "3c58109e7ab69772de75e640852935ee7e284177",
+    "sharpflare": "0.2.1",
+    "sharpflare_commit": "88b9809fc8d9d5eebc8f53dede2d2a9756c38941",
+    "sqlite_floor": "3.45.0"
+  },
+  "contracts": [
+    {
+      "id": "ARCH",
+      "revision": 1,
+      "path": "docs/sqlite/contracts/architecture.md"
+    },
+    {
+      "id": "API",
+      "revision": 1,
+      "path": "docs/sqlite/api/csharp.md"
+    },
+    {
+      "id": "QUERY",
+      "revision": 1,
+      "path": "docs/sqlite/sql/queries.md"
+    },
+    {
+      "id": "EXPR",
+      "revision": 1,
+      "path": "docs/sqlite/sql/expressions.md"
+    },
+    {
+      "id": "DML",
+      "revision": 1,
+      "path": "docs/sqlite/sql/mutations.md"
+    },
+    {
+      "id": "DDL",
+      "revision": 1,
+      "path": "docs/sqlite/sql/ddl.md"
+    },
+    {
+      "id": "SERV",
+      "revision": 1,
+      "path": "docs/sqlite/contracts/services.md"
+    },
+    {
+      "id": "MAP",
+      "revision": 1,
+      "path": "docs/sqlite/api/mapping.md"
+    },
+    {
+      "id": "GEN",
+      "revision": 1,
+      "path": "docs/sqlite/api/codegen.md"
+    },
+    {
+      "id": "LOCAL",
+      "revision": 1,
+      "path": "docs/sqlite/runtime/local.md"
+    },
+    {
+      "id": "CF",
+      "revision": 1,
+      "path": "docs/sqlite/runtime/cloudflare.md"
+    },
+    {
+      "id": "TX",
+      "revision": 1,
+      "path": "docs/sqlite/runtime/transactions.md"
+    },
+    {
+      "id": "SCOPE",
+      "revision": 1,
+      "path": "docs/sqlite/surface/README.md"
+    }
+  ],
+  "catalogs": [
+    {
+      "path": "docs/sqlite/contracts/features.tsv",
+      "rows": 91,
+      "sha256": "9d2d8423f613e74657d86bcc78963e1368e638018a9f083f26e130ab4a1a5909"
+    },
+    {
+      "path": "docs/sqlite/surface/api.tsv",
+      "rows": 25679,
+      "sha256": "27665fa8363f4b40181abfdf62f7fa98f713070b5f44c3415c5052d5dca735aa"
+    }
+  ]
+}

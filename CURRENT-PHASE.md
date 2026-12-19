@@ -1,0 +1,5 @@
+# SQLite design review
+
+The 2026-12-19 candidate targets jOOQ Open Source 3.21.10, one SQLite dialect and three execution profiles. [The index](docs/sqlite/contracts/index.json) fixes source revisions and catalog fingerprints. The [reading order](docs/sqlite/README.md) identifies each contract. The production location and names in ARCH are proposals based on the adjacent Kx repository. The scope of this change is research, design and documentation checks. No product changes, publication or deployment are part of it.
+
+Review on `sqlite`. If a contract changes, increase its revision and refresh affected catalogs and downstream cases together. Changes to generic bounds, inherited steps, edition access or host behavior require new evidence even when the erased descriptor is unchanged. Keep reproducible commands and compact conclusions here. Keep downloaded artifacts, experimental projects and raw logs outside this repository. Do not use a proposal or a passing document check as a release verdict.

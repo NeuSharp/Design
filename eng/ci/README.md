@@ -1,0 +1,17 @@
+# Document CI
+
+Run from the repository root with Python 3.10+ and Git. All checks use the standard library. The optional compatibility flag `--install-dependencies` currently installs nothing.
+
+```sh
+python3 eng/ci/run.py --all
+python3 eng/ci/run.py --event pull_request --base origin/sqlite --head HEAD --list --json
+python3 eng/ci/run.py --event push --base HEAD^ --head HEAD
+```
+
+[registry.py](registry.py) associates paths with types and affected checks. [run.py](run.py) follows those dependencies and runs each selected command once in parallel. Unreferenced prose can select no content checks. Active documents select their consumers. Unknown added paths fail. Changes to the workflow or Python CI run the whole set including temporary Git, damage, concurrency and final-verdict tests. Stage new paths before `--all` to include them in the registration audit.
+
+The contracts check validates the closed index schema, contract roster, feature ownership references, navigation and catalog hashes. The surface check validates every tuple and signed-off digest offline. It also selects contracts. Rebuild the census independently with the pinned artifacts as described in the [surface guide](../../docs/sqlite/surface/README.md).
+
+The [workflow](../../.github/workflows/ci.yml) checks out the actual event head. PRs use the merge base. Pushes use the complete before/after range, including an empty tree on branch creation. NUL-separated Git paths with rename detection disabled preserve deleted and added names. Missing endpoints and shallow merge bases use bounded fetches. A final job always evaluates [verification.py](verification.py). Only one successful documents result passes. `CI / Verification` identifies PRs and `Branch verification` identifies pushes. The workflow publishes checks. No repository ruleset change is implied.
+
+The workflow, dispatcher, verification and parts of the registry and self-tests adapt the MIT-licensed [Korda-Plan CI](https://github.com/IzuLoom/Korda-Plan/tree/f46dc25615da8278c73e3d9b2cf6c126688272d8/eng/ci) and [Korda-Design CI](https://github.com/IzuLoom/Korda-Design/tree/07c7798234b10a14c1d8bace16970843af16d057/eng/ci). See the [original license](LICENSE).

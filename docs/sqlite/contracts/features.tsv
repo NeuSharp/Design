@@ -1,0 +1,92 @@
+id	contract	packet	local	d1	do	feature	required_check
+tree	ARCH	SQ-CORE	A	A	A	QueryPart identity, detached composition, freeze and branching	Reuse a predicate in two branches, mutate the source list, verify each frozen SQL and bind sequence independently
+scope	ARCH	SQ-CORE	A	A	A	Lexical frames, quoting, qualification, name remapping	Self join two aliases named like CTEs, quote embedded double quote and dotted segments, reject ambiguous root
+render	ARCH	SQ-CORE	A	A	A	RenderContext, declaration/reference, pretty printing	Emit alias only at declaration, restore scope after a visitor throws, compare formatted and unformatted tokens
+bind	ARCH	SQ-CORE	A	A	A	Val, Param, Inline, named extraction, conversion	Repeat one parameter twice after lowering, reject conflicting values, keep literal question marks and apostrophes intact
+profile	ARCH	SQ-CORE	A	A	A	Limits, cancellation and immutable configuration	A second statement over budget fails the entire plan with zero provider dispatches
+dsl	API	SQ-API	A	A	A	Dsl and DslContext, detached and attached queries	Compile both forms of the user lookup, detached execution fails until attached
+steps	API	SQ-API	A	A	A	Fluent step interfaces, static imports, aliases, continuation	Reject Fetch after unfinished Join and permit On then Where after the same Join
+degree	API	SQ-API	A	A	A	Typed fields, Row1…22, Record1…22 and dynamic N	Compile degrees 1,2,8,16,17,22 and a checked 23-field fallback
+overloads	API	SQ-API	A	A	A	Synonyms, fields versus literals, quantified and lifted overloads	Assert Row(field,field) type, keep typed SQL null, reject ambiguous bare null and literal query parts
+dynamic	API	SQ-API	A	A	A	SelectQuery, InsertQuery, UpdateQuery and DeleteQuery	AddConditions twice and freeze before mutation, compare equivalent fluent statement
+boolean	EXPR	SQ-EXPR	N	N	N	AND, OR, NOT, XOR, IS predicates and unknown	Cross true, false, NULL in all binary cases, check XOR via equivalent expansion
+optional	EXPR	SQ-EXPR	R	R	R	NoCondition, noField, noTable, optional joins and clauses	Omit empty dynamic predicate, distinguish true and false predicates in negated groups
+comparison	EXPR	SQ-EXPR	N	N	N	Comparisons, BETWEEN, DISTINCT FROM, IS NULL, COLLATE	Check NULL versus NULL and bytewise versus NOCASE comparison, maintain operator precedence
+range	EXPR	SQ-EXPR	R	R	R	Symmetric BETWEEN, quantified ANY, SOME and ALL	Empty set, all NULL and mixed NULL and false require distinct results
+lists	EXPR	SQ-EXPR	R	R	R	IN, NOT IN, row lists, empty and padded lists	Test empty list, list containing NULL and duplicate values, hit bind limit after expansion
+patterns	EXPR	SQ-EXPR	R	R	R	LIKE, starts/ends/contains, escape, case folding and GLOB	Search literal percent, underscore and escape, preserve Unicode and SQLite ASCII-only folding
+regexp	EXPR	SQ-EXPR	P	X	X	REGEXP and extension predicates	Require a qualified local function, reject unavailable pattern engines without LIKE substitution
+arithmetic	EXPR	SQ-EXPR	N	N	N	Numeric and bit operators, shifts, division, concatenation	Check 5/2, divide by zero, overflow promotion, signed shift and NULL propagation
+case	EXPR	SQ-EXPR	N	N	N	CASE variants, choose, decode, coalesce, NULLIF, iif	Skipped CASE arm must not evaluate, compare mixed-type result storage classes
+cast	EXPR	SQ-EXPR	A	A	A	Cast, Coerce, custom types and affinity	Distinguish SQL CAST from a read conversion, reject a lossy codec before a write
+scalar	EXPR	SQ-EXPR	P	P	P	String, blob, length, index, replace, trim, hex and Unicode	Run full function roster including embedded zero blobs and version-gated newer core functions
+math	EXPR	SQ-EXPR	P	P	P	Trigonometry, powers, log, rounding and statistical helpers	Compare pow to power spelling on each host, domain NULL and absolute tolerance
+date	EXPR	SQ-EXPR	P	P	P	Dates, interval arithmetic, extract, truncation, timediff and epoch	Use fixed UTC instants, leap day and month boundary, preserve precision policy
+rows	EXPR	SQ-EXPR	R	R	R	Row comparison, overlap, row null tests and row subqueries	A partially NULL row is neither all-null nor all-not-null, check lexicographic ordering
+json	EXPR	SQ-EXPR	P	P	P	JSON and JSONB construction, path, patch, operators and serialization	Distinguish missing, JSON null and SQL NULL, path escaping, array order and JSONB blob
+jsontable	EXPR	SQ-EXPR	P	P	P	JsonEach, JsonTree and table-valued functions	Expand a correlated array with an empty parent and null element, keep parent via left join
+aggregate	EXPR	SQ-EXPR	N	N	N	GROUP BY, HAVING, aggregate DISTINCT, FILTER and ordered arguments	Separate empty input, all-null and duplicates, compare count star with count field
+synthetic	EXPR	SQ-EXPR	R	R	R	List, boolean, bit, product and statistical aggregates	Require formula tests against independent controls, singleton, duplicates and all-null partitions
+percentile	EXPR	SQ-EXPR	P	P	P	Median, percentile variants and optional functions	Test available module or proved ranked rewrite on even and odd groups, reject unsupported combinations
+window	EXPR	SQ-EXPR	N	N	N	Named windows, ranking, value, lag, lead and frame exclusion	Compare ROWS, RANGE, GROUPS and EXCLUDE on tied keys, test frame-dependent last value
+select	QUERY	SQ-SELECT	N	N	N	Select, selectFrom, count, distinct, constants and dynamic projections	Verify empty projection resolution and ordinal order for repeated field names
+shape	QUERY	SQ-SELECT	R	R	R	Asterisk exclusions, derived column names, row and table as field	Hide private rewrite columns, preserve nullable nested records and duplicate labels
+join	QUERY	SQ-SELECT	N	N	N	Inner, cross, natural, left, right and full outer join, USING	Preserve both orphan sides and suppress duplicate USING keys only in unqualified star
+path	QUERY	SQ-SELECT	R	R	R	OnKey, implicit paths, join nesting and filtered tables	Composite key and ambiguous foreign keys, preserve empty parent after filtering child
+semi	QUERY	SQ-SELECT	R	R	R	Semi join, anti join, relational division	Prevent fanout and NULL poisoning, include division by the empty set
+subquery	QUERY	SQ-SELECT	N	N	N	Correlated scalar and row subqueries, EXISTS, IN	Compare zero rows, ordered first of many and invalid sibling capture
+values	QUERY	SQ-SELECT	R	R	R	VALUES tables, derived tables, series, ordinality	Alias all columns, test negative step, stop at boundary, reject a zero step
+cte	QUERY	SQ-SELECT	N	N	N	WITH, recursive CTE, materialization hints and data changes	Build a bounded tree walk with duplicate paths, check recursive arm restrictions and CTE shadowing
+compound	QUERY	SQ-SELECT	N	N	N	UNION, UNION ALL, EXCEPT and INTERSECT	Wrap per-operand limits and mixed operation precedence, retain duplicate NULL in UNION ALL
+bag	QUERY	SQ-SELECT	R	R	R	EXCEPT ALL and INTERSECT ALL extensions	Subtract and intersect multiplicities including NULL via ranked occurrences
+grouping	QUERY	SQ-SELECT	R	R	R	Grouping sets, cube, rollup and grouping flags	Separate real NULL keys from subtotal NULL, check duplicate grouping sets and term budget
+postwindow	QUERY	SQ-SELECT	R	R	R	QUALIFY, DISTINCT ON and filtering windows	Filter ranks before final limit and compare independent SQL even where OSS refuses transformation
+ordering	QUERY	SQ-SELECT	N	N	N	Sort null precedence, ordinal sort, collation, limit and offset	Offset alone must retain every remaining row, nulls sort as requested
+seek	QUERY	SQ-SELECT	R	R	R	SEEK, SEEK AFTER, SEEK BEFORE, mixed directions	Walk tied, nullable keys with a unique tie breaker both directions without gaps
+ties	QUERY	SQ-SELECT	R	R	R	FETCH variants, WITH TIES and percent	Rank on user keys only, retain boundary peers and empty input, compare independent reference
+nested	QUERY	SQ-SELECT	R	R	R	MULTISET, MULTISET_AGG, nested rows and conversion	Round-trip ordered child duplicates, empty array, nullable record and typed BLOB
+apply	QUERY	SQ-SELECT	P	P	P	Lateral, APPLY and table-function correlation	Accept proved correlated scalar or table-function equivalents, reject unlowerable fanout
+locking	QUERY	SQ-SELECT	X	X	X	FOR UPDATE, NOWAIT, SKIP LOCKED and row locks	An unavailable SQLite row lock must fail before execution, never quietly drop the clause
+insert	DML	SQ-DML	N	N	N	INSERT VALUES, DEFAULT VALUES, SET and multi-row	Explicit null differs from omitted default, compare generated keys and duplicate failures
+insertselect	DML	SQ-DML	N	N	N	INSERT SELECT and CTE source	Disambiguate ON CONFLICT with WHERE on the select, check projection count
+upsert	DML	SQ-DML	N	N	N	UPSERT, excluded, conflict target, partial unique, multiple clauses	Update non-last row, ensure false update filter returns no row and no change
+conflict	DML	SQ-DML	N	N	N	OR ABORT, FAIL, IGNORE, ROLLBACK and REPLACE	Check partial statement effects, foreign keys and replacement delete trigger behavior
+duplicate	DML	SQ-DML	R	R	R	OnDuplicateKeyUpdate and OnDuplicateKeyIgnore	Do not hide NOT NULL or CHECK failures with overly broad OR IGNORE
+update	DML	SQ-DML	N	N	N	UPDATE SET, row assignment, correlated UPDATE FROM	Update a composite key table, test a missing source match and reject nondeterministic control fixtures
+delete	DML	SQ-DML	R	R	R	DELETE, DELETE USING, truncate and restricted MERGE	Match logical key once, preserve triggers, reject MERGE branches without equivalent conflict behavior
+limited	DML	SQ-DML	R	R	R	Ordered and limited UPDATE or DELETE	Use declared composite key on WITHOUT ROWID and a table shadowing rowid, zero limit changes no rows
+returning	DML	SQ-DML	N	N	N	RETURNING, RETURNING RESULT and generated rows	UPSERT id 2 with id 5 last, verify returned id 2, trigger timing and direct changed count
+create	DDL	SQ-DDL	N	N	N	CREATE TABLE, AS SELECT, constraints, STRICT, WITHOUT ROWID	Reject wrong storage type, inspect composite primary keys and declared affinity after CTAS
+index	DDL	SQ-DDL	N	N	N	Indexes, unique, partial, expression, descending and collations	Exercise partial uniqueness on both sides of predicate, compare index_xinfo
+schema	DDL	SQ-DDL	N	N	N	Views, triggers, RAISE, DROP and IF EXISTS	Trigger body with internal semicolons, abort leaves exact side effects, enforce view dependencies
+alter	DDL	SQ-DDL	P	P	P	ALTER rename, add, drop, change nullability and rebuild	Probe version-specific syntax, verify indexes, triggers, foreign keys and rollback after copy failure
+virtual	DDL	SQ-DDL	P	P	P	Virtual tables, FTS5, MATCH, snippets, ranking, RTree	Tokenize trigram, test a missing token and boundary intersection and verify underlying data
+temp	DDL	SQ-DDL	N	X	X	TEMP tables, views, triggers and indexes	Local visibility ends with connection, refuse unqualified Worker use
+attach	DDL	SQ-DDL	P	X	X	ATTACH, DETACH and database qualification	Isolated disposable local database only, no cross-database transaction claim
+maintenance	DDL	SQ-DDL	P	P	P	ANALYZE, REINDEX, VACUUM, optimize and EXPLAIN	Check operation-specific permissions, transaction exclusions and high-level plan properties
+pragma	DDL	SQ-DDL	P	P	P	PRAGMA reads, writes and foreign keys	Read back actual setting, reject an ignored assignment, whitelist Worker forms individually
+extension	DDL	SQ-DDL	P	X	X	User functions, collations, virtual modules and extension loading	Local explicit opt-in and connection lifetime, no Worker dynamic loading
+qom	SERV	SQ-MODEL	A	A	A	Query object model getters, copies, visitors, replacements and folds	Replace exactly one shared subtree and preserve remaining correlated references and binds
+settings	SERV	SQ-MODEL	A	A	A	Configuration, Settings, mapping and listeners	Check override precedence and balanced events under short circuit, cancellation and mapper failure
+mock	SERV	SQ-MODEL	A	A	A	Mock provider, diagnostics, formatted output and Explain	Check no secret values leak and dry run dispatch count is zero
+parser	SERV	SQ-PARSER	A	A	A	Parse query, result, select, statement, row, field, name, table and condition	Round-trip every accepted grammar form, reject trailing SQL and diagnose byte or character position
+templates	SERV	SQ-PARSER	A	A	A	Plain SQL, positional templates and custom query parts	Question marks in quotes and comments are inert, repeated typed parts produce repeated binds
+loader	SERV	SQ-SERVICES	A	A	A	Loader, batch or bulk import and duplicate policy	Verify stored, ignored, failed and source line counts under rollback and explicit chunks
+formats	SERV	SQ-SERVICES	A	A	A	CSV, JSON, XML, TXT, HTML and record/result exports	Round-trip escaping, nulls, duplicate names and culture-invariant values, reject invalid input
+meta	SERV	SQ-SERVICES	P	P	P	Meta, InformationSchema, DDL extraction, diff, migrations and journal	Recreate schema and compare fingerprint, detect edited migration and failed rebuild
+fetch	MAP	SQ-MAPPING	A	A	A	FetchOne, Single, Optional, Any, Value, Count, Exists and Many	Assert zero, one, NULL value and excess-row outcomes with early close
+project	MAP	SQ-MAPPING	A	A	A	Result, maps, groups, arrays, records, DTOs and custom converters	Duplicate map keys fail, groups preserve order, constructor ordinal and nullability checked
+stream	MAP	SQ-MAPPING	A	P	A	FetchLazy, FetchStream, async enumeration and cancellation	Check first two rows and early dispose, distinguish D1 buffered delivery from true streaming
+active	MAP	SQ-MAPPING	A	A	A	Record store, insert, update, merge, delete, refresh and copy	Use original keys, track touched and modified fields, enforce stale update handling
+snapshot	GEN	SQ-SCHEMA	A	A	A	Schema capture, migrations, normalization and deterministic fingerprint	Reorder input files, detect divergent hashes, exclude provider internals and preserve hidden column flags
+generator	GEN	SQ-GEN	A	A	A	Generated tables, keys, fields, paths, records, DTO, DAO and converters	Compile alias, composite key and schema drift consumers, diagnose collisions and unknown types
+aot	GEN	SQ-GEN	A	A	A	Static mappers, analyzer and source generated serialization	No reflection fallback, trim and run typed degree 22 under desktop and guest
+provider	LOCAL	SQ-LOCAL	A	X	X	Microsoft.Data.Sqlite, connection leasing, reader and parameter policy	Preserve int64 extrema, BLOBS, duplicate aliases and ownership after exceptions
+d1	CF	SQ-D1	X	A	X	D1 prepare, bind, raw rows, batch metadata, sessions and bookmarks	Read your write through a session, compare direct changes with trigger-inclusive telemetry
+durable	CF	SQ-DO	X	X	A	Object-scoped SQL, cursor, rowsRead and rowsWritten	Two object IDs isolate data, drain cursor before callback exits and prevent object handle leakage
+transport	CF	SQ-BRIDGE	X	A	A	Worker limits, JS interop, integer affinity and BLOB	Test 100 and 101 binds, safe integer edges, 3/2 and typeof, preserve full-range decimal text
+transaction	TX	SQ-TX	A	X	P	Interactive sync and async transaction callbacks	Rollback on mapper error, reject D1 before callback, qualify distinct DO sync and async bridges
+savepoint	TX	SQ-TX	N	X	P	Nested scope, savepoint, release and rollback to	Inner failure then outer commit, inner success then outer failure, prohibit raw savepoint on DO
+control	TX	SQ-TX	N	X	X	BEGIN variants, COMMIT, END and ROLLBACK statements	Local connection must remain pinned, never send SQL transaction control to Workers
+batch	TX	SQ-TX	A	A	A	Atomic prepared batches, repeated binds, batchStore and batched contexts	Fail middle member, verify fresh read and zero surviving partial writes
+isolation	TX	SQ-TX	P	P	P	Consistency, busy, cancellation and unknown outcome	Separate independent sessions and snapshots, no retry of uncertain commit

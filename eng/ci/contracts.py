@@ -1,0 +1,63 @@
+"""Validate the contract index, its closed schema and both pinned catalogs."""
+from hashlib import sha256
+from pathlib import Path
+import re
+
+from checks import check_links, distinct, keys, load, require
+
+ROOT = Path("docs/sqlite")
+CONTRACTS = set("ARCH API QUERY EXPR DML DDL SERV MAP GEN LOCAL CF TX SCOPE".split())
+CATALOGS = {"docs/sqlite/contracts/features.tsv": 91, "docs/sqlite/surface/api.tsv": 25679}
+
+
+def features(lines, contracts):
+    header = "id contract packet local d1 do feature required_check".split()
+    require(lines[0].split("\t") == header, "Feature catalog header")
+    ids, used = [], set()
+    for line in lines[1:]:
+        fields = line.split("\t")
+        require(len(fields) == len(header) and all(v.strip() for v in fields), line)
+        key, contract, packet, local, d1, durable, title, case = fields
+        require(re.fullmatch("[a-z][a-z0-9-]*", key), key)
+        require(re.fullmatch("SQ-[A-Z][A-Z0-9]*", packet) and contract in contracts, key)
+        require({local, d1, durable} <= set("NRAPX"), f"{key} unknown host policy")
+        require(len(title) > 8 and len(case) > 24, f"{key} needs a concrete check")
+        ids.append(key)
+        used.add(contract)
+    distinct(ids, "feature IDs")
+    require(used == contracts - {"SCOPE"}, "Missing contract coverage")
+
+
+def validate(index):
+    keys(index, "schema_version status implementation_authorized upstream contracts catalogs")
+    require(type(index["schema_version"]) is int and index["schema_version"] == 1 and
+            index["status"] == "candidate" and index["implementation_authorized"] is False, "Phase drift")
+    require(index["upstream"] == {
+        "jooq": "3.21.10", "commit": "3c58109e7ab69772de75e640852935ee7e284177",
+        "sharpflare": "0.2.1", "sharpflare_commit": "88b9809fc8d9d5eebc8f53dede2d2a9756c38941",
+        "sqlite_floor": "3.45.0"}, "Unexpected upstream version")
+    specs = index["contracts"]
+    require(distinct([s["id"] for s in specs], "contracts") == CONTRACTS, "Contract set")
+    actual = {str(p) for p in ROOT.rglob("*.md")} - {str(ROOT / "README.md")}
+    require(distinct([s["path"] for s in specs], "paths") == actual, "Contract file set")
+    nav = (ROOT / "README.md").read_text()
+    for spec in specs:
+        keys(spec, "id revision path")
+        path = Path(spec["path"])
+        require(type(spec["revision"]) is int and spec["revision"] > 0, spec)
+        require(f"({path.relative_to(ROOT)})" in nav and path.stat().st_size >= 600, spec)
+    require(distinct([c["path"] for c in index["catalogs"]], "catalogs") == set(CATALOGS), "Catalog set")
+    for entry in index["catalogs"]:
+        keys(entry, "path rows sha256")
+        path = entry["path"]
+        raw = Path(path).read_bytes()
+        require(sha256(raw).hexdigest() == entry["sha256"], f"{path} digest changed")
+        require(raw.count(b"\n") - 1 == entry["rows"] == CATALOGS[path], f"{path} row count")
+        if path.endswith("features.tsv"):
+            features(raw.decode().splitlines(), CONTRACTS)
+    print(f"Validated {len(specs)} contracts and {len(index['catalogs'])} catalogs")
+
+
+if __name__ == "__main__":
+    validate(load(ROOT / "contracts/index.json"))
+    check_links()
