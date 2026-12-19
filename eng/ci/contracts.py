@@ -1,4 +1,4 @@
-"""Validate the contract index, its closed schema and both pinned catalogs."""
+"""Validate the contract index, its closed schema and all pinned catalogs."""
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -7,7 +7,9 @@ from checks import check_links, distinct, keys, load, require
 
 ROOT = Path("docs/sqlite")
 CONTRACTS = set("ARCH API QUERY EXPR DML DDL SERV MAP GEN LOCAL CF TX SCOPE".split())
-CATALOGS = {"docs/sqlite/contracts/features.tsv": 91, "docs/sqlite/surface/api.tsv": 25679}
+CATALOGS = {"docs/sqlite/contracts/features.tsv": 117,
+            "docs/sqlite/surface/tooling.tsv": 4719, "docs/sqlite/surface/manual.tsv": 1334,
+            "docs/sqlite/surface/api.tsv": 25679}
 
 
 def features(lines, contracts):
@@ -29,13 +31,14 @@ def features(lines, contracts):
 
 
 def validate(index):
-    keys(index, "schema_version status implementation_authorized upstream contracts catalogs")
+    keys(index, "schema_version status implementation_authorized upstream contracts catalogs review")
     require(type(index["schema_version"]) is int and index["schema_version"] == 1 and
             index["status"] == "candidate" and index["implementation_authorized"] is False, "Phase drift")
     require(index["upstream"] == {
         "jooq": "3.21.10", "commit": "3c58109e7ab69772de75e640852935ee7e284177",
         "sharpflare": "0.2.1", "sharpflare_commit": "88b9809fc8d9d5eebc8f53dede2d2a9756c38941",
         "sqlite_floor": "3.45.0"}, "Unexpected upstream version")
+    require(isinstance(index["review"], dict) and len(index["review"]) == 14, "Review queue roster")
     specs = index["contracts"]
     require(distinct([s["id"] for s in specs], "contracts") == CONTRACTS, "Contract set")
     actual = {str(p) for p in ROOT.rglob("*.md")} - {str(ROOT / "README.md")}

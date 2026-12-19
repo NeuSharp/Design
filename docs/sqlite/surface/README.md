@@ -1,4 +1,4 @@
-# jOOQ runtime surface for SQLite
+# jOOQ surface and manual for SQLite
 
 [api.tsv](api.tsv) is the overload index for the C# design. It records **25,679
 declarations and ancestry entries** from the open-source runtime JAR. Each row
@@ -70,9 +70,9 @@ accessibility rules decide actual callability. Protected members, private
 implementation classes unrelated to public ancestry and declarations in JDK
 or external dependency packages lie outside this count.
 
-The index covers the runtime module. Separate jOOQ metadata and codegen modules,
-commercial-only editions, manual examples, generated schema classes and host
-extensions require their own design evidence. A runtime package such as
+The runtime index is one of three inputs. The independent catalogs below cover
+tooling and manual examples. Generated schema classes, commercial binaries and
+host extensions require additional evidence. A runtime package such as
 `util.postgres` stays visible for accounting. It supplies no second SQL dialect.
 
 ## How to interpret support
@@ -155,3 +155,45 @@ spelling and support under unchanged IDs. Re-run the independent count and
 affected oracle, compile and executor cases. Update counts, CI expectations,
 the Design revision and the Plan pin together before accepting a new baseline.
 Keep downloaded JARs and transient detail streams outside these repositories.
+
+## Metadata and generator inputs
+
+[tooling.tsv](tooling.tsv) covers the exported packages of [jooq-meta](https://repo.maven.apache.org/maven2/org/jooq/jooq-meta/3.21.10/) and [jooq-codegen](https://repo.maven.apache.org/maven2/org/jooq/jooq-codegen/3.21.10/). Keep both source and binary SHA-256 pins in [baselines.py](../../../eng/surface/baselines.py). Apply the runtime inclusion rules with one section per module. Each row adds `shape_sha256` over the tab-separated decimal access mask, raw Signature (empty if absent) and direct parents in declaration order. Compare raw detail fields as well as hashes on upgrades. The JDK 25 Class-File API independently matched all 4,428 exported public keys. The generator additionally inherits from a hidden ancestor with 290 public methods. No tooling declaration has a direct dialect annotation.
+
+| Module | Types | Methods | Fields | Constructors | Including bases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| meta | 183 | 3,271 | 87 | 198 | 3,739 |
+| codegen | 28 | 877 | 48 | 27 | 980 |
+
+The build-time surface includes [configuration and generated objects](https://www.jooq.org/doc/3.21/manual/code-generation/). Resolve each relevant setting to the C# snapshot, generator, compiler diagnostic or generated consumer behavior. A Java plugin hook may need a different build-time interface. Include protected extension hooks documented for subclasses as additional consumer witnesses even when outside the public key set. Cross-check generated artifacts using the [generation contract](../api/codegen.md). Generating only fields and tables cannot close the generator review.
+
+## Manual cross-check
+
+[manual.tsv](manual.tsv) records every heading under chapters 3–5 of the [3.21 single-page manual](https://www.jooq.org/doc/3.21/manual-single-page/) on 2026-12-19. The original page SHA-256 was `afa8c6226dc05ae32755fc66670aa445b10ca2c780358eceb5b0eb5a766c2a66`. The publisher can rebuild this URL. Compare the normalized snapshot and investigate drift before changing a pin. Store only references and hashes here.
+
+* Follow `#<anchor>` on that page. The example ordinal counts “Dialect support” blocks within the heading, starting at 1. Choose the dialect group matching SQLite 3.45.0. For example `ln-function` uses `SQLite 3.40+`. Fail on conflicting or missing groups. Fingerprint the Java and chosen SQL preformatted bodies after HTML unescape, CRLF to LF and outer whitespace removal, encoded as UTF-8. Review edition badges separately from dialect output.
+* 642 headings contain 695 such examples. 639 more headings use ordinal 0 for topics such as materialization and settings. Review prose and non-dialect code examples in both groups. A topic may need many witnesses. The 1,281 headings cover SQL building, execution and generation. Introductory examples, product modules outside the catalog and language-specific extensions remain additional sources when they reveal an uncovered call.
+* 385 OSS-badged examples and 5 other-edition examples show SQL. 227 and 78 respectively say unsupported. For example, other-edition DROP TRIGGER and spatial type examples still require independent SQLite analysis. A badge may describe the enclosing chapter. Resolve actual availability against the pinned artifact, Java compile, render, execution and an independent control. Classify a working SQLite operation even if a reference path rejects it. Distinguish optional modules, invalid Java renderings, unsupported semantics and separately implemented improvements.
+
+## Reproduce all review queues
+
+Continue in the shell used above. Review pins are `59ff3213ebdb4fbebc23755521020463fb7648abda1215f54e12b93a0ea988b2` for manual and `d04deee6991844b56a11b10bc1fa06ddd38760bfe7946692bed6dd94eb7d4490` for tooling.
+
+```sh
+for module in jooq-meta jooq-codegen
+do
+  for suffix in .jar -sources.jar
+  do
+    file="$module-3.21.10$suffix"
+    curl -fsSL "https://repo.maven.apache.org/maven2/org/jooq/$module/3.21.10/$file" -o "$dir/$file"
+  done
+  python3 eng/surface/inventory.py "$dir" --module "$module" --details > "$dir/$module.jsonl"
+done
+curl -fsSL https://www.jooq.org/doc/3.21/manual-single-page/ -o "$dir/manual.html"
+python3 eng/surface/baselines.py "$dir"
+python3 eng/surface/queue_index.py
+python3 eng/surface/queue_index.py --all > "$dir/review.tsv"
+python3 eng/surface/queue_index.py --packet SQ-SELECT > "$dir/select.tsv"
+```
+
+[queue_index.py](../../../eng/surface/queue_index.py) assigns the first review of 31,732 keys to 14 packets. Read the exact input at the pinned commit. Each key is catalog plus ID or `anchor:ordinal`. A packet's [digest](../contracts/index.json) hashes the concatenation of UTF-8 rows `catalog TAB key TAB marker LF` in api, tooling and manual order, preserving source order. The marker is direct support or example result. Catalog hashes also protect all other fields. The initial route uses the declaring family, method and manual chapter. It says who checks a key first. It cannot decide applicability or override actual receiver resolution. Route a correction through SQ-SURFACE with the original key, source owner, new owner, reason and evidence. Retain one final accountable task and all consuming cases. No omission, including a missed overload reported after generation, can be closed just by changing a counter.

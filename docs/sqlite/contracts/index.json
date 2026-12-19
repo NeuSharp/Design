@@ -12,80 +12,163 @@
   "contracts": [
     {
       "id": "ARCH",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/contracts/architecture.md"
     },
     {
       "id": "API",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/api/csharp.md"
     },
     {
       "id": "QUERY",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/sql/queries.md"
     },
     {
       "id": "EXPR",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/sql/expressions.md"
     },
     {
       "id": "DML",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/sql/mutations.md"
     },
     {
       "id": "DDL",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/sql/ddl.md"
     },
     {
       "id": "SERV",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/contracts/services.md"
     },
     {
       "id": "MAP",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/api/mapping.md"
     },
     {
       "id": "GEN",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/api/codegen.md"
     },
     {
       "id": "LOCAL",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/runtime/local.md"
     },
     {
       "id": "CF",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/runtime/cloudflare.md"
     },
     {
       "id": "TX",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/runtime/transactions.md"
     },
     {
       "id": "SCOPE",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/surface/README.md"
     }
   ],
   "catalogs": [
     {
       "path": "docs/sqlite/contracts/features.tsv",
-      "rows": 91,
-      "sha256": "9d2d8423f613e74657d86bcc78963e1368e638018a9f083f26e130ab4a1a5909"
+      "rows": 117,
+      "sha256": "f2580280fc6e5a82bc54aa862fa0536bdbbc99e8a52e417ac2bf8e7edb6c3d4b"
     },
     {
       "path": "docs/sqlite/surface/api.tsv",
       "rows": 25679,
       "sha256": "27665fa8363f4b40181abfdf62f7fa98f713070b5f44c3415c5052d5dca735aa"
+    },
+    {
+      "path": "docs/sqlite/surface/tooling.tsv",
+      "rows": 4719,
+      "sha256": "d04deee6991844b56a11b10bc1fa06ddd38760bfe7946692bed6dd94eb7d4490"
+    },
+    {
+      "path": "docs/sqlite/surface/manual.tsv",
+      "rows": 1334,
+      "sha256": "59ff3213ebdb4fbebc23755521020463fb7648abda1215f54e12b93a0ea988b2"
     }
-  ]
+  ],
+  "review": {
+    "SQ-API": {
+      "api": 2750,
+      "manual": 21,
+      "sha256": "cb7d108985de52599b745bd0ccd2ebd2d738386e8838f42853c3954530f1ae53"
+    },
+    "SQ-CORE": {
+      "api": 1664,
+      "manual": 19,
+      "sha256": "45da5472ec31ea7bd63a38e350e5c76174737f62d1024e0d04d6287e668ab340"
+    },
+    "SQ-DDL": {
+      "api": 1599,
+      "manual": 177,
+      "sha256": "9fcb887d91f4c699c842cf1d894352d50eb2c1580cf21c29f1ffe00b77ee18c5"
+    },
+    "SQ-DML": {
+      "api": 1386,
+      "manual": 35,
+      "sha256": "553845801d11f72ade34f6d21eeb1a632006e2ae19c51f5cd65ba6d798b7725a"
+    },
+    "SQ-EXPR": {
+      "api": 5498,
+      "manual": 528,
+      "sha256": "fa7ad033621c1a9c1141e7eb7ee55f22ba042a802f413f0edd044d0fd8a1614f"
+    },
+    "SQ-GEN": {
+      "api": 88,
+      "tooling": 3145,
+      "manual": 136,
+      "sha256": "6c77e10062626f62ef975b2c50b58c60f3199b6fd74a2854554af0fa2220f7db"
+    },
+    "SQ-LOCAL": {
+      "api": 531,
+      "manual": 4,
+      "sha256": "1a545604c7d04ad19f9d0ce2a0df3fd63d0cd56f757b95bff88fb788d4cf2e87"
+    },
+    "SQ-MAPPING": {
+      "api": 2650,
+      "manual": 51,
+      "sha256": "107cde6ab54c79bac524f540fe73113466fd2733469fa80c4470e2e71c60add8"
+    },
+    "SQ-MODEL": {
+      "api": 4886,
+      "manual": 168,
+      "sha256": "ee20710d711174f30d50c0c376b9a8eee835c6d79d0a280f8bc80a5b1a3b8127"
+    },
+    "SQ-PARSER": {
+      "api": 138,
+      "manual": 27,
+      "sha256": "bcccaceb0e2ac451a3b3b7d20885b1512065cea8104b7b7117584c3b78586ab1"
+    },
+    "SQ-SCHEMA": {
+      "tooling": 1574,
+      "manual": 5,
+      "sha256": "30a2ad7048f7c81eb9f5687503bb7fc06bf56d1d25ac82ef1c127225fc828ea5"
+    },
+    "SQ-SELECT": {
+      "api": 2272,
+      "manual": 119,
+      "sha256": "9b9c36f4a275ce749dc9fb280e46d508e06ee418893cd3641b663f0c622173b7"
+    },
+    "SQ-SERVICES": {
+      "api": 2008,
+      "manual": 34,
+      "sha256": "2a7f33198f32ffeb454834eb1eca3633732091fddf6948e33b0a03eba3c6f840"
+    },
+    "SQ-TX": {
+      "api": 209,
+      "manual": 10,
+      "sha256": "665b91ef766a61599b7e288f637ae2448c428919550fe2c639093db8b2d2890f"
+    }
+  }
 }

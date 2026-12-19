@@ -35,6 +35,8 @@ REGISTRATIONS = (
     Registration(("LICENSE", ".gitignore", ".gitattributes", "eng/ci/LICENSE", "docs/*.md"), ("prose",)),
     Registration(("eng/ci/README.md", "README.md", "CURRENT-PHASE.md", "docs/sqlite/*.md"), ("contracts",)),
     Registration(("eng/ci/*.py", ".github/workflows/*.yml"), ("infrastructure",)),
-    Registration(("docs/sqlite/contracts/index.json", "docs/sqlite/contracts/features.tsv"), ("contracts",)),
-    Registration(("docs/sqlite/surface/README.md", "docs/sqlite/surface/api.tsv", "eng/surface/*.py"), ("surface",)),
+    Registration(("docs/sqlite/contracts/features.tsv",), ("contracts",)),
+    Registration(("docs/sqlite/contracts/index.json", "docs/sqlite/surface/README.md",
+                  "docs/sqlite/surface/api.tsv", "docs/sqlite/surface/tooling.tsv",
+                  "docs/sqlite/surface/manual.tsv", "eng/surface/*.py"), ("surface",)),
 )

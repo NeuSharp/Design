@@ -35,6 +35,7 @@ class Member:
     descriptor: str
     annotations: dict
     signature: str
+    enclosing: str = ""
 
 
 @dataclass
@@ -75,7 +76,8 @@ class Reader:
         return self.pool[self.u2()]
 
     def class_name(self):
-        return self.pool[self.text()]
+        index = self.text()
+        return self.pool[index] if index else ""
 
     def annotation(self):
         name = self.text()
@@ -95,6 +97,7 @@ class Reader:
 
     def attributes(self, access, name, descriptor):
         annotations = {}
+        enclosing = ""
         signature = ""
         for _ in range(self.u2()):
             attribute = self.text()
@@ -106,13 +109,15 @@ class Reader:
             elif attribute == "InnerClasses" and descriptor == "type":
                 for _ in range(self.u2()):
                     inner = self.class_name()
-                    self.read(4)
+                    outer = self.class_name()
+                    self.u2()
                     inner_access = self.u2()
                     if inner == name:
                         access = inner_access
+                        enclosing = outer
             else:
                 self.read(size)
-        return Member(access, name, descriptor, annotations, signature)
+        return Member(access, name, descriptor, annotations, signature, enclosing)
 
     def parse(self):
         self.read(8)  # file magic and version
@@ -129,11 +134,11 @@ class Reader:
         return Type(self.attributes(access, name, "type"), parents, members)
 
 
-def read_types(directory):
-    with artifact(directory / f"jooq-{VERSION}-sources.jar", SOURCES) as sources:
+def read_types(directory, module_name="jooq", binary_hash=BINARY, source_hash=SOURCES):
+    with artifact(directory / f"{module_name}-{VERSION}-sources.jar", source_hash) as sources:
         module = sources.read("module-info.java").decode()
         exports = {name.replace(".", "/") for name in re.findall(r"^\s*exports ([\w.]+);", module, re.M)}
-    with artifact(directory / f"jooq-{VERSION}.jar", BINARY) as jar:
+    with artifact(directory / f"{module_name}-{VERSION}.jar", binary_hash) as jar:
         types = {p[:-6]: Reader(jar.read(p)).parse() for p in jar.namelist()
                  if p.startswith("org/jooq/") and p.endswith(".class")}
 
@@ -141,8 +146,9 @@ def read_types(directory):
         access = types[name].declaration.access
         if not access & PUBLIC or access & SYNTHETIC:
             return False
-        if "$" in name:
-            return visible(name.rsplit("$", 1)[0])
+        outer = types[name].declaration.enclosing
+        if outer:
+            return visible(outer)
         return name.rsplit("/", 1)[0] in exports
 
     public = {name for name in types if visible(name)}
@@ -230,8 +236,8 @@ def spelling(name, kind, owner):
     return name[:1].upper() + name[1:]
 
 
-def inventory(directory):
-    for path, declaration, hidden in read_types(directory):
+def inventory(directory, *module):
+    for path, declaration, hidden in read_types(directory, *module):
         owner = path.removeprefix("org/jooq/").replace("/", ".")
         for m in [declaration.declaration, *declaration.members]:
             name, descriptor = m.name, m.descriptor
@@ -261,9 +267,17 @@ def main():
     mode.add_argument("--write", action="store_true", help="replace the reviewed snapshot")
     mode.add_argument("--inspect", metavar="ID", help="print JVM signature and direct supertypes")
     mode.add_argument("--details", action="store_true", help="emit all entries as JSON Lines on stdout")
+    parser.add_argument("--module", choices=["jooq", "jooq-meta", "jooq-codegen"], default="jooq",
+                        help="select a module for --inspect or --details")
     args = parser.parse_args()
+    module = ()
+    if args.module != "jooq":
+        if not (args.inspect or args.details):
+            parser.error("use baselines.py to check the tooling snapshot")
+        from baselines import MODULES
+        module = next(m for m in MODULES if m[0] == args.module)
     rows = []
-    for row, member, parents in inventory(args.directory):
+    for row, member, parents in inventory(args.directory, *module):
         if row[0] == args.inspect or args.details:
             detail = {
                 "entry": dict(zip(HEADER.split("\t"), row)),

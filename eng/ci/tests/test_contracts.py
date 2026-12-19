@@ -32,3 +32,27 @@ class Damage(unittest.TestCase):
             surface.scan(iter([header, first.replace("filterWhere", "newName")]))
         with self.assertRaisesRegex(ValueError, "ordered"):
             surface.scan(iter([header, first, first]))
+
+    def test_tooling_identity_and_manual_ordinal(self):
+        with surface.API.with_name("tooling.tsv").open() as ts:
+            head, row = next(ts), next(ts)
+        with self.assertRaisesRegex(ValueError, "Tooling ID"):
+            surface.tooling(iter([head, row.replace("<init>", "changed")]))
+        with surface.API.with_name("manual.tsv").open() as ts:
+            head, row = next(ts), next(ts)
+        with self.assertRaisesRegex(ValueError, "ordinal"):
+            surface.manual(iter([head, row, row]))
+
+    def test_versioned_examples_and_required_ownership(self):
+        self.assertTrue(surface.baselines.applies("SQLite 3.40+"))
+        self.assertFalse(surface.baselines.applies("SQLite 3.38 to 3.39"))
+        self.assertFalse(surface.baselines.applies("SQLite 3.46+"))
+        with self.assertRaisesRegex(ValueError, "Unknown SQLite"):
+            surface.baselines.applies("SQLite 4+")
+        item = ("SQ-SELECT", "manual", "example:1", "rendered", "oss")
+        with self.assertRaisesRegex(ValueError, "Duplicate review"):
+            surface.queue_index.summary([item, item])
+        review = load("docs/sqlite/contracts/index.json")["review"]
+        review["SQ-SELECT"]["manual"] -= 1
+        with self.assertRaisesRegex(ValueError, "Changed initial"):
+            surface.review(review)
