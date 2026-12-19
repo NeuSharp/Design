@@ -12,8 +12,13 @@
   "contracts": [
     {
       "id": "ARCH",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/contracts/architecture.md"
+    },
+    {
+      "id": "NUKE",
+      "revision": 1,
+      "path": "docs/sqlite/contracts/nuke.md"
     },
     {
       "id": "API",
@@ -52,7 +57,7 @@
     },
     {
       "id": "GEN",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/api/codegen.md"
     },
     {
@@ -62,7 +67,7 @@
     },
     {
       "id": "CF",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/runtime/cloudflare.md"
     },
     {
@@ -170,5 +175,15 @@
       "manual": 10,
       "sha256": "665b91ef766a61599b7e288f637ae2448c428919550fe2c639093db8b2d2890f"
     }
+  },
+  "product": {
+    "repository": "NeuSharp/Kx",
+    "branch": "sqlite",
+    "reviewed_commit": "cc7271ba1f76bded94879bd1c0ef5a6f3ae78ac8",
+    "sdk": "11.0.101",
+    "nuke": "10.1.0",
+    "minimum_git": "2.54",
+    "project": "eng/Kx.Build",
+    "suite_target": "VerifySqlite"
   }
 }

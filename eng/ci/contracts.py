@@ -6,7 +6,17 @@ import re
 from checks import check_links, distinct, keys, load, require
 
 ROOT = Path("docs/sqlite")
-CONTRACTS = set("ARCH API QUERY EXPR DML DDL SERV MAP GEN LOCAL CF TX SCOPE".split())
+CONTRACTS = set("ARCH NUKE API QUERY EXPR DML DDL SERV MAP GEN LOCAL CF TX SCOPE".split())
+PRODUCT = {
+    "repository": "NeuSharp/Kx",
+    "branch": "sqlite",
+    "reviewed_commit": "cc7271ba1f76bded94879bd1c0ef5a6f3ae78ac8",
+    "sdk": "11.0.101",
+    "nuke": "10.1.0",
+    "minimum_git": "2.54",
+    "project": "eng/Kx.Build",
+    "suite_target": "VerifySqlite"
+}
 CATALOGS = {"docs/sqlite/contracts/features.tsv": 117,
             "docs/sqlite/surface/tooling.tsv": 4719, "docs/sqlite/surface/manual.tsv": 1334,
             "docs/sqlite/surface/api.tsv": 25679}
@@ -27,11 +37,11 @@ def features(lines, contracts):
         ids.append(key)
         used.add(contract)
     distinct(ids, "feature IDs")
-    require(used == contracts - {"SCOPE"}, "Missing contract coverage")
+    require(used == contracts - {"SCOPE", "NUKE"}, "Missing contract coverage")
 
 
 def validate(index):
-    keys(index, "schema_version status implementation_authorized upstream contracts catalogs review")
+    keys(index, "schema_version status implementation_authorized upstream contracts catalogs review product")
     require(type(index["schema_version"]) is int and index["schema_version"] == 1 and
             index["status"] == "candidate" and index["implementation_authorized"] is False, "Phase drift")
     require(index["upstream"] == {
@@ -39,6 +49,12 @@ def validate(index):
         "sharpflare": "0.2.1", "sharpflare_commit": "88b9809fc8d9d5eebc8f53dede2d2a9756c38941",
         "sqlite_floor": "3.45.0"}, "Unexpected upstream version")
     require(isinstance(index["review"], dict) and len(index["review"]) == 14, "Review queue roster")
+    require(index["product"] == PRODUCT, "Kx build or branch drift")
+    build = (ROOT / "contracts/nuke.md").read_text()
+    for token in (PRODUCT["reviewed_commit"], PRODUCT["sdk"], PRODUCT["nuke"], PRODUCT["minimum_git"],
+                  "InstallHooks", "CheckTooling", "CI / Verification", "AGENTS.md",
+                  f"dotnet run --project {PRODUCT['project']} -- {PRODUCT['suite_target']} --suite all"):
+        require(token in build, f"Missing NUKE contract element {token}")
     specs = index["contracts"]
     require(distinct([s["id"] for s in specs], "contracts") == CONTRACTS, "Contract set")
     actual = {str(p) for p in ROOT.rglob("*.md")} - {str(ROOT / "README.md")}

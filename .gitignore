@@ -1,3 +1,8 @@
 __pycache__/
 *.py[cod]
 .DS_Store
+/eng/Docs.Build/bin/
+/eng/Docs.Build/obj/
+/.nuke/temp/
+/.nuke/build.schema.json
+/.nuke/parameters.*.json

@@ -15,6 +15,7 @@ Keep jOOQ clause order, method families, aliases, argument roles, inferred degre
 | ID | Specification | First review question |
 | --- | --- | --- |
 | ARCH | [Pipeline and packages](contracts/architecture.md) | What owns scopes, SQL, slots, results and resources? |
+| NUKE | [Kx build, hooks and CI](contracts/nuke.md) | How do MSBuild discovery, NUKE targets and real package consumers agree? |
 | SCOPE | [Upstream inventory and regeneration](surface/README.md) | Which overload, ancestor, annotation and edition are being compared? |
 | API | [C# types and fluent syntax](api/csharp.md) | Which call is legal and what does the compiler infer? |
 | EXPR | [Predicates, functions and aggregates](sql/expressions.md) | Do NULL, affinity, volatile expressions and collations survive? |

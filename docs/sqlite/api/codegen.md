@@ -4,6 +4,8 @@ The [jOOQ table generator](https://www.jooq.org/doc/3.21/manual/code-generation/
 
 ## Consumer workflow
 
+The [NUKE contract](../contracts/nuke.md) governs build automation in Kx. Treat the following CLI as the external consumer surface. The SQ-SCHEMA, SQ-GEN and SQ-CONSUMER C# adapters stage the required inputs and invoke the real tool, compiler and analyzer. Do not add a build dependency on the database, Plan or Design to a generated application.
+
 These are product commands to implement. A consumer pins `Kx.Sqlite.Tool` in a [local tool manifest](https://learn.microsoft.com/en-us/dotnet/core/tools/global-tools#invoke-a-local-tool), references the matching `Kx.Sqlite` package and keeps a reviewed snapshot under source control.
 
 ```sh

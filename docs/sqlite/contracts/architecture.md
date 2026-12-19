@@ -62,7 +62,7 @@ Slots carry integers `[7, 0]`. For this Worker plan emit `(+CAST(? AS INTEGER))`
 
 ## Product layout and source boundary
 
-[NeuSharp/Kx at d047eb8](https://github.com/NeuSharp/Kx/tree/d047eb8404c27e295b2c7e400b0ce8f1f969757d) is the proposed implementation host. Its SDK pin is 11.0.101, default TFM net11.0 and MSTest 4.5.3. The identifiers below are design choices pending product implementation. Preserve all existing libraries.
+[NeuSharp/Kx at cc7271b](https://github.com/NeuSharp/Kx/tree/cc7271ba1f76bded94879bd1c0ef5a6f3ae78ac8) is the baseline for the `sqlite` branch. Follow the [NUKE contract](nuke.md) for the existing MSBuild graph, hooks, package rehearsal and target ownership. Its SDK pin is 11.0.101, default TFM net11.0 and MSTest 4.5.3. The identifiers below are design choices pending product implementation. Preserve all existing libraries.
 
 | Unit | Build and dependency direction |
 | --- | --- |

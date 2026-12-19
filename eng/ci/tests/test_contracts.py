@@ -19,6 +19,13 @@ class Damage(unittest.TestCase):
             with self.assertRaises(ValueError):
                 contracts.validate(index)
 
+    def test_product_baseline(self):
+        for k, value in (("branch", "main"), ("project", "unrelated"), ("nuke", "latest")):
+            index = load("docs/sqlite/contracts/index.json")
+            index["product"][k] = value
+            with self.assertRaisesRegex(ValueError, "Kx build"):
+                contracts.validate(index)
+
     def test_bad_profile(self):
         lines = Path("docs/sqlite/contracts/features.tsv").read_text().splitlines()
         lines[1] = lines[1].replace("\tA\t", "\t?\t", 1)
