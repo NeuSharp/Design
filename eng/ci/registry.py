@@ -34,10 +34,7 @@ TYPES = {
 REGISTRATIONS = (
     Registration(("LICENSE", ".gitignore", ".gitattributes", "eng/ci/LICENSE", "docs/*.md"), ("prose",)),
     Registration(("eng/ci/README.md", "README.md", "CURRENT-PHASE.md", "docs/sqlite/*.md"), ("contracts",)),
-    Registration(("eng/ci/*.py", ".github/workflows/*.yml", "global.json", ".nuke/parameters.json",
-                  "eng/Docs.Build/*.cs", "eng/Docs.Build/Docs.Build.csproj",
-                  "eng/Docs.Build/Directory.Packages.props", "eng/Docs.Build/packages.lock.json"),
-                 ("infrastructure",)),
+    Registration(("eng/ci/*.py", ".github/workflows/*.yml"), ("infrastructure",)),
     Registration(("docs/sqlite/contracts/features.tsv",), ("contracts",)),
     Registration(("docs/sqlite/contracts/index.json", "docs/sqlite/surface/README.md",
                   "docs/sqlite/surface/api.tsv", "docs/sqlite/surface/tooling.tsv",

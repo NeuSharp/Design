@@ -6,10 +6,9 @@ Design contracts for a SQLite-only C# library with jOOQ-style queries, source ge
 
 The [implementation plan and evidence](https://github.com/NeuSharp/Plan/tree/docs/sqlite-jooq/docs/sqlite) live in NeuSharp/Plan. Both reviews target `sqlite`. The Plan pins the exact Design candidate separately.
 
-Follow the [NUKE contract](docs/sqlite/contracts/nuke.md) for Kx. This documentation repository uses a separate build host and keeps the fast Python validators available directly.
+Follow the [NUKE contract](docs/sqlite/contracts/nuke.md) for Kx. Design uses Python for document verification.
 
 ```sh
-dotnet run --project eng/Docs.Build -- Verify
 python3 eng/ci/run.py --all
 python3 eng/ci/run.py --event pull_request --base origin/sqlite --head HEAD --list
 ```

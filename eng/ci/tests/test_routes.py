@@ -66,13 +66,6 @@ class Routes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.event("push", {**event, key: value})
 
-    def test_build_inputs_select_every_check(self):
-        for path in ("global.json", ".nuke/parameters.json", "eng/Docs.Build/Build.cs",
-                     "eng/Docs.Build/Docs.Build.csproj", "eng/Docs.Build/Directory.Packages.props",
-                     "eng/Docs.Build/packages.lock.json", ".github/workflows/ci.yml"):
-            with self.subTest(path=path):
-                self.assertEqual(set(run.select([path], {path})), set(registry.CHECKS))
-
     def test_unknown_files_and_tooling(self):
         with self.assertRaises(ValueError):
             run.select(["docs/new.json"], {"docs/new.json"})
