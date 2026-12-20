@@ -2,11 +2,13 @@
 from hashlib import sha256
 from pathlib import Path
 import re
+from collections import Counter
+import csv
 
 from checks import check_links, distinct, keys, load, require
 
 ROOT = Path("docs/sqlite")
-CONTRACTS = set("ARCH NUKE API QUERY EXPR DML DDL SERV MAP GEN LOCAL CF TX SCOPE".split())
+CONTRACTS = set("ARCH NUKE API QUERY EXPR DML DDL SERV MAP GEN LOCAL CF TX SCOPE VERIFY QUAL".split())
 PRODUCT = {
     "repository": "NeuSharp/Kx",
     "branch": "sqlite",
@@ -18,6 +20,8 @@ PRODUCT = {
     "suite_target": "VerifySqlite"
 }
 CATALOGS = {"docs/sqlite/contracts/features.tsv": 117,
+            "docs/sqlite/contracts/qualifications.tsv": 64,
+            "docs/sqlite/contracts/experiments.tsv": 126,
             "docs/sqlite/surface/tooling.tsv": 4719, "docs/sqlite/surface/manual.tsv": 1334,
             "docs/sqlite/surface/api.tsv": 25679}
 
@@ -37,7 +41,40 @@ def features(lines, contracts):
         ids.append(key)
         used.add(contract)
     distinct(ids, "feature IDs")
-    require(used == contracts - {"SCOPE", "NUKE"}, "Missing contract coverage")
+    require(used == contracts - {"SCOPE", "NUKE", "VERIFY", "QUAL"}, "Missing contract coverage")
+
+
+def catalog(name, header):
+    path = ROOT / "contracts" / f"{name}.tsv"
+    with path.open(encoding="utf-8", newline="") as source:
+        reader = csv.DictReader(source, delimiter="\t", quoting=csv.QUOTE_NONE)
+        require(reader.fieldnames == header.split(), f"{name} header")
+        rows = list(reader)
+    require(all(None not in r and all(v and v.strip() for v in r.values()) for r in rows), name)
+    return rows
+
+
+def evidence(rows, decisions, comparisons):
+    hosts = ("local", "d1", "do")
+    counts = Counter(r[h] for h in hosts for r in rows)
+    require(counts == Counter(N=68, R=72, A=118, P=64, X=29), "351 policy cells")
+    expected = {(r["id"], h) for h in hosts for r in rows if r[h] == "P"}
+    require(len({f for f, _ in expected}) == 27, "Conditional family set")
+    require(len(decisions) == len(expected) and
+            {(r["feature"], r["host"]) for r in decisions} == expected, "Qualification keys")
+    for row in decisions:
+        require(row["stage"] in {"preflight", "execute", "decode", "verify"} and
+                all(len(row[k]) >= 12 for k in ("fixture", "positive", "negative", "assertion")) and
+                row["positive"] != row["negative"], f"Qualification {row['feature']}")
+    work = {r["id"]: r["packet"] for r in rows}
+    work.update({"SQ-" + k: "SQ-" + k for k in
+                 "BUILD CI SURFACE ORACLE CONSUMER WORKER PACKAGE DIFF ACCEPT".split()})
+    require(len(comparisons) == len(work) and {r["id"]: r["packet"] for r in comparisons} == work
+            and len(set(work.values())) == 26, "Comparison owner or key")
+    for row in comparisons:
+        require(row["source"].startswith("https://") and len(row["comparison"]) >= 60 and
+                len(row["acceptance"]) >= 60 and row["comparison"] != row["acceptance"],
+                f"Comparison evidence {row['id']}")
 
 
 def validate(index):
@@ -74,6 +111,10 @@ def validate(index):
         require(raw.count(b"\n") - 1 == entry["rows"] == CATALOGS[path], f"{path} row count")
         if path.endswith("features.tsv"):
             features(raw.decode().splitlines(), CONTRACTS)
+    evidence(catalog("features", "id contract packet local d1 do feature required_check"),
+             catalog("qualifications", "feature host fixture positive negative stage assertion"),
+             catalog("experiments", "id packet comparison acceptance source"))
+    print("Verified 351 host policies, 64 decisions and 126 comparisons")
     print(f"Validated {len(specs)} contracts and {len(index['catalogs'])} catalogs")
 
 

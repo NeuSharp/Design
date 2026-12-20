@@ -15,6 +15,8 @@ python3 eng/ci/run.py --event pull_request --base origin/sqlite --head HEAD --li
 
 ## 中文导读
 
+[本地验收与优化](docs/sqlite/contracts/local-verification.md)将 117 项行为和另外 9 项工程任务逐项配上对照实验。使用[条件判断表](docs/sqlite/contracts/qualifications.tsv)核对 64 个依赖版本、模块或适配器的组合。云端验证留到后续阶段。
+
 [设计索引](docs/sqlite/README.md)按调用方式、SQL 语义和执行环境组织。要核对某个方法，请先查 [jOOQ 重载清单](docs/sqlite/surface/README.md)，再读对应章节和[三端行为矩阵](docs/sqlite/contracts/features.tsv)。矩阵描述目标和验证方法。实际的 JVM、NativeAOT 和 Wrangler 实验记录放在 Plan。
 
 第二轮审查把 [jOOQ 运行时](docs/sqlite/surface/api.tsv)、[元数据与代码生成](docs/sqlite/surface/tooling.tsv)和[手册示例](docs/sqlite/surface/manual.tsv)分开核对。31,732 个审查项都有初始负责的任务。实际支持范围仍须通过消费者编译、独立 SQLite 对照和对应宿主的执行证据来确认。

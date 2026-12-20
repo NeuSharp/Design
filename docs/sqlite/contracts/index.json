@@ -12,7 +12,7 @@
   "contracts": [
     {
       "id": "ARCH",
-      "revision": 3,
+      "revision": 4,
       "path": "docs/sqlite/contracts/architecture.md"
     },
     {
@@ -22,12 +22,12 @@
     },
     {
       "id": "API",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/api/csharp.md"
     },
     {
       "id": "QUERY",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/sql/queries.md"
     },
     {
@@ -37,7 +37,7 @@
     },
     {
       "id": "DML",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/sql/mutations.md"
     },
     {
@@ -52,7 +52,7 @@
     },
     {
       "id": "MAP",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/api/mapping.md"
     },
     {
@@ -62,23 +62,33 @@
     },
     {
       "id": "LOCAL",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/runtime/local.md"
     },
     {
       "id": "CF",
-      "revision": 3,
+      "revision": 4,
       "path": "docs/sqlite/runtime/cloudflare.md"
     },
     {
       "id": "TX",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/runtime/transactions.md"
     },
     {
       "id": "SCOPE",
       "revision": 2,
       "path": "docs/sqlite/surface/README.md"
+    },
+    {
+      "id": "VERIFY",
+      "revision": 1,
+      "path": "docs/sqlite/contracts/local-verification.md"
+    },
+    {
+      "id": "QUAL",
+      "revision": 1,
+      "path": "docs/sqlite/contracts/qualifications.md"
     }
   ],
   "catalogs": [
@@ -101,6 +111,16 @@
       "path": "docs/sqlite/surface/manual.tsv",
       "rows": 1334,
       "sha256": "59ff3213ebdb4fbebc23755521020463fb7648abda1215f54e12b93a0ea988b2"
+    },
+    {
+      "path": "docs/sqlite/contracts/experiments.tsv",
+      "rows": 126,
+      "sha256": "289f3f7beb1b80c59ea62bd8533b65b15dbe4f0c43289c456bebbe7b9b2273f2"
+    },
+    {
+      "path": "docs/sqlite/contracts/qualifications.tsv",
+      "rows": 64,
+      "sha256": "0e37f40bca5894134428f8fd4b8d4c942b30fb69798f179a106a142eff5a9b18"
     }
   ],
   "review": {

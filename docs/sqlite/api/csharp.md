@@ -129,3 +129,65 @@ Row2<long,string> values = Row(1L, "x");
 Run `dotnet build --no-incremental -c Release -p:LangVersion=14` and repeat with 15. The priority attribute made both assignments compile. Removing it produced CS0029 on both target frameworks because C# selected a row of two `TableField` objects. Adding `Field<string?>.Eq(null)` as an instance call with both value and field overloads produced CS0121 on both frameworks.
 
 A second signature probe on the same SDK and matrix compiled the generated one-field operand, mapped two-field table record, competing `FetchSingleAsync` calls, scalar-table instance method, nullable field lifts and `Row` calls over a field array, field list and byte array. The negative control moved the numeric scalar-table method to a struct extension with priority 1 alongside the general field method in a separate reference extension class. Passing a table implementing both `IScalarTable<long>` and `ISelectField<NumRecord>` produced CS0121 on both frameworks under C# 14. Priority does not resolve a tie across those classes. Retain these controls in product compile tests. The probes exercised language mechanics only. No Kx query was executed.
+
+### Fix the overload inputs before generating code
+
+Use the [runtime and tooling catalogs](../surface/README.md) as declarations.
+Use a second index keyed by public receiver and declaration ID for the compiler
+view. Keep both original and substituted signatures, even if erasure changes.
+On the pinned JARs the JDK 25 compiler reports 257,588 public method projections,
+232,568 inherited. In 17,279 projections erasing the substituted signature
+produces a different descriptor from erasing the declaration. Record the
+original ID in all three cases. There are 92 receiver/name/erased-parameter
+groups with two source declarations each. Resolve those through compiled
+calls. Preserve both routes and their applicable Java and C# witnesses.
+Do not generate two identical C# methods to represent a diamond.
+
+Perform the following checks before emission.
+
+1. Preserve the original declaring assembly, qualified type, receiver role,
+   method type arguments, argument order and result shape. Form a C# collision
+   key from the **target** declaring type, final member name, method generic
+   arity and ordered parameter types after substitutions. Include the receiver
+   parameter on static extensions. Normalize aliases, `dynamic` to `object`,
+   tuple names, reference null annotations and method type variable names.
+   Distinguish value from by-reference parameters, collapsing by-reference
+   modifiers for overload identity. Preserve `Nullable<T>` for value types.
+   Return type, static modifier, parameter names, constraints, optional
+   defaults and `params` cannot disambiguate otherwise identical declarations.
+   See the [C# signature rules](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/basic-concepts).
+2. Compare argument and result roles before merging. Alias genuinely equivalent
+   candidates and test both spellings. For different roles require typed
+   operands or an explicit adapter. Compile the shortest ordinary call,
+   explicit type arguments where available, array, list, expanded argument
+   and cancellation-token variants. Reject a compile success selecting the
+   wrong overload. Check the inferred closed symbol in addition to the
+   assignment, including an ordinary call with no target type.
+3. Freeze field/sequence priority at 0, the same-type generic value tuples
+   at −1 and the `params object?[] values` catch-all at −2. Keep the
+   single-scalar parameter name distinct from `values`. For lengths 1 through
+   22 alternate a generated long field and string field in `Select`,
+   `SelectDistinct` and `Row`. Repeat `Row` with alternating long and string
+   values. At 23 require the runtime-degree forms. Do not treat array length
+   as compile-time arity.
+
+The 2026-12-20 signature-only test compiled those 92 assignments and eight
+array, sequence, blob and mixed-role controls for net10.0 and net11.0 under
+C# 14 and 15. The fixture used independent interfaces for dynamic and fixed
+rows. Removing −1 lost all 22 fixed field-row assignments and the field-list
+assignment on every target. An unnamed `object?[]` inferred
+`Row1<object?[]>`, while `Row(values: array)` inferred `RowN`.
+The first spelling cannot silently expand into several slots during rendering.
+Diagnose unsupported scalar arrays and direct the user to the named argument.
+A single `byte[]` must retain its blob codec.
+
+For `a` of type `Field<Long>`, Java `row(a, "x")` actually binds the generic
+value overload `9794cdad7c3d71fd`. jOOQ OSS 3.21.10 infers
+`Row2<Field<Long>,String>` but SQLite returns a Long in the first ordinal.
+Reading that value as a field threw `ClassCastException`. Preserve the
+operation through `Row(a, Val("x"))`, which must infer `Row2<long,string>`.
+Apply KXSQL001 if a query part would occupy a scalar role. Record the
+mixed call as an adaptation, including both the bad inference and the
+corrected consumed value. Keep the separate `Field` and scalar input
+witnesses even when both produce the same SQL. These tests qualify compiler
+mechanics. Run the candidate assembly and generated reader separately.
