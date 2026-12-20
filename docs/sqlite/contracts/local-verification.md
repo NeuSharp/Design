@@ -1,6 +1,6 @@
 # Local evidence and optimization decisions
 
-The three targets for this release are an embedded SQLite connection, a local D1 binding and a local SQLite Durable Object. Follow one [feature](features.tsv) across all three columns and join by ID to the [comparison catalog](experiments.tsv). The last nine rows cover the packets without feature ownership. Each row fixes a comparison, a decisive assertion and a source for the relevant mechanism. Sources do not promise a speedup. The linked [qualification rules](qualifications.md) resolve all P cells. No target requires a deployed service or a customer account.
+The three targets for this release are an embedded SQLite connection, a local D1 binding and a local SQLite Durable Object. Follow one [feature](features.tsv) across all three columns and join by ID to the [comparison catalog](experiments.tsv). The 127 comparisons include ten infrastructure rows for packets without feature ownership. Each row fixes a comparison, a decisive assertion and a source for the relevant mechanism. Sources do not promise a speedup. The linked [qualification rules](qualifications.md) resolve all P cells. No target requires a deployed service or a customer account.
 
 ## What to implement first
 
@@ -28,6 +28,20 @@ A feature cell is a group of required assertions. The 351 cells include 68 N, 72
 For the 34 families beyond the two SQL reference lists, use the same comparison catalog. AST, mutable state, parser and callback rows require ordered traces. Static API rows require compiled positive and negative consumers. Generation rows require clean, unchanged and single-edit builds plus AOT execution. Resource rows require real handles, injected failure, cleanup and a fresh read. No SQL text comparison substitutes for any of these.
 
 Use the same profile, data, seed and observation boundary for both paths. Validate rows including order where specified, multiplicity, exact numeric and binary types, labels, bindings, evaluation counts, affected rows, post-trigger state, transaction visibility, error stage and cleanup **before** measuring. A changed result invalidates every timing for that variant. Distinguish a reference result, a raw provider result, a source fixture and a packaged product. Never infer records for a second profile from a shared compiler result.
+
+## Substituting the host
+
+Keep one set of operation descriptions and independent expectations for the [platform boundary](architecture.md#composing-a-worker). Each run identifies the adapter, host toolchain, input hashes and capabilities. Reuse the cases under the following conditions.
+
+| Run | Required observation |
+| --- | --- |
+| Managed contract | SQ-PORTS swaps two deterministic implementations behind identical contracts. Include failed dispatch, cancellation, scope expiry and owner mismatch. SQ-D1 and SQ-DO consume both from unchanged SQL code. Record bind order, duplicate labels, tagged values, error stage, dispatch and disposal counts. Verify that dropping a capability prevents dependent I/O. |
+| Platform-only bridge | SQ-BRIDGE executes the same applicable contract against real handles in local Wrangler. Verify session identity and bookmarks, batch ordering, cursor exhaustion, nested rollback and callback lifetime. SQ-PACKAGE repeats the bridge qualification through isolated packages. Neither run may import SQL to implement a missing binding. |
+| Source and packaged SQL | Compare direct host controls and the source integration against the same public API exercised by the packaged Worker on both bindings. Check exact results, rollback, zero-dispatch refusals and post-failure reads. Hold SQL shape, seed, slots and expected effects fixed for equivalent capabilities. A test double cannot stand in for a binding. |
+
+Treat a toolchain upgrade as a new candidate. First run [portable verification](nuke.md#portable-verification) and compare the managed API surface against its reviewed baseline. After a stable release add package compatibility validation against that release and run a previously compiled managed consumer. Exercise generated code with the unchanged consumer sources as well. Reject a leaked host type, changed execution dependency or missing analyzer asset.
+
+To qualify a replacement adapter, hold the core, abstractions and SQL executor package bytes fixed. Stage the current and replacement hosts separately with their own locks, bridge signatures and output directories. Rebuild the guest for each. Replay identical cases and compare the observations above, including AOT warnings and independently measured costs. Force a signature mismatch and require failure before a write. Retain the last verified toolchain and bundle until the replacement passes. A changed host capability requires explicit requalification. This batch uses the pinned SharpFlare implementation and doubles only. No second runtime is required for acceptance.
 
 ## Performance evidence
 

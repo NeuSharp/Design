@@ -21,7 +21,8 @@ PRODUCT = {
 }
 CATALOGS = {"docs/sqlite/contracts/features.tsv": 117,
             "docs/sqlite/contracts/qualifications.tsv": 64,
-            "docs/sqlite/contracts/experiments.tsv": 126,
+            "docs/sqlite/contracts/experiments.tsv": 127,
+            "docs/sqlite/contracts/projects.tsv": 7,
             "docs/sqlite/surface/tooling.tsv": 4719, "docs/sqlite/surface/manual.tsv": 1334,
             "docs/sqlite/surface/api.tsv": 25679}
 
@@ -54,6 +55,28 @@ def catalog(name, header):
     return rows
 
 
+def projects(rows):
+    """Check the planned reference graph without a .NET restore or a product checkout."""
+    abstract = "Kx.Cloudflare.Abstractions"
+    adapter = "Kx.Cloudflare.SharpFlare"
+    expected = {
+        "Kx.Sqlite.Generator": ("netstandard2.0", "-", "analyzer"),
+        "Kx.Sqlite": ("net10.0;net11.0", "Kx.Sqlite.Generator", "library"),
+        "Kx.Sqlite.Local": ("net11.0", "Kx.Sqlite", "library"),
+        "Kx.Sqlite.Tool": ("net11.0", "-", "tool"),
+        abstract: ("net10.0", "-", "library"),
+        "Kx.Sqlite.Cloudflare": ("net10.0", f"Kx.Sqlite,{abstract}", "library"),
+        adapter: ("net10.0;net10.0-netwasm", abstract, "library"),
+    }
+    require(distinct([r["project"] for r in rows], "project IDs") == set(expected), "Project roster")
+    for row in rows:
+        name = row["project"]
+        require((row["targets"], row["project_references"], row["candidate"]) == expected[name],
+                f"Project boundary {name}")
+        require(row["shared_test"] == row["portable"] == ("no" if name == adapter else "yes"),
+                f"Portable boundary {name}")
+
+
 def evidence(rows, decisions, comparisons):
     hosts = ("local", "d1", "do")
     counts = Counter(r[h] for h in hosts for r in rows)
@@ -68,9 +91,9 @@ def evidence(rows, decisions, comparisons):
                 row["positive"] != row["negative"], f"Qualification {row['feature']}")
     work = {r["id"]: r["packet"] for r in rows}
     work.update({"SQ-" + k: "SQ-" + k for k in
-                 "BUILD CI SURFACE ORACLE CONSUMER WORKER PACKAGE DIFF ACCEPT".split()})
+                 "BUILD CI PORTS SURFACE ORACLE CONSUMER WORKER PACKAGE DIFF ACCEPT".split()})
     require(len(comparisons) == len(work) and {r["id"]: r["packet"] for r in comparisons} == work
-            and len(set(work.values())) == 26, "Comparison owner or key")
+            and len(set(work.values())) == 27, "Comparison owner or key")
     for row in comparisons:
         require(row["source"].startswith("https://") and len(row["comparison"]) >= 60 and
                 len(row["acceptance"]) >= 60 and row["comparison"] != row["acceptance"],
@@ -111,10 +134,11 @@ def validate(index):
         require(raw.count(b"\n") - 1 == entry["rows"] == CATALOGS[path], f"{path} row count")
         if path.endswith("features.tsv"):
             features(raw.decode().splitlines(), CONTRACTS)
+    projects(catalog("projects", "project targets project_references candidate portable shared_test"))
     evidence(catalog("features", "id contract packet local d1 do feature required_check"),
              catalog("qualifications", "feature host fixture positive negative stage assertion"),
              catalog("experiments", "id packet comparison acceptance source"))
-    print("Verified 351 host policies, 64 decisions and 126 comparisons")
+    print("Verified 7 projects, 351 host policies, 64 decisions and 127 comparisons")
     print(f"Validated {len(specs)} contracts and {len(index['catalogs'])} catalogs")
 
 

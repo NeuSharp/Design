@@ -9,6 +9,20 @@ from checks import load
 
 
 class Damage(unittest.TestCase):
+    def test_host_dependencies_cannot_cross_the_portable_boundary(self):
+        for name, field, value in (
+            ("Kx.Cloudflare.Abstractions", "project_references", "Kx.Sqlite"),
+            ("Kx.Sqlite.Cloudflare", "project_references", "Kx.Sqlite,Kx.Cloudflare.SharpFlare"),
+            ("Kx.Sqlite.Cloudflare", "targets", "net10.0-netwasm"),
+            ("Kx.Cloudflare.SharpFlare", "shared_test", "yes"),
+            ("Kx.Cloudflare.SharpFlare", "portable", "yes"),
+        ):
+            rows = contracts.catalog("projects", "project targets project_references candidate portable shared_test")
+            contracts.projects(rows)
+            next(r for r in rows if r["project"] == name)[field] = value
+            with self.subTest(name=name, field=field), self.assertRaisesRegex(ValueError, "boundary"):
+                contracts.projects(rows)
+
     def test_phase_duplicate_and_revision(self):
         for damage in (lambda x: x.update(implementation_authorized=True),
                        lambda x: x["contracts"][1].update(id="ARCH"),

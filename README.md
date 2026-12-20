@@ -6,6 +6,8 @@ Design contracts for a SQLite-only C# library with jOOQ-style queries, source ge
 
 The [implementation plan and evidence](https://github.com/NeuSharp/Plan/tree/docs/sqlite-jooq/docs/sqlite) live in NeuSharp/Plan. Both reviews target `sqlite`. The Plan pins the exact Design candidate separately.
 
+[The project graph](docs/sqlite/contracts/projects.tsv) separates the portable database interfaces from the SharpFlare implementation. The [binding contract](docs/sqlite/runtime/cloudflare.md) limits the current work to D1 and SQLite-backed Durable Objects. WebSocket transport is a future extension point only.
+
 Follow the [NUKE contract](docs/sqlite/contracts/nuke.md) for Kx. Design uses Python for document verification.
 
 ```sh
@@ -15,7 +17,7 @@ python3 eng/ci/run.py --event pull_request --base origin/sqlite --head HEAD --li
 
 ## 中文导读
 
-[本地验收与优化](docs/sqlite/contracts/local-verification.md)将 117 项行为和另外 9 项工程任务逐项配上对照实验。使用[条件判断表](docs/sqlite/contracts/qualifications.tsv)核对 64 个依赖版本、模块或适配器的组合。云端验证留到后续阶段。
+[本地验收与优化](docs/sqlite/contracts/local-verification.md)将 117 项行为和另外 10 项工程任务逐项配上对照实验。使用[条件判断表](docs/sqlite/contracts/qualifications.tsv)核对 64 个依赖版本、模块或适配器的组合。云端验证留到后续阶段。
 
 [设计索引](docs/sqlite/README.md)按调用方式、SQL 语义和执行环境组织。要核对某个方法，请先查 [jOOQ 重载清单](docs/sqlite/surface/README.md)，再读对应章节和[三端行为矩阵](docs/sqlite/contracts/features.tsv)。矩阵描述目标和验证方法。实际的 JVM、NativeAOT 和 Wrangler 实验记录放在 Plan。
 

@@ -64,15 +64,33 @@ Slots carry integers `[7, 0]`. For this Worker plan emit `(+CAST(? AS INTEGER))`
 
 [NeuSharp/Kx at cc7271b](https://github.com/NeuSharp/Kx/tree/cc7271ba1f76bded94879bd1c0ef5a6f3ae78ac8) is the baseline for the `sqlite` branch. Follow the [NUKE contract](nuke.md) for the existing MSBuild graph, hooks, package rehearsal and target ownership. Its SDK pin is 11.0.101, default TFM net11.0 and MSTest 4.5.3. The identifiers below are design choices pending product implementation. Preserve all existing libraries.
 
+Use the [project contract](projects.tsv) to review the planned graph against Release MSBuild evaluation. It lists **direct project references** including the build-only analyzer edge. External package dependencies appear in the table below. The `portable` and `shared_test` columns specify membership in the isolated build and direct references from the shared test assembly. NUKE must take its actual build graph from the Kx projects.
+
 | Unit | Build and dependency direction |
 | --- | --- |
 | `Kx.Sqlite` | Shared typed DSL, compiler, projection runtime and execution ports. Explicitly clear the inherited singular TargetFramework before setting TargetFrameworks to `net10.0;net11.0`. Target the shared BCL subset and test sources on both. No database provider, compiler service, JDBC, dynamic code or filesystem dependency. |
 | `Kx.Sqlite.Generator` | Analyzer assembly targeting netstandard2.0 bundled under `analyzers/dotnet/cs` in the core package. Compiler dependencies private. Consumers reference core directly when using generation. |
 | `Kx.Sqlite.Local` | net11.0, core and Microsoft.Data.Sqlite 11.0.1. No provider types escape into core. SQLite 3.45.0 floor per [jOOQ dialect](https://github.com/jOOQ/jOOQ/blob/3c58109e7ab69772de75e640852935ee7e284177/jOOQ/src/main/java/org/jooq/SQLDialect.java#L583), with probes for optional modules and later grammar. |
-| `Kx.Sqlite.Cloudflare` | SharpFlare 0.2.1 and core. Mirror the SharpFlare library targets `net10.0;net10.0-netwasm` with NetWasm.Sdk 0.16.1 and verify that the Worker actually selects the guest asset. Package companion bridge inputs as build assets. Keep the Worker application on `SharpFlare.Sdk/0.2.1`, `net10.0-netwasm`. No local provider or native SQLite bundle on this path. |
-| `Kx.Sqlite.Tool` | Local net11.0 tool with `kx-sqlite` command, migration replay and schema export. Restore from an isolated feed for build tests. No design-time connection from a source generator. |
+| `Kx.Cloudflare.Abstractions` | `net10.0`, BCL only. Own the minimal [D1 and Durable Object storage contracts](../runtime/cloudflare.md) in `Bindings/`. Describe borrowed bindings, owned resources, tagged values and failures independently of SQL compiler and interop types. |
+| `Kx.Sqlite.Cloudflare` | `net10.0`, direct production references to `Kx.Sqlite` and `Kx.Cloudflare.Abstractions` only. Own D1 and DO executors, statement plans, capability checks, transaction policy, parameter and result conversion. No Worker SDK or host build assets. |
+| `Kx.Sqlite.Tool` | Local net11.0 tool with a direct Microsoft.Data.Sqlite 11.0.1 dependency, `kx-sqlite` command, migration replay and schema export. Restore from an isolated feed for build tests. No design-time connection from a source generator. |
+| `Kx.Cloudflare.SharpFlare` | `NetWasm.Sdk/0.16.1` library with `net10.0;net10.0-netwasm` after clearing the inherited singular framework. Reference `Kx.Cloudflare.Abstractions` and [SharpFlare 0.2.1](https://github.com/sebastienros/SharpFlare/tree/88b9809fc8d9d5eebc8f53dede2d2a9756c38941). Adapt public bindings first. Supply missing interop, host handle management and the guest-only `buildTransitive/Kx.Cloudflare.SharpFlare.targets` here. No dependency on any SQL project. |
 
-The [SharpFlare baseline](https://github.com/sebastienros/SharpFlare/tree/88b9809fc8d9d5eebc8f53dede2d2a9756c38941) makes a net11-only core unsuitable for the tested guest. A C# library can keep its query engine entirely managed while using a small JS interop adapter for Worker capabilities. Desktop NativeAOT and NetWasm AOT are separate gates. Keep dynamic-code and trimming warnings visible in both.
+The first six projects use `Microsoft.NET.Sdk`. The seventh is the sole library allowed to import the Worker toolchain. Keep the app on `SharpFlare.Sdk/0.2.1`, `net10.0-netwasm`. The pinned guest needs the net10.0 assets of core, SQL executor and abstraction, and the guest-specific assets of both the implementation and SharpFlare. Reject a desktop substitute for either guest asset. Neither a local driver nor a native SQLite library belongs in this Worker. Keep desktop NativeAOT and guest AOT checks independent, including trimming and dynamic-code warnings.
+
+### Composing a Worker
+
+The Worker and the SQL integration fixture directly reference three Kx units, `Kx.Sqlite`, `Kx.Sqlite.Cloudflare` and `Kx.Cloudflare.SharpFlare`. Verify a single transitive `Kx.Cloudflare.Abstractions` shared by both adapters. The platform-only bridge fixture directly references just the implementation among Kx units and verifies its transitive abstraction.
+
+Only the application knows both sides of the boundary. In a D1 request it wraps the live database with `SharpFlareBindings.D1(db)`, then passes the returned `ID1Database` to `CloudflareContexts.D1`. In the receiving object it passes `SharpFlareBindings.DurableObject(State.Storage)` as `IDurableSqlStorage` to `CloudflareContexts.DurableObject`. Both context factories yield a `DslContext`. Dispose the binding wrapper after all work in that scope and before releasing its owner. No global cache of these objects is valid. The [binding contract](../runtime/cloudflare.md) defines ownership, including after an exception or a nested callback.
+
+| Responsibility | Boundary during a host upgrade |
+| --- | --- |
+| SQL and mapping | Core and generated readers operate on `CommandPlan` and `SqlValue`. The SQL executor translates between these and the platform contracts. A change in the host ABI alone must preserve SQL, bind order, ordinal mappings and user code. |
+| Platform contract | Callers see only BCL and abstraction types. Keep existing method signatures, lifetime rules, control flow and failure semantics stable. New capabilities require an explicit opt-in. Adding a required member to a published port can break an existing implementation. |
+| Platform implementation | Isolate SDK types, handles, target-specific compilation, JS imports and exports, generated shim assumptions and bridge packaging here and in the Worker entry project. Prefer a public binding when it proves equivalent to a bridge path. Confirm identical error timing, rollback and cleanup before retiring that path. |
+
+Changing the guest compiler is an adapter and application build change first. Qualify a replacement side by side using the [host substitution checks](local-verification.md#substituting-the-host) before selecting it. The current release requires no second compiler. A real change in provider semantics must reopen the affected capability checks. The shared platform has no standalone `Kx.Cloudflare` umbrella package and adds no transport or messaging API in this batch.
 
 ## Rebinding and statement lifetime
 

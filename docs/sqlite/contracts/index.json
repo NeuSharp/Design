@@ -12,12 +12,12 @@
   "contracts": [
     {
       "id": "ARCH",
-      "revision": 4,
+      "revision": 5,
       "path": "docs/sqlite/contracts/architecture.md"
     },
     {
       "id": "NUKE",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/contracts/nuke.md"
     },
     {
@@ -67,7 +67,7 @@
     },
     {
       "id": "CF",
-      "revision": 4,
+      "revision": 5,
       "path": "docs/sqlite/runtime/cloudflare.md"
     },
     {
@@ -82,7 +82,7 @@
     },
     {
       "id": "VERIFY",
-      "revision": 1,
+      "revision": 2,
       "path": "docs/sqlite/contracts/local-verification.md"
     },
     {
@@ -114,13 +114,18 @@
     },
     {
       "path": "docs/sqlite/contracts/experiments.tsv",
-      "rows": 126,
-      "sha256": "289f3f7beb1b80c59ea62bd8533b65b15dbe4f0c43289c456bebbe7b9b2273f2"
+      "rows": 127,
+      "sha256": "2701f59fed43c081f2b47a4f1c5308b256868c31ab300f2a4313bc09997e523b"
     },
     {
       "path": "docs/sqlite/contracts/qualifications.tsv",
       "rows": 64,
       "sha256": "0e37f40bca5894134428f8fd4b8d4c942b30fb69798f179a106a142eff5a9b18"
+    },
+    {
+      "path": "docs/sqlite/contracts/projects.tsv",
+      "rows": 7,
+      "sha256": "24e28cb9162a3dff65d156cc31f113e16f0ff923d8f068133c6fc15cf54f8b0d"
     }
   ],
   "review": {

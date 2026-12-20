@@ -2,24 +2,57 @@
 
 Run the C# query engine in the Worker. The Worker binding executes the SQL in D1 or in the receiving Durable Object (DO). Keep the [schema, query model, visitor and bind plan](../contracts/architecture.md) shared with [local SQLite](local.md). No local SQLite binary, native loader, JDBC or ADO.NET connection belongs in this Worker.
 
+## Package boundary
+
+`Kx.Cloudflare` names a family of two packages. This SQLite increment needs only D1 and SQL-backed DO storage. Keep the [project references](../contracts/architecture.md#product-layout-and-source-boundary) directional.
+
+| Owner | Contract |
+| --- | --- |
+| SQ-PORTS · `Kx.Cloudflare.Abstractions` | Define small BCL-only interfaces, values, failures and capability reports for the two bindings. Keep fake implementations in tests. No provider, JS, runtime SDK or Kx.Sqlite reference. |
+| SQ-BRIDGE · `Kx.Cloudflare.SharpFlare` | Implement those interfaces over SharpFlare. Reuse a public binding where it preserves the required semantics. Own the version-specific handle access, JS imports, exports, callback dispatch, generated companion and `buildTransitive` assets here. No Kx.Sqlite reference. |
+| SQ-D1 and SQ-DO · `Kx.Sqlite.Cloudflare` | Reference only Kx.Sqlite and Kx.Cloudflare.Abstractions. Implement `IExecutor`, typed transport planning, validation, batch policies, session and transaction semantics, ordinal mapping and translation to SQL errors. No SharpFlare types, guest compiler directives or JS glue. |
+| Worker application | Reference the SQL adapter and concrete SharpFlare implementation together. Bind the SDK resources at the entry point. SQL consumers receive a `DslContext`. |
+
+### Binding contracts
+
+Use `Kx.Cloudflare.Abstractions` as the namespace for these types. Each binding reports its supported operations for the current scope. Report D1 session, session batch, raw ordinal access, sync and async DO transactions and the supported nesting pairs independently. The executor intersects available operations with the qualified SQL profile. An unknown capability is unavailable. A test double can implement the same interfaces without a Worker, JavaScript or SQL engine.
+
+| Port | Operations and invariants |
+| --- | --- |
+| `ID1Commands` | Shared by `ID1Database` and `ID1Session`. `Prepare(sql)` returns an unbound `ID1Statement`. `BatchAsync` accepts an ordered list from exactly this owner and returns one result per entry. Validate every owner and live lease before dispatch. |
+| `ID1Database` and `ID1Session` | Only the database can `OpenSession(constraintOrBookmark)`. Only the session can `GetBookmark()`. Preserve null and the opaque bookmark. Reject interleaved use of the same session. |
+| `ID1Statement` | `Bind` consumes a snapshot of ordered physical values and returns a new owned statement. `RawAsync` returns ordered column labels and positional rows. `RunAsync` returns status and checked metadata. For object-only batch results preserve key presence separately from null. |
+| `IDurableSqlStorage` | `Exec` returns a synchronous `IDurableSqlCursor`. `TransactionSync` runs a synchronous callback to completion. `TransactionAsync` awaits a separate task-returning callback inside the storage transaction. The callback receives a scoped storage port. Invalidate it at callback exit. Keep the managed return value on the caller side of the bridge. |
+| `IDurableSqlCursor` | Expose ordered column names, forward-only positional reads and final counters. Keep duplicate labels and distinguish an empty cursor from a row of nulls. No asynchronous reads or live cursor across a suspension. |
+
+Use a tagged `CloudflareValue` for physical null, finite binary64 number, text and owned bytes. The SQL adapter encodes logical integers and validates projections as specified under [value transport](#value-transport). No SQL type inference, marker rewriting or record construction in either platform package. For object results use explicit keys and the executor's ordinal map. Preserve missing, valid and unsafe metadata distinctly. Read the chosen slice of a typed array once. Never encode the same row as JSON again just to cross a managed interface.
+
+Expose a `CloudflareFailure` carrying operation, phase, optional physical entry index, known provider code, cause and whether submission and completion were observed. Keep SDK exceptions opaque to callers. The SQL adapter alone maps this evidence to logical statement, outcome certainty and the [SQL exception contract](../contracts/services.md). A transport failure after dispatch cannot by itself prove rollback. Asynchronous calls accept cancellation for pre-dispatch checks and retain submitted resources until the host settles.
+
 ## Pinned Worker and entry points
 
-Use [SharpFlare 0.2.1](https://github.com/sebastienros/SharpFlare/tree/88b9809fc8d9d5eebc8f53dede2d2a9756c38941), [SDK settings](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.props) and [SDK target selection](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.targets). Use .NET SDK 11.0.101 as the host, explicitly target `net10.0-netwasm` in the Worker and pin NetWasm.Sdk 0.16.1. Set `SharpFlareDisableImplicitReference=true` under Kx central package management, add a versionless SharpFlare reference and put 0.2.1 in the central version file. Inspect resolved guest assets and keep a lock per compiler host. The experimental WASI target is outside this baseline. Review [toolchain terms](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/docs/_content/SharpFlare/guide/licensing.md) before adopting the compiler for distribution.
+Use [SharpFlare 0.2.1](https://github.com/sebastienros/SharpFlare/tree/88b9809fc8d9d5eebc8f53dede2d2a9756c38941) and .NET SDK 11.0.101 as the host, explicitly target `net10.0-netwasm` in the Worker and pin NetWasm.Sdk 0.16.1. Set `SharpFlareDisableImplicitReference=true` in the Worker under Kx central package management, add a versionless SharpFlare reference and put 0.2.1 in the central version file. Inspect resolved guest assets and keep a lock per compiler host. The experimental WASI target is outside this baseline. [SDK settings](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.props#L25) import NetWasm before [target selection](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.targets#L97-L101). Verify actual imports and restore inputs when changing compilers. Review [toolchain terms](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/docs/_content/SharpFlare/guide/licensing.md) before adopting the compiler for distribution.
 
 ```csharp
 // Worker's FetchAsync
 using var db = env.GetD1("DB");
-var ctx = CloudflareContexts.D1(db);
+using var d1 = SharpFlareBindings.D1(db);
+var ctx = CloudflareContexts.D1(d1);
 var rows = await ctx.Select(User.Id, User.Name).From(User).Where(User.Id.Eq(id)).FetchAsync();
 
 // Inside the DurableObjectBase instance's FetchAsync
-var local = CloudflareContexts.DurableObject(State.Storage);
+using var storage = SharpFlareBindings.DurableObject(State.Storage);
+var local = CloudflareContexts.DurableObject(storage);
 var count = local.SelectCount().From(User).FetchSingle().Value1();
 ```
 
-Expose `CloudflareContexts.D1(CfD1Database database)` and `CloudflareContexts.DurableObject(CfDurableObjectStorage storage)` returning `DslContext`. Require the `SharpFlare.Bindings` wrappers in this adapter only. The context borrows its handle for the current operation scope. Reject null, unavailable, disposed or expired handles. Release every adapter-owned statement, session, cursor and callback in reverse acquisition order. Never hold a request binding in a global cache. Acquire the DO storage inside the addressed instance. A namespace or stub only routes a request. Migrate the class with `new_sqlite_classes`. An existing KV-only class cannot be assumed to offer SQL.
+Expose `CloudflareContexts.D1(ID1Database database)` and `CloudflareContexts.DurableObject(IDurableSqlStorage storage)` returning `DslContext`. The partial `CloudflareContexts` class belongs to the SQL adapter. Only the implementation package's `SharpFlareBindings.D1(CfD1Database database)` and `SharpFlareBindings.DurableObject(CfDurableObjectStorage storage)` accept SDK wrappers at the composition boundary.
+
+The binding factories return disposable scope adapters borrowing those SDK resources. Dispose the D1 adapter before the caller releases the database. Leave DO storage ownership with the addressed instance. The SQL context borrows the adapter for the operation. Database, storage, session, statement and cursor ports implement `IDisposable`. Release owned resources and callback registrations exactly once in reverse acquisition order. Scope disposal invalidates descendants, including contexts retained past the request. Reject null, unavailable, cross-scope, disposed or expired inputs before host calls. Never hold a request binding in a global cache. A namespace or stub only routes a request. Migrate the class with `new_sqlite_classes`. An existing KV-only class cannot be assumed to offer SQL.
 
 ## Operation mapping
+
+The SQL executor chooses an operation through the ports above. The SDK names in this table identify the corresponding implementation inside `Kx.Cloudflare.SharpFlare`.
 
 | Logical operation | D1 | DO SQLite |
 | --- | --- | --- |
@@ -46,7 +79,7 @@ Validate one complete parsed statement per prepared operation, including plain S
 
 ### D1 sessions
 
-The adapter provides extension methods `D1Session WithSession(this DslContext ctx, string constraintOrBookmark = "first-unconstrained")`, `DslContext D1Session.Dsl()` and `string? D1Session.GetBookmark()`. The wrapper implements `IDisposable`. Fail before I/O on a non-D1 context, null or empty input, nested session creation or use after disposal.
+The SQL adapter provides the extension method `D1Session WithSession(this DslContext ctx, string constraintOrBookmark = "first-unconstrained")` and instance methods `DslContext D1Session.Dsl()` and `string? D1Session.GetBookmark()`. The wrapper owns one `ID1Session` and implements `IDisposable`. Fail before I/O on a non-D1 context, null or empty input, nested session creation or use after disposal.
 
 ```csharp
 using var session = ctx.WithSession(previousBookmark ?? "first-primary");
@@ -110,14 +143,26 @@ The [D1 SQL reference](https://developers.cloudflare.com/d1/sql-api/sql-statemen
 
 SharpFlare 0.2.1 exposes neither D1 sessions nor DO transaction callbacks on the public wrappers. Its [generated shim](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Tasks/GenerateSharpFlareWorkerTask.cs#L649-L721) creates `sharpflare.host` and the session used for JS exports. Keep a small, pinned companion generated at Worker build time.
 
+Keep the internal ABI identifier `kx.cf.sqlite.v1` in the SharpFlare implementation and its companion. Generate a manifest with the identifier, exact host versions, operation names, parameter and result layouts, sync or promise mode, value tags, required exports and module digests. Check it against both managed and host signatures after linking. Reject a mismatched pair at build time and check the ABI on initialization before accepting an operation. Neither SQL assembly nor the abstractions package may depend on this private identifier.
+
 1. Emit reachable, typed `[JSImport]` methods plus one synchronous and one asynchronous `[JSExport]` dispatcher in the guest. Use the public database and storage `Handle` only under NETWASM. Keep the shared library independent of JS. Verify the real `interop.json` import/export names and signatures in Release after trimming.
-2. After SharpFlare emits its worker bundle, generate a sibling entry module from the pinned shim. Validate input SDK, host ABI, expected module structure and single insertion points. Compose the original host with namespaced imports and bind dispatchers to **that session's** exports. Preserve all generated named DO exports, imports and the default Worker. Point Wrangler at the sibling. Never patch installed packages. Reject missing, ambiguous or changed inputs at build time. Repeat the build and compare generated bytes.
+2. Generate the sibling entry from the pinned shim with one guest-application target using `AfterTargets="SharpFlareBuildWorker"` on the [0.2.1 NetWasm path](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.targets#L143-L154). Two independent hooks on Build would leave their relative order unspecified. Verify exactly one import and one generated entry for each application build. Fail the artifact check if the SDK target did not run or its expected output is missing. Validate input SDK, host ABI, expected module structure and single insertion points. Compose the original host with namespaced imports and bind dispatchers to **that session's** exports. Preserve all generated named DO exports, imports and the default Worker. Point Wrangler at the sibling. Never patch installed packages. Reject missing, ambiguous or changed inputs at build time. Repeat the build and compare generated bytes.
 3. The session bridge owns a real `withSession` handle. Its prepared, batch and bookmark calls retain the same handle until disposal. The ordinal bridge consumes `cursor.raw()` once, pairs values with `columnNames`, normalizes tagged bytes and finite numbers, then reads `rowsRead` and `rowsWritten`. Guard against object-name collisions and non-finite values before stringification. Where the SDK JSON wrappers erase required information, perform conversion in the bridge.
 4. Register each transaction callback using a unique token scoped to the current Wasm instance, operation and object. Invoke the managed export *inside* the host transaction. Store the managed result or exception in the operation frame, return an explicit success/failure status, and throw from JS on failure **inside the closure**. Propagate the original failure after rollback. Only the async route may await. Trap invalid, reused, missing or late tokens and mismatched invocation identity. Dispose tokens in finally on either side, including rejected promises and session loss. Do not retain request handles beyond a live callback.
 5. If a bridge capability is missing, keep verified direct operations usable. Fail a dependent operation as `CapabilityUnavailable` before dispatch. A packaging or probe failure blocks claiming that capability. Never mix requests to fake transactions, sequential consistency or cursor semantics.
-6. Translate [D1 errors](https://developers.cloudflare.com/d1/observability/debug-d1/), false success flags, malformed response lengths and DO exceptions into the [shared error contract](../contracts/services.md). Record stage, operation index and provider code when trustworthy. Keep raw messages containing SQL out of logs. D1 sync calls fail without blocking. Check cancellation before dispatch. Once submitted, settle the real task and preserve the known or unknown write outcome. No automatic retry of a write, callback or batch. Keep service retry metrics distinct from client dispatches.
+6. Capture [D1 errors](https://developers.cloudflare.com/d1/observability/debug-d1/), false success flags, malformed response lengths and DO exceptions at the binding boundary. Preserve the first failure through cleanup. Translate it in the SQL executor using the [shared error contract](../contracts/services.md). Record stage, operation index and provider code when trustworthy. Keep raw messages containing SQL out of logs. D1 sync calls fail without blocking. Check cancellation before dispatch. Once submitted, settle the real task and preserve the known or unknown write outcome. No automatic retry of a write, callback or batch. Keep service retry metrics distinct from client dispatches.
 
 D1 accepts [neither a per-query timeout nor an AbortSignal](https://developers.cloudflare.com/d1/worker-api/d1-database/). A [lost response or caller deadline](https://developers.cloudflare.com/d1/best-practices/retry-queries/) cannot establish rollback. Preserve a known service success before decoding result values, including any failure in the bridge. If confirmation is lost, mark the write `Unknown`. A fresh independent read is a test witness and cannot retroactively justify replay. Exercise [conflict algorithms](transactions.md) separately from the explicit transaction-control ban.
+
+## Replacement and regression checks
+
+1. In SQ-PORTS supply test bindings and capture operation order, arguments, callback counts, result positions and release counts. In SQ-D1 and SQ-DO, replay the SQL adapters against these bindings. Require zero host calls for stale leases, cross-session batches, unsupported callbacks and pre-dispatch cancellation. Inject a late exception, a truncated result and a repeated handle. Keep the first failure and release each owned resource once. Repeat the managed tests in [portable verification](../contracts/nuke.md#portable-verification) with no SharpFlare or NetWasm assets. Check direct and transitive references and exported signatures.
+2. Replay the binding contract on the SQ-BRIDGE source guest and require actual D1 and DO evidence from the packaged Worker under local Wrangler. Reject a changed ABI, missing callback export, swapped sync and async signature, changed shim anchor or leaked SDK dependency. Confirm the [transaction and batch outcomes](transactions.md), including failed inner and outer scopes, with fresh reads. A substitute alone cannot establish a binding capability.
+3. On any SDK, compiler, shim or compatibility-date change, retain the last passing candidate. First change only the implementation, host tooling and composition root. Reuse the same abstraction, SQL packages and consumer sources. Compare public API, actual asset selection, generated SQL and binds, rows, outcomes, error categories and lease counts against the pinned controls. Keep separate host locks, manifests and results. Requalify the replacement before retiring the old path. Retire a companion operation only when a public binding passes the same positive and negative cases. A changed public contract requires its own compatibility review. No second runtime is required for this SQLite increment.
+
+## Future WebSocket feasibility
+
+SharpFlare 0.2.1 already exposes [DO socket acceptance and lookup](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/Bindings/CfDurableObject.cs#L387-L415) and [text, binary, close and error callbacks](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/DurableObjectBase.cs#L75-L114). This gives a future SignalR transport a plausible path through a separate socket abstraction in the same package family. A DO can lose its in-memory state during [hibernation](https://developers.cloudflare.com/durable-objects/best-practices/websockets/). Connection recovery and Hub protocol compatibility remain unverified. Keep socket lifetimes independent of disposable SQL scopes. Defer design until the Java implementation matures. This SQLite increment adds no WebSocket or SignalR API, project, task, dependency, test or acceptance claim.
 
 ## Disposable bridge experiment
 

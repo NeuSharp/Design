@@ -8,7 +8,13 @@ ctx.select(USER.ID, USER.NAME).from(USER).where(USER.ID.eq(id)).fetch();
 await ctx.Select(User.Id, User.Name).From(User).Where(User.Id.Eq(id)).FetchAsync();
 ```
 
-Keep jOOQ clause order, method families, aliases, argument roles, inferred degrees and legal continuations. The C# translation uses PascalCase, typed delegates and async terminals. SQL construction remains pure managed code. SharpFlare interop and the local driver sit at the boundary. A request never needs an expression compiler or reflection-based record builder.
+Keep jOOQ clause order, method families, aliases, argument roles, inferred degrees and legal continuations. The C# translation uses PascalCase, typed delegates and async terminals. SQL construction remains pure managed code. A request never needs an expression compiler or reflection-based record builder.
+
+## SQLite and the Cloudflare packages
+
+The [project graph](contracts/architecture.md#product-layout-and-source-boundary) separates the SQL executor from the host binding. `Kx.Sqlite.Cloudflare` consumes `Kx.Cloudflare.Abstractions`. The Worker supplies `Kx.Cloudflare.SharpFlare` for each live request or object scope. Both platform packages are independent of the SQL engine. This phase covers only the D1 and Durable Object SQLite operations required by the [binding contract](runtime/cloudflare.md). Future WebSocket use is a feasibility note only.
+
+Run the proposed [portable verification](contracts/nuke.md#portable-verification) on a clean machine without a Worker toolchain. The full three-profile verdict also requires [the original controls and packaged Worker](contracts/local-verification.md#substituting-the-host). A passing test double gives no credit for Cloudflare behavior.
 
 ## Reading order
 
@@ -33,7 +39,7 @@ Keep jOOQ clause order, method families, aliases, argument roles, inferred degre
 
 ## Coverage contract
 
-Join the [126 comparisons](contracts/experiments.tsv) by feature or infrastructure packet to the [three-host matrix](contracts/features.tsv). For every conditional cell join by both feature and host. Run the prescribed controls on the locked local stack. Future remote measurements are separate from this acceptance.
+Join the [127 comparisons](contracts/experiments.tsv) by feature or infrastructure packet to the [three-host matrix](contracts/features.tsv). For every conditional cell join by both feature and host. Run the prescribed controls on the locked local stack. Future remote measurements are separate from this acceptance.
 
 The [contract index](contracts/index.json) fixes revisions. [api.tsv](surface/api.tsv) enumerates 25,679 runtime declarations and inherited candidates, including 22,237 methods. Add [4,719 metadata and generator declarations](surface/tooling.tsv) and [1,334 manual topics and examples](surface/manual.tsv). The [review queues](surface/README.md) account for 31,732 keys across these three inputs. The [feature matrix](contracts/features.tsv) groups required behaviors into 117 rows. Each row maps to a contract, a Plan owner and a falsifiable test. A row can require many overloads, extensions and combinations. Read it alongside the [SQLite language index](https://sqlite.org/lang.html) and the complete [jOOQ SQL building manual](https://www.jooq.org/doc/3.21/manual/sql-building/). Include SQL builders, context and detached entry points, mutable models, generated APIs, execution and ancillary services. Java-only infrastructure, third-party SPI classes and unsupported database dialects need explicit dispositions. Preserve every SQLite-capable spelling even if an annotation omits SQLite. Keep independently implemented improvements such as post-window filtering labelled separately from OSS behavior.
 

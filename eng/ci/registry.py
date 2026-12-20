@@ -36,6 +36,7 @@ REGISTRATIONS = (
     Registration(("eng/ci/README.md", "README.md", "CURRENT-PHASE.md", "docs/sqlite/*.md"), ("contracts",)),
     Registration(("eng/ci/*.py", ".github/workflows/*.yml"), ("infrastructure",)),
     Registration(("docs/sqlite/contracts/features.tsv", "docs/sqlite/contracts/experiments.tsv",
+                  "docs/sqlite/contracts/projects.tsv",
                   "docs/sqlite/contracts/qualifications.tsv"), ("contracts",)),
     Registration(("docs/sqlite/contracts/index.json", "docs/sqlite/surface/README.md",
                   "docs/sqlite/surface/api.tsv", "docs/sqlite/surface/tooling.tsv",
