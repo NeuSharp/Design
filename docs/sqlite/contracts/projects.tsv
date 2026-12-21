@@ -1,0 +1,8 @@
+project	targets	project_references	candidate	portable	shared_test
+Kx.Sqlite.Generator	netstandard2.0	-	analyzer	yes	yes
+Kx.Sqlite	net10.0;net11.0	Kx.Sqlite.Generator	library	yes	yes
+Kx.Sqlite.Local	net11.0	Kx.Sqlite	library	yes	yes
+Kx.Sqlite.Tool	net11.0	-	tool	yes	yes
+Kx.Cloudflare.Abstractions	net10.0	-	library	yes	yes
+Kx.Sqlite.Cloudflare	net10.0	Kx.Sqlite,Kx.Cloudflare.Abstractions	library	yes	yes
+Kx.Cloudflare.SharpFlare	net10.0;net10.0-netwasm	Kx.Cloudflare.Abstractions	library	no	no
