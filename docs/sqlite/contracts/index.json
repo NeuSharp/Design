@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "status": "candidate",
+  "status": "integrated",
   "implementation_authorized": false,
   "upstream": {
     "jooq": "3.21.10",

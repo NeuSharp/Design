@@ -113,7 +113,7 @@ def evidence(rows, decisions, comparisons):
 def validate(index):
     keys(index, "schema_version status implementation_authorized upstream contracts catalogs review product")
     require(type(index["schema_version"]) is int and index["schema_version"] == 1 and
-            index["status"] == "candidate" and index["implementation_authorized"] is False, "Phase drift")
+            index["status"] == "integrated" and index["implementation_authorized"] is False, "Phase drift")
     require(index["upstream"] == {
         "jooq": "3.21.10", "commit": "3c58109e7ab69772de75e640852935ee7e284177",
         "sharpflare": "0.2.1", "sharpflare_commit": "88b9809fc8d9d5eebc8f53dede2d2a9756c38941",

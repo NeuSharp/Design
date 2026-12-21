@@ -33,7 +33,8 @@ class Damage(unittest.TestCase):
                 contracts.projects(rows)
 
     def test_phase_duplicate_and_revision(self):
-        for damage in (lambda x: x.update(implementation_authorized=True),
+        for damage in (lambda x: x.update(status="candidate"),
+                       lambda x: x.update(implementation_authorized=True),
                        lambda x: x["contracts"][1].update(id="ARCH"),
                        lambda x: x["contracts"][0].update(revision=0),
                        lambda x: x["catalogs"][0].update(sha256="0" * 64)):

@@ -4,7 +4,7 @@ Design contracts for a SQLite-only C# library with jOOQ-style queries, source ge
 
 [Start with the architecture and examples](docs/sqlite/README.md) · [Current phase](CURRENT-PHASE.md) · [Contract index](docs/sqlite/contracts/index.json) · [Document CI](eng/ci/README.md)
 
-The [implementation plan and evidence](https://github.com/NeuSharp/Plan/tree/docs/sqlite-jooq/docs/sqlite) live in NeuSharp/Plan. Both reviews target `sqlite`. The Plan pins the exact Design candidate separately.
+The [implementation plan and evidence](https://github.com/NeuSharp/Plan/tree/sqlite/docs/sqlite) live on the `sqlite` branch of NeuSharp/Plan. Start with that branch and use the exact revision of this repository named in [design-inputs.json](https://github.com/NeuSharp/Plan/blob/sqlite/docs/sqlite/design-inputs.json). Fetch both repositories from `sqlite`. No review branch is needed.
 
 [The project graph](docs/sqlite/contracts/projects.tsv) separates the portable database interfaces from the SharpFlare implementation. The [binding contract](docs/sqlite/runtime/cloudflare.md) limits the current work to D1 and SQLite-backed Durable Objects. WebSocket transport is a future extension point only.
 
