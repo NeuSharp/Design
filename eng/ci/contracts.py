@@ -8,7 +8,7 @@ import csv
 from checks import check_links, distinct, keys, load, require
 
 ROOT = Path("docs/sqlite")
-CONTRACTS = set("ARCH NUKE API QUERY EXPR DML DDL SERV MAP GEN LOCAL CF TX SCOPE VERIFY QUAL".split())
+CONTRACTS = set("ARCH NUKE API QUERY EXPR DML DDL SERV MAP GEN LOCAL CF TX SCOPE VERIFY QUAL UPGRADE".split())
 PRODUCT = {
     "repository": "NeuSharp/Kx",
     "branch": "sqlite",
@@ -23,6 +23,7 @@ CATALOGS = {"docs/sqlite/contracts/features.tsv": 117,
             "docs/sqlite/contracts/qualifications.tsv": 64,
             "docs/sqlite/contracts/experiments.tsv": 127,
             "docs/sqlite/contracts/projects.tsv": 7,
+            "docs/sqlite/contracts/upgrades.tsv": 10,
             "docs/sqlite/surface/tooling.tsv": 4719, "docs/sqlite/surface/manual.tsv": 1334,
             "docs/sqlite/surface/api.tsv": 25679}
 
@@ -42,7 +43,7 @@ def features(lines, contracts):
         ids.append(key)
         used.add(contract)
     distinct(ids, "feature IDs")
-    require(used == contracts - {"SCOPE", "NUKE", "VERIFY", "QUAL"}, "Missing contract coverage")
+    require(used == contracts - {"SCOPE", "NUKE", "VERIFY", "QUAL", "UPGRADE"}, "Missing contract coverage")
 
 
 def catalog(name, header):
@@ -75,6 +76,15 @@ def projects(rows):
                 f"Project boundary {name}")
         require(row["shared_test"] == row["portable"] == ("no" if name == adapter else "yes"),
                 f"Portable boundary {name}")
+
+
+def upgrades(rows):
+    owners = "BUILD CI PORTS BRIDGE D1 DO PACKAGE CONSUMER WORKER ACCEPT".split()
+    expected = [(f"U{i:02d}", "SQ-" + name) for i, name in enumerate(owners, 1)]
+    require([(row["id"], row["packet"]) for row in rows] == expected, "Upgrade check ownership")
+    for row in rows:
+        controls = {row[key].strip() for key in ("baseline", "fault", "replacement")}
+        require(len(controls) == 3 and all(len(v) >= 32 for v in controls), f"Upgrade arms {row['id']}")
 
 
 def evidence(rows, decisions, comparisons):
@@ -135,6 +145,7 @@ def validate(index):
         if path.endswith("features.tsv"):
             features(raw.decode().splitlines(), CONTRACTS)
     projects(catalog("projects", "project targets project_references candidate portable shared_test"))
+    upgrades(catalog("upgrades", "id packet baseline fault replacement"))
     evidence(catalog("features", "id contract packet local d1 do feature required_check"),
              catalog("qualifications", "feature host fixture positive negative stage assertion"),
              catalog("experiments", "id packet comparison acceptance source"))

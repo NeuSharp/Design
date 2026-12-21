@@ -12,12 +12,12 @@
   "contracts": [
     {
       "id": "ARCH",
-      "revision": 5,
+      "revision": 6,
       "path": "docs/sqlite/contracts/architecture.md"
     },
     {
       "id": "NUKE",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/contracts/nuke.md"
     },
     {
@@ -67,12 +67,12 @@
     },
     {
       "id": "CF",
-      "revision": 5,
+      "revision": 6,
       "path": "docs/sqlite/runtime/cloudflare.md"
     },
     {
       "id": "TX",
-      "revision": 3,
+      "revision": 4,
       "path": "docs/sqlite/runtime/transactions.md"
     },
     {
@@ -82,13 +82,18 @@
     },
     {
       "id": "VERIFY",
-      "revision": 2,
+      "revision": 3,
       "path": "docs/sqlite/contracts/local-verification.md"
     },
     {
       "id": "QUAL",
       "revision": 1,
       "path": "docs/sqlite/contracts/qualifications.md"
+    },
+    {
+      "id": "UPGRADE",
+      "revision": 1,
+      "path": "docs/sqlite/runtime/upgrades.md"
     }
   ],
   "catalogs": [
@@ -126,6 +131,11 @@
       "path": "docs/sqlite/contracts/projects.tsv",
       "rows": 7,
       "sha256": "24e28cb9162a3dff65d156cc31f113e16f0ff923d8f068133c6fc15cf54f8b0d"
+    },
+    {
+      "path": "docs/sqlite/contracts/upgrades.tsv",
+      "rows": 10,
+      "sha256": "be52cc30e67d9b544cbc0df936a3bd51a01051ca2800f1e044c037a7a5870617"
     }
   ],
   "review": {

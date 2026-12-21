@@ -9,6 +9,15 @@ from checks import load
 
 
 class Damage(unittest.TestCase):
+    def test_upgrade_evidence_has_separate_owners_and_faults(self):
+        rows = contracts.catalog("upgrades", "id packet baseline fault replacement")
+        contracts.upgrades(rows)
+        with self.assertRaisesRegex(ValueError, "ownership"):
+            contracts.upgrades(rows[:-1])
+        rows[0]["replacement"] = rows[0]["baseline"]
+        with self.assertRaisesRegex(ValueError, "Upgrade arms U01"):
+            contracts.upgrades(rows)
+
     def test_host_dependencies_cannot_cross_the_portable_boundary(self):
         for name, field, value in (
             ("Kx.Cloudflare.Abstractions", "project_references", "Kx.Sqlite"),

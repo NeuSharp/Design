@@ -23,6 +23,7 @@ Run the proposed [portable verification](contracts/nuke.md#portable-verification
 | ARCH | [Pipeline and packages](contracts/architecture.md) | What owns scopes, SQL, slots, results and resources? |
 | NUKE | [Kx build, hooks and CI](contracts/nuke.md) | How do MSBuild discovery, NUKE targets and real package consumers agree? |
 | VERIFY | [Local verification and optimizations](contracts/local-verification.md) | Which baseline, failure and measurement must each owner preserve? |
+| UPGRADE | [Host compatibility](runtime/upgrades.md) and [ten checks](contracts/upgrades.tsv) | Can the same portable assemblies, generated readers and consumer sources run under the replacement host? |
 | QUAL | [Conditional capabilities](contracts/qualifications.md) | Which operation, fallback or refusal applies on each host? |
 | SCOPE | [Upstream inventory and regeneration](surface/README.md) | Which overload, ancestor, annotation and edition are being compared? |
 | API | [C# types and fluent syntax](api/csharp.md) | Which call is legal and what does the compiler infer? |

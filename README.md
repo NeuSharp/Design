@@ -8,6 +8,8 @@ The [implementation plan and evidence](https://github.com/NeuSharp/Plan/tree/doc
 
 [The project graph](docs/sqlite/contracts/projects.tsv) separates the portable database interfaces from the SharpFlare implementation. The [binding contract](docs/sqlite/runtime/cloudflare.md) limits the current work to D1 and SQLite-backed Durable Objects. WebSocket transport is a future extension point only.
 
+The [host upgrade procedure](docs/sqlite/runtime/upgrades.md) separates changes to the guest toolchain from changes to selected assemblies, generated code and public behavior. The [ten checks](docs/sqlite/contracts/upgrades.tsv) apply to existing packets. A future .NET 12 host still needs its own qualification.
+
 Follow the [NUKE contract](docs/sqlite/contracts/nuke.md) for Kx. Design uses Python for document verification.
 
 ```sh
