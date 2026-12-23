@@ -17,9 +17,11 @@
 
 [固定驱动第 291–335 行](https://github.com/dotnet/roslyn/blob/1324e1d34a0490454837a22370e75bbaeecffb87/src/Compilers/Core/Portable/SourceGeneration/GeneratorDriver.cs#L291-L335) 在建立常量树后才加入用户 compilation。标记的 hint 固定为 `Kx.Core.Markers.59c24d1ad668cb54d8634b4c.g.cs`，不可在 PostInit 获取 AssemblyName。普通发射从 CompilationProvider 只投影可比较的程序集简单名。四段间各一个 LF，末尾无 LF。程序集 Demo 下的 Shop.App 和 Shop.ILookup 分别得到 `Kx.Core.Composition.21ac700c61fc3c0f207ffbe7.g.cs` 和 `Kx.Aop.Proxy.82fa3b3292afbf00da633a81.g.cs`。
 
-1. 每次 Initialize 只建一个内部 KxOutputs，负责注册增量节点，禁止存活到生成器实例或 static 字段。各特性通过 `Add(IncrementalValuesProvider<OutputClaim> claims)` 提交声明，通过 `OnBound(Action<IncrementalValueProvider<ConflictSet>> bind)` 登记自己的发射管线。全部 Register 完成后调用一次 `Seal()`，按模块固定顺序 Combine 各自 Collect 的最小声明键，冻结冲突集，再逐一挂接 bind。二次 Seal 或 Seal 后注册在驱动测试中直接失败。禁止在不同特性的 SourceProductionContext 回调之间传递可变字典。
-2. OutputClaim 由生成单元 (Module,Owner)、Role、Hint 和预留的 C# 名称组成，多个输出按声明重复提交。名称比较使用命名空间和完整嵌套类型名、泛型元数、成员种类与 C# 重载签名。非方法与同名方法互斥，方法间忽略返回类型、可空性和参数名，ref/in/out 在重载键中归入同一组。partial 扩展只申报新增成员。用户已有符号在同一语义读取中解析，预留名冲突沿用领域专属码。Hint 按 OrdinalIgnoreCase 检查，C# 名称按 Ordinal 检查。ConflictSet 只含冲突单元及原因的有序去重值，位置由各自诊断支路补回。
-3. 每个 bind 合入自己单元的冲突结果后再做值比较。冲突的单元整组不发射，同一个聚合表有一项失败即不发布该表。直接依赖无效生成单元的输出也要停发，保留独立根。只把冲突状态传给发射端，禁止从生成后的树补读声明。换行、移动或新增无关声明均不应更改现有业务源码。删除输入后 Roslyn 可重新对齐索引，按输出身份和字节判断变化，不把位置重排误判为领域产物变化。
+1. 每次 Initialize 只建一个内部 KxOutputs。保留 `Add(IncrementalValuesProvider<OutputClaim> claims)`，新增 `AddUnits(IncrementalValuesProvider<UnitState> units)`，发射注册为 `OnBound(Action<IncrementalValueProvider<BindingSet>> bind)`。全部 Register 后只调用一次 `Seal()`，按模块固定顺序 Combine 各自 Collect 的键集，建立 BindingSet，再挂接各 bind。二次 Seal 或 Seal 后注册在驱动测试中直接失败。不得把对象保留到生成器实例、static 字段或让 SourceProductionContext 回调共享可变字典。
+2. `UnitKey(Module,Owner)` 在当前消费编译内唯一。模块先按所有者合并 partial 和角色，每单元提交恰一份 `UnitState(UnitKey Key, bool LocalValid, ImmutableArray<UnitKey> Requires)`，即使失败、无可声明名称也要提交。Requires 按 Module、Owner 的 Ordinal 排序去重，只列本轮将直接调用的生成单元。如同编译中 Rpc 适配器依赖被标记 DTO 的 (Serialization,完整类型名)，AI 聚合表依赖各 ToolInvoker。已编译引用改核对公开签名。用户工厂体、不同插件的预期输出一律不建边。多个角色不能提交互相掩盖的有效位。
+3. 每个有效单元按角色提交 OutputClaim，含 UnitKey、Role、Hint 和预留的 C# 名称。名称键使用命名空间、完整嵌套类型名、泛型元数、成员种类与 C# 重载签名。非方法与同名方法互斥，方法间忽略返回类型、可空性和参数名，ref/in/out 在重载键中归入同一组。partial 扩展只申报新增成员。用户符号占名在本地检查，沿用领域专属码。Hint 用 OrdinalIgnoreCase，C# 名称用 Ordinal。提交状态和声明均按内容比较，不含位置。
+4. Seal 先收齐本地无效键，再对本地有效声明同时求全部名称冲突，双方都失效。若 Requires 指向未提交的键，直接请求者报一次 KXGEN002，定位请求标记并列出缺失单元。已提交但失败的上游只由原单元报错。对这三类种子沿反向边入队，每键最多出队一次，直到没有新增失效项。聚合表整组停发。独立单元继续。闭包只传递无效性，不按到达次序执行生产回调。
+5. BindingSet 是按键排序的不可变结果，含每键 CanEmit 和仅本键应报的原因。每个 bind 先投影本键再比较，诊断支路用当前树补回位置，发射支路只取内容和 CanEmit。false 撤销该键全部旧输出，恢复为 true 后重新发射。禁止从生成树补读声明。删除输入后按输出身份和字节判断变化，位置重排单列。
 
 ## 特性登记与版本协定
 
@@ -43,6 +45,21 @@
 | AI | KxTool | ToolInvoker，静态声明类。ToolCatalog，@assembly |
 | Harness | KxAgent | AgentTable，@assembly |
 
+### 领域注册接口
+
+领域在同一插件的 `Features/<PascalModule>/` 提供 internal static 类，实现 `void Register(IncrementalGeneratorInitializationContext context, KxOutputs outputs)`。命名追踪点为 `Kx.<Module>.Read`、`.Bind`、`.Emit`。驱动提供以下 internal 接口，不向应用导出。领域只注册管线，由驱动最后 Seal。
+
+- `outputs.AddUnits(IncrementalValuesProvider<UnitState> units)` 接收每个所有者唯一的 `UnitState(UnitKey Key, bool LocalValid, ImmutableArray<UnitKey> Requires)`。`UnitKey(string Module,string Owner)` 使用模块名和完整元数据名或 @assembly。无效单元也须提交。Requires 仅列直接调用的当前编译内生成单元，按键 Ordinal 排序去重，不读生成树，不能追踪用户方法体。
+- `outputs.Add(IncrementalValuesProvider<OutputClaim> claims)` 接收本地有效单元的各角色声明，包含键、角色、hint 和新增 C# 名称。`outputs.OnBound(Action<IncrementalValueProvider<BindingSet>> bind)` 登记消费管线。先按本键投影 `BindingSet.CanEmit(UnitKey key)` 和 `BindingSet.Reasons(UnitKey key)`（有序的本地冲突或缺失键），再比较内容。仅 CanEmit 为 true 的单元调用 AddSource。局部错误由读取方报告，依赖失败不另报。签名核对、位置更新与发射分支分开。
+
+### v1 诊断清单
+
+以下是与 Analyzers 独立比对的生成器保留 ID。每项由 KX、所列前缀和从 001 到上限的连续三位十进制后缀拼成。驱动维护这份清单，领域新增先更新清单和金标，再登记实现。部分集成时仍保留完整号段，实际发出的描述符只对已登记项查全。
+
+`GEN 004, DI 006, AOP 007, CONFIGURATION 003, VALIDATION 005, SECURITY 004, CACHE 002, SERIALIZATION 005, HTTP 003, SIGNALR 002, RPC 006, MESSAGING 002, INTEGRATION 003, EXECUTION 003, AI 003, HARNESS 002`。另保留独立 SQLite 前缀 SG 001–009，不并入上述驱动。
+
+### 运行库版本
+
 **格式版本与包版本分离。** 每个支持生成或专属分析规则的 Kx 运行时程序集（包括消费声明需要的 RPC 桥）以 BCL 的 `[assembly: AssemblyMetadata("Kx.Generation", "1")]` 表明生成协议。这个整数只描述标记和调用约定，不是程序集版本、NuGet 版本、消息 Version、持久化 Schema 或 JSON 类型版本。生成器不向消费者代码注入运行时版本探测。Roslyn 只核对当前特性实际触达的 Kx 引用，不检查无关包。开发版和发布版使用同一值。
 
 1. 当声明命中后按程序集简单名与类型元数据名识别，再读取已引用程序集的 AssemblyMetadata。缺失、重复或不认识的值记 KXGEN001。版本 1 的较新包如果只增加非必需成员，旧生成器仍能工作。不能改动旧签名或静默赋予不同语义。破坏性修改先保留 v1 所需成员发布可读两版的工具，再按主版本推出 v2，最后经旧消费者回放后移除 v1。
@@ -64,9 +81,16 @@ public sealed partial record class Change(
 ```
 
 - `Change.JsonCodec` 是公开静态 `IJsonCodec<Change>`，其 TypeId 和 Version 分别为 catalog.change、1。只由 Serialization 发射。Validator 归 Validation，RPC 生成的 IRpcJson 归接口拥有。三者可在一次编译内共享**原始声明中可见**的字段形状，但不读取或假设对方的生成结果。同个 partial 类型多个声明按符号合并，在直接标记所在声明发起一次处理。
-- 同编译单元内的无环连接以显式用户代码完成。例如一个用户声明的 sealed ChangeCodec 实现 IMessageCodec&lt;Change&gt; 和 ICacheCodec&lt;Change&gt;，其公共 Encode 转发 `Change.JsonCodec.Encode(value)`，两个 Decode 重载分别接收 ReadOnlyMemory&lt;byte&gt; 和 byte[]，均转发给该静态 codec。TypeId 转发同名属性。MessageBinding 只检查声明可见的 ChangeCodec 类型和接口，方法体中的生成成员在最终编译中绑定。装配时校验声明的消息版本、缓存 Schema 与发布清单中已批准的 JSON 版本映射。更改 JSON 形状必须重新确认三者映射，禁止按整数相等隐式推导。
+- 同编译单元内的无环连接以显式用户代码完成。例如一个用户声明的 sealed ChangeCodec 实现 IMessageCodec&lt;Change&gt; 和 ICacheCodec&lt;Change&gt;，其公共 Encode 转发 `Change.JsonCodec.Encode(value)`，两个 Decode 重载分别接收 ReadOnlyMemory&lt;byte&gt; 和 byte[]，均转发给该静态 codec。消息 Decode 在适配边界把坏正文的 CodecException 转为无原文的 FormatException，交由消息层隔离。TypeId 转发同名属性。MessageBinding 只检查声明可见的 ChangeCodec 类型和接口，方法体中的生成成员在最终编译中绑定。装配时校验声明的消息版本、缓存 Schema 与发布清单中已批准的 JSON 版本映射。更改 JSON 形状必须重新确认三者映射，禁止按整数相等隐式推导。
 - 同一 DTO 通过 RPC 时，未标记类型直接由 Rpc 生成读写器。已标记的类型只发 IRpcJson 转接，组合根绑定 Change.JsonCodec。编码向外严格 UTF-8 解码为 string，输入用严格 UTF-8 转为字节交 Decode。保留 RPC 的消息大小、总嵌套和错误映射，不再生成第二套字段编码。AI 工具只允许该域的类型清单；含 long 的 Change 用作工具参数时即使 JSON 和 RPC 合法也必须报 KXAI003。不要让某个域的宽松策略扩散到其他域。
 - 已单独编译的契约库可以通过公开的 Change.JsonCodec 供其他应用静态调用。它的 internal Validator 对其他程序集不可见，应用须调用契约库自行声明的公开验证门面，或传入手写 IValidator 实例。不能对引用程序集补 partial 成员，也不能偷用 InternalsVisibleTo。领域注册与 DTO 使用无需将 Kx.Serialization 放进 Core 或所有消费者依赖。
+
+## Core v1 编译夹具
+
+独立输入为 [Core 公开签名](core.md) 及可观察的缓存、释放约定。只编译为测试引用 `Kx.Core`，命名空间同名，带唯一 `[assembly: System.Reflection.AssemblyMetadata("Kx.Generation","1")]`。以该契约建夹具，另用下列调用清单核对元数据，不从被测发射器导出期望。公开引用默认非空。
+
+- 槽构造依赖 `KxLifetime`（Singleton=0、Scoped=1、Transient=2）、`delegate T KxFactory<T>(KxResolver resolver) where T : class`、`sealed class KxSlot<T> where T : class` 的 `KxSlot(string id, KxLifetime lifetime, KxFactory<T> factory)`。每层使用原绑定 id，靠槽引用区分层级。工厂入参为 `readonly ref struct KxResolver`，按需调用 `KxContext Context { get; }` 及 `T Get<T>(KxSlot<T> slot) where T : class`。导出体为 `scope.Get(NameSlot)`，Get 同签名，NameSlot 仅返回静态槽。
+- 夹具消费者用 `new KxContext(string traceId, CancellationToken cancellation = default, long? deadlineUnixMs = null)`、`new KxRoot()`、`KxScope OpenScope(KxContext context)`、`KxScope.Context`、`IClock.UtcNowUnixMs`（只读 long）和 root、scope 的 `ValueTask DisposeAsync()`。两者都实现 IAsyncDisposable。工厂执行时按槽引用计数，Singleton 跨同根 scope 复用，Scoped 仅本次 scope 复用，Transient 每次新建。先关闭 scope 再关闭 root，各自成功构造的可释放对象按登记逆序各释放一次。消费者专用成员不能加入未使用这些调用的生成根的必需签名。
 
 ## DI 用户声明 · 只在编译期出现
 
@@ -81,7 +105,7 @@ public sealed partial record class Change(
 | 根，可重复 | `KxExport(string name, Type service)` | `string? Key`。生成 `internal static T Name(KxScope scope)` 和 `internal static KxSlot<T> NameSlot { get; }`，T 为请求的 service 类型 |
 | 构造或工厂参数，一次 | `KxFrom(string key)` | 无 |
 
-`KxLife` 为 internal enum，Singleton=0、Scoped=1、Transient=2，生成时按枚举**名称**对应 Kx.Core.KxLifetime。id、键和 profile 采用 ASCII `[A-Za-z][A-Za-z0-9_.-]{0,127}`，Ordinal 区分大小写。name 是无关键字冲突的 ASCII C# 标识符，导出名与追加 Slot 后缀的名称都不得和当前根已有成员或其他导出冲突。示例的 IClock、KxScope 均来自 Core。
+`KxLife` 为 internal enum，Singleton=0、Scoped=1、Transient=2，生成时按枚举**名称**对应 Kx.Core.KxLifetime。id、键和 profile 采用 ASCII `[A-Za-z][A-Za-z0-9_.-]{0,127}`，Ordinal 区分大小写。name 是无关键字冲突的 ASCII C# 标识符。在声明格式阶段用 Ordinal 预留根标识符值（去除 @）、`__KxSlots` 和已有成员名，再逐个检查每个导出名和追加 Slot 后缀的派生名，二者同时入表。与包含类型、辅助类型、既有成员或另一个导出重名时仅报 KXDI006，定位后一个冲突的 KxExport。根自身占辅助名定位根，已有成员占辅助名定位成员。示例的 IClock、KxScope 均来自 Core。
 
 ```csharp
 [KxComposition("edge")]
@@ -119,10 +143,10 @@ DI 只消费 Build 的**签名**，不能借助方法体解析尚未生成的代
 ## 解析、诊断、代码体积
 
 1. 按声明根剔除 Profile 不匹配项，剩下的 id 唯一。注册所有 service、实现、工厂和装饰器须为已闭合可访问引用类型。实现具体、可赋值、恰有一个可访问实例构造器。工厂无泛型、无 Task/ValueTask、无 ref/out/params 或服务定位器参数。接口工厂通过显式参数构建代理，方法体不参与图推断。允许用户明确列出 `IRepo<Order>` 与 `IRepo<Item>` 两个不同闭合节点，不自动关闭未绑定泛型。
-2. 按精确类型和 Key 解析。null Key 只取无键注册。标量必须唯一；可空引用且声明默认值为 null 的参数在缺失时传 null，存在时正常建边，多候选仍失败。`IReadOnlyList<T>` 取同 Key 的全部注册，按 id 的 Ordinal 升序，零项用空数组。列表是保留形状，不另行注册。KxContext 为唯一内建依赖，依赖当前 resolver.Context，不可注册、装饰或从根导出。
+2. 按精确类型和 Key 解析。null Key 只取无键注册。标量必须唯一；可空引用且声明默认值为 null 的参数在缺失时传 null，存在时正常建边，多候选仍失败。`IReadOnlyList<T>` 取同 Key 的全部注册，按 id 的 Ordinal 升序，零项用空数组。列表是保留的依赖参数形状，不能直接注册、装饰或导出。即使指定 Key 或成员数为零，直接导出列表也在声明格式阶段定位 KxExport 报 KXDI006。需要集合出口时注册并导出显式的 ReaderGroup，由其构造参数接收列表，不合成集合槽。KxContext 为唯一内建依赖，依赖当前 resolver.Context，不可注册、装饰或从根导出。
 3. 逐个注册应用同 Key 装饰器，order 小的在外，反序建立包装节点。每层继承被包装者生命周期，首参指向上一个内层节点。其他参数正常建边，禁止装饰器通过其他参数或集合再次获得自己。服务先成功创建，包装对象再登记，释放顺序相反。集合、可选实际命中、工厂显式参数和装饰器均加入完整图。
 4. 对全部有效注册做三色 DFS，按 id 和参数顺序稳定遍历，回边输出完整环路。随后按依赖优先拓扑序缓存每节点第一条到 Scoped/Context 的路径。任何 Singleton 能到达这种节点即失败，即使绕经瞬态或列表。工厂黑箱内部错误由 [Core](core.md) 保底。检查复杂度 O(V+E) 加稳定排序和错误路径输出，禁止枚举所有路径。
-5. 只从导出方法反向可达的节点发射 private static readonly KxSlot<T>，每个注册与包装层唯一，用 static 工厂和 `resolver.Get(...)` 直连，无运行时 Type 查找、反射构造或全局容器。依赖优先初始化，工厂函数内才访问其他槽。未用根不应根化未用实现。槽放在生成的嵌套 private static class `__KxSlots`，与用户 partial 静态字段初始化顺序隔离。占名报 KXDI006。按依赖优先序编号 S0、S1…，同级以原 id 和装饰层从内向外排序。允许在导出方法内访问嵌套槽，禁止在用户静态初始化器中触发业务解析。手装、生成和组合装配对同一 Core 用例给出相同结果。
+5. 只从导出方法反向可达的节点发射 internal static readonly KxSlot<T>，每个注册与包装层唯一，用 static 工厂和 `resolver.Get(...)` 直连，无运行时 Type 查找、反射构造或全局容器。依赖优先初始化，工厂函数内才访问其他槽。未用根不应根化未用实现。槽放在生成的嵌套 private static class `__KxSlots`，与用户 partial 静态字段初始化顺序隔离。嵌套容器为 private，字段为 internal，确保外层根可访问字段且其他类不可直接命名容器。占名报 KXDI006。按依赖优先序编号 S0、S1…，同级以原 id 和装饰层从内向外排序。允许在导出方法内访问嵌套槽，禁止在用户静态初始化器中触发业务解析。手装、生成和组合装配对同一 Core 用例给出相同结果。
 
 | 错误 | 位置和触发条件 |
 | --- | --- |
@@ -131,7 +155,7 @@ DI 只消费 Build 的**签名**，不能借助方法体解析尚未生成的代
 | KXDI003 | 回边所指参数，附完整闭环 |
 | KXDI004 | Singleton 捕获 Scoped 或 KxContext，定位首条违规依赖，附全链 |
 | KXDI005 | 无唯一构造、不可见、不可赋值、未闭合泛型或非法工厂 |
-| KXDI006 | 根、导出名、Key、Profile、id、枚举或装饰器顺序非法或重复 |
+| KXDI006 | 根、导出名、列表出口、Key、Profile、id、枚举或装饰器顺序非法或重复 |
 
 按声明格式、解析、循环、寿命依次检查，根遇到错误停止下一阶段，根内同阶段错误按源文件逻辑名、源位置和诊断号排序。定位在用户源码，AdditionalFiles 错误定位在对应输入。结构错误只由 Generator 报告，行为误用归 [Analyzers](analyzers.md)。
 

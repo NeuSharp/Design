@@ -43,7 +43,7 @@ public interface IPricing {
 
 ## 数据、重放与边界
 
-* Meter 六维和值对象字符串均非空，比较使用 ordinal，长度按 UTF-8 限 256 字节。无分区用 `global`。时间为 UTC Unix 毫秒，所有窗口左闭右开且非空，月界由供应商导入器给出，禁止按固定天数推算。单个事件仅属于发生时刻。跨价格边界的持续量由采集器按实际子窗口给出增量，只有确定恒定速率才可按时间比例分割，余数归最后一段并标 Estimated。无法拆分返回缺测，禁止把点事件平均分摊。
+* Meter 六维和值对象字符串均非空，比较使用 ordinal，长度按 UTF-8 限 256 字节。无分区用 `global`。时间为 UTC Unix 毫秒，所有窗口左闭右开且非空，月界由供应商导入器给出，禁止按固定天数推算。单个事件仅属于发生时刻。禁止把点事件平均分摊。QuoteAsync 只定位点，不接收区间。持续量由采集器用账期与价段边界切分原区间，按时间升序为每个非空交集发一条 Observation，AtUnixMs 取交集左端。子键由采集器在该 Meter 专属命名空间固定为 `seg.<原键>.<左端>.<右端>`，两端为无前导零的十进制毫秒，超长拒绝 usage.invalid，重放复用原切点与键。有实测子增量时按原值标 Measured，未测子窗逐个发 Estimated、Quantity=null。仅有总量且全窗恒速可证时，按总量乘子窗长度除以全长向下取整（采集器用精确整数商余运算避免中间积溢出），末窗用总量减前项和，整组 Estimated。无实测子增量且不能证明恒速或缺总量时，各窗均为 Estimated、Quantity=null。
 * 维度/单位固定为 request/count、cpu/ms、db.read/row、db.write/row、storage/byte_second、message/count、ai.input/token、ai.cached/token、ai.output/token、ai.input_total/token。单位不同拒绝 `usage.unit`，CPU 不由耗时推断。未知 Quantity 为 null，零为已知无消耗。ai.input_total 是缓存拆分未知的替代总量，不与 ai.input 或 ai.cached 相加，不允许套用缓存差价，Quote 返回未知。供应商 SKU、区域与计费单位不吻合时不可强行换算。新增维度需更新枚举表、导入器和向量。
 * Record 在单个事务内以 `(Meter,EventId)` 唯一。已存在且所有字段相同返回 Duplicate，任一不同抛 `usage.conflict`，保持原值。跨重启重放必须携带同一个时间戳。独立计数源不能把同一逻辑事件同时作为推算与实测重复写入。冲突需在导入器形成新快照并保存原证据。Invoice 侧独立按 `(Issuer,InvoiceId,LineId)` 唯一，更正使用独立行和有符号差额，引用同一张发票之前的原行，不覆盖历史。
 * 两种 Reader 均要求稳定快照，按上述唯一键严格升序（Invoice 更正行可先于原行，导入时核对引用）。越界、乱序、重复键和读到其他计量组均拒绝 `usage.snapshot`。同一快照不混入并发写。I/O 逐项消费，每次读取前后检查预算和取消，finally 异步释放，写后中断按同键重读。持久导入以原始行标识和精确十进制文本入库，JS 交互的 long 传十进制字符串，超域报 `usage.overflow`。不要求 BigInteger、反射或线程。
@@ -60,13 +60,17 @@ public interface IPricing {
 1. `MemoryUsageStore` 对受信计量账户开放，实例不接受不可信前端直接传入 Meter。先检查取消、字段与维度，再在短临界区内执行查重、容量判定、插入。时间戳与数量非负，Quantity 允许 null，非法为 usage.invalid。ReadAsync 在首次 MoveNext 捕获匹配项的不可变副本，释放锁后按 EventId 的 StringComparer.Ordinal 排序，枚举期间不阻塞写入。外部数据库比较必须等价于 UTF-16 ordinal，不能直接把 UTF-8 二进制排序当同义实现。持久导入器对排序键使用无 BOM 的 UTF-16BE 字节，按字段独立索引，拒绝未配对代理项。
 2. QuoteAsync 在第一次读取前深复制配置并验证第一段起点、末段终点与账期两端严格一致，Tier 首个有限上界必须大于 0。报价对同段事件先合计所有已知值。首个含缺测的段只展示已知 Units 及可确定分配给这些单位的 Free 下界，NanoCost=null，后续所有段保守返回 Free=0、NanoCost=null。ai.input_total 的每一段成本始终为 null，禁止混入差价。HasEstimates 只要见过 Estimated 就为 true，包括数量未知的记录。完整空快照的普通 Meter 每段 Units=Free=NanoCost=0。避免计量缺口被空集冲掉，未完成的 AI 维度组不得发布为完整快照。
 3. 同一账户和 SKU 的模型操作 ID 跨租户及冷启动唯一。导入器按 (Provider,Account,Sku,Region,EventId) 验证相同时间和来源，要求 output 加 input 与 cached 两项，或 output 加 input_total，二者互斥。分次写入中途只留未发布工作项，写入冲突不补新键。已知输入、命中缺测时允许单独报告总输入，不能据此给缓存差价报价。只知道命中而未知总输入时保留原始计数作证据，input_total=null。MemoryUsageStore 仅用于原子性测试，跨维度完整性由导入器在发布前检查，不在每次 Record 时要求其他维度已到达。
+
+   导入器在完整分组验证通过后提供单独的计价视图，实现 IUsageReader。读取 ai.input 或 ai.cached 时，把同一 Provider、Account、Sku、Region、Unit 和窗口内每条 ai.input_total 各投影一次到所读 Meter，保留 EventId、AtUnixMs、Source，Quantity 固定 null。与该维度原始行按 EventId ordinal 归并返回。重复键拒绝 usage.snapshot。其他维度原样读取。投影不写入原始快照，禁止把总输入用作未命中或命中数量。计价方只向 QuoteAsync 交付此视图，避免混合分组被报成全量。
 4. CompareAsync 先校验 Estimate 的币种、段数、版本唯一性、0≤Free≤Units、非负成本与合计，已知总计必须等于每个已知段之和，存在未知段则总计必须未知，错误为 usage.snapshot。更正行引用验证在导入与核对两处执行。核对按 Issuer、InvoiceId、LineId 分组流读，每张票最多 65536 行，保存当前票的原行 ID 集和待核引用，换票前逐一检查，跨票、自引、孤立引用和更正再更正均为 usage.snapshot，超限 usage.capacity。开票累加按固定顺序逐步 checked，任一步或最终相减越界报 usage.overflow。不通过绝对值转符号。Check 的阈值负数为 usage.invalid，币种不同优先报 usage.currency，包括金额未知时。
 
 ## 持久化字节与重放
 
 `UsageWire` 为主包静态类。对 Observation、Tariff、Estimate、InvoiceLine 分别提供同名重载 `byte[] Encode(T value)` 和 对应的 `DecodeObservation`、`DecodeTariff`、`DecodeEstimate`、`DecodeInvoiceLine`。解码方法均只收一个 `ReadOnlyMemory<byte> bytes`，返回对应非空记录，不使用运行时泛型分派。一条记录使用一个 JSON 数组，首项为数值 1，第二项分别为字符串 observation、tariff、estimate、invoice，其余依 record 形参顺序平铺。嵌套 record 只写有序字段数组，列表再套外层数组。枚举照写名称，所有整数含 Basis 都是十进制字符串，禁止负零、正号、前导零、小数和指数；空值写 null，布尔为 JSON 布尔。UTF-8 无 BOM、无空白或尾行，禁止孤立代理项，只转义引号、反斜线及控制字符（小写四位十六进制）。每条 ≤ 1 MiB，按最小字段数检查后分配，额外项、非规范重编码、版本/类型错配报 usage.format；不自动将缺测默认成零。
 
-导入器按来源快照 ID 分区，先落只读原始数据，再写临时版本。数据库唯一列使用独立字段及二进制排序，不拼接未转义的 ID。逐条校验 Meter、数量和时间，检查价表唯一性、更正引用、整期覆盖与权威账单合计。导入完成后以旧版本为 CAS 条件切换当前指针。读取先固定指针，绝不混读新版本。崩溃前未切换的临时版本对读者不可见，切换后丢确认按同一快照 ID 读回核实。Reader 枚举无事件时仅对完整来源快照报价 0；缺失快照或不完整来源拒绝为 usage.snapshot。
+导入器按来源快照 ID 分区，先落只读原始数据，再写临时版本。数据库唯一列使用独立字段及二进制排序，不拼接未转义的 ID。逐条校验 Meter、数量和时间，检查价表唯一性、更正引用、整期覆盖与权威账单合计。发布事务内按 (Meter,Version) 在持久目录登记规范价段内容，以同一格式的 UsageWire.Encode(Tariff) 逐字节比对，跨格式先按原版解码。同版本异值报 usage.tariff。登记成功后以旧快照 ID 为 CAS 条件切换指针，失败回滚该事务。崩溃前未切换的临时版本不可见，切换后丢确认按同一 ID 读回核实。Pricing 只验证本次传入的配置，跨发布校验由导入器承担。
+
+报价宿主在读取配置前一次固定来源快照 ID 并持有该分区的读取租约，由同一 ID 同时装配 schedule 和已绑定分区的 IUsageReader。首次 MoveNext 只捕获该分区的记录，禁止再解析当前指针。等待枚举器释放后才在 finally 中释放租约。历史报价连同来源 ID 保存，重算按原 ID 装配。Reader 无事件时仅对完整来源快照中的普通维度报价 0。缺失或不完整来源拒绝为 usage.snapshot。
 
 格式迁移只能按原版本解码后写新快照。迁移验收以同组逐键匹配、数量、逐段价格、估算、币种、开票金额和 Delta 全部一致为准，任何精度丢失都不得发布。旧有报价保留原价表和原始记录引用。回滚只切换读取指针，保留原事件、去重键、确认状态和更正链；跨版本重复按领域字段相等判断，不按格式版本重计。无版本旧文件一律拒绝。
 

@@ -45,7 +45,7 @@ public interface IFeatureFlags {
 2. 覆盖单位是标量或完整列表。较高层提供某列表的任一元素时丢弃较低层该列表的所有元素，较高层从零重新校验连续性，缺口报 `configuration.index`。覆盖实现先按首个数字段截取列表前缀，整层一次移除旧成员，再写本层。标量与成员混用、未知键或绑定后仍有未消费键报 `configuration.unknown`。只转换胜出的值。空字符串是显式值，字符串保留原样，不插值、不做隐式 trim。其他标量空串报 `configuration.format`。
 3. 声明 `[ConfigRoot("app")]` 的单一公共构造器不可变 sealed record 使用参数标注 `[SettingKey("limit")]`，键逐层拼接。支持 string、bool（仅 `true`/`false`）、int、long（`-?(0|[1-9][0-9]*)`，checked，溢出也报 format）、非 flags 枚举（成员名 ordinal）、递归嵌套不可变 record 和 `IReadOnlyList<TScalar>`。列表缺失时使用空只读集合。缺失标量先用声明默认值，再对 nullable 参数传 null，否则报 `configuration.missing`。嵌套对象始终递归构造。枚举走静态 switch。`[SecretName("API_KEY")]` 参数必须是 SecretRef，仅生成名字，不消费输入键。`[Feature]` 参数同时要求 SettingKey、bool 与默认 false。属性均为对应 `Attribute` 后缀的 public sealed 类型，构造参数 string 保存为只读 `Name`，Feature 无参。
 4. Kx.Generators 的 Configuration 特性为每个顶层非泛型根生成同命名空间 `internal sealed <Type>Binder : IConfigBinder<Type>`，附 `IFeatureFlags Flags(ConfigSnapshot<Type> snapshot, IClock clock)`。角色 Binder，构造调用按声明顺序，诊断按位置序。非法或重复键和密钥/变量冲突为 `KXCONFIGURATION001`，循环、开放类型、嵌套列表或非唯一构造器为 `002`，非法 secret/feature 类型或默认值为 `003`，后两项沿用同前缀。名称和键的编译期语法与运行时一致。生成器只读用户符号，手写实现必须遵循同样的转换和只读约束。
-5. Store 初态 Empty，Capture 报 `configuration.unavailable`。RefreshAsync 在临时局部完成读取、合并、绑定、check，再进入短同步区复核正数 Revision 大于当前值并交换单个快照引用。重复、过期或小于 1 报 `configuration.stale`，并发时较晚完成的旧值不能覆盖新值。验证拒绝报 `configuration.invalid`。失败和取消保持旧引用。Capture 在同一同步区读引用，区内无 await 或用户回调。单线程宿主用不可重入同步段，普通 .NET 用私有锁。对外错误只含常量消息，源 I/O 异常归 `configuration.source`（仅明确瞬态可重试），check 或 bind 抛出的未分类异常归 invalid。密钥使用回调的错误一律剥离原消息，归 `configuration.secret_use`，不得自动重放回调。入口、宿主读取 await 两侧和提交前执行 `context.ThrowIfStopped(clock)`，取消与 deadline 原样传播，成功提交不回滚。
+5. Store 初态 Empty，Capture 报 `configuration.unavailable`。RefreshAsync 在临时局部完成读取、合并、绑定、check，再进入短同步区复核正数 Revision 大于当前值并交换单个快照引用。重复、过期或小于 1 报 `configuration.stale`，并发时较晚完成的旧值不能覆盖新值。验证拒绝报 `configuration.invalid`。失败和取消保持旧引用。Capture 在同一同步区读引用，区内无 await 或用户回调。单线程宿主用不可重入同步段，普通 .NET 用私有锁。对外错误只含常量消息，源 I/O 异常归 `configuration.source`（仅明确瞬态可重试），check 或 bind 抛出的未分类异常归 invalid。密钥使用回调的错误一律剥离原消息，归 `configuration.secret_use`，不得自动重放回调。停止检查按下文的时钟归属执行。成功提交不回滚。
 6. 刷新成本 O(n log n + 输入字符数)，按层预建前缀集合，扫描旧键一次。热读 Capture 与旗标字典查询不访问宿主。使用固定 ASCII 转换与静态构造，避免 Culture、运行时类型激活及正则引擎。NetWasm 与官方 WASI 分别验证只读集合、字典、取消和静态构造，任何缺项阻断对应适配资格。
 
 ## 从装配到版本交接
@@ -62,9 +62,13 @@ public static class WorkerSources {
 }
 ```
 
-Create 先复制清单与基线，检查环境层为空、两表各≤1024、按各自语法检查名字并拒绝表内重复和表间交集。装配失败抛 ArgumentException，消息无原值，宿主调用为零。入口以匿名上下文加载一次，校验通过再开放服务，凭据仅在已获准的业务路径按当前入口的 Secrets 解析。环境端口由入口借出，最后一次回调及其异步清理返回后归还，两个 source 均不拥有环境。密钥读取 I/O 失败归 `configuration.source`，只把已确认的暂时传输故障标为可重试。回调成功后即使外层刚取消也交还既得结果，不把已完成副作用报告成未调用。回调抛错时以原调用上下文重新检查停止条件，真实取消或截止优先，否则丢弃异常和内部信息并抛 secret_use。切换部署以新入口的绑定和版本成对切换，旧调用不跨环境重取密钥。
+Create 先复制清单与基线，检查环境层为空、两表各≤1024、按各自语法检查名字并拒绝表内重复和表间交集。装配失败抛 ArgumentException，消息无原值，宿主调用为零。入口以匿名上下文加载一次，校验通过再开放服务，凭据仅在已获准的业务路径按当前入口的 Secrets 解析。环境端口由入口借出，最后一次回调及其异步清理返回后归还，两个 source 均不拥有环境。变量和秘密读取遇到 CfPortException 均在复查原停止条件后重建 `new KxException(new KxError("configuration.source","configuration.source",false))`。即便是 cloudflare.transport，Observation 也只描述提交情况，不能从 NotSubmitted 推断瞬态。未分类宿主读取异常按同一静态 source/false 处理。回调成功后即使外层刚取消也交还既得结果，不把已完成副作用报告成未调用。回调抛错时以原调用上下文重新检查停止条件，真实取消或截止优先，否则丢弃异常和内部信息并抛 secret_use。切换部署以新入口的绑定和版本成对切换，旧调用不跨环境重取密钥。
 
-**发布顺序。** Refresh 取到候选值之前与之后都检查停止，源与校验的异常路径也先复查。源已分类的 input、limit、key、scope 保留代码并重建静态消息；其余未知源异常归 source 且不重试。只有原调用实际停止才传播取消或截止。候选完整验证后，在进入同步段前最后复查截止，段内先检查取消、再比版本、交换引用。以最后一次通过停止检查为提交许可，之后不撤回。相同 Revision 的并发候选仅首个成功，重读失败与验证失败按发生顺序先于 stale。Worker 每次入口都是空 Store，故部署发布器必须在切流前把候选 Revision 与上一次**已放行部署**比较，不能依靠请求级 Store 识别跨部署回滚。DTO 的 Version、配置模式版本和数据 Revision 独立，旧模式升级在部署端用逐版显式键映射重新生成基线，再跑完整绑定与校验。缺映射、未知模式或 Revision 已用尽则停止发布，禁止回绕到 1。
+**时钟归属。** Store、两个 Worker 源与 SnapshotFlags 在各自操作入口用注入的 IClock 执行 `context.ThrowIfStopped(clock)`。Store 在 ReadAsync、合并、Bind、Accept 每一步之前与正常或异常退出时复查。Worker 在每次宿主读取前后（含异常）和启动秘密回调前复查，回调结算遵守上段。无时钟的 FixedConfigSource、无参生成 Binder 及无时钟的手写 Bind、Accept 在入口先执行 `context.Cancellation.ThrowIfCancellationRequested()`，固定源再检查匿名身份。直接使用它们时由调用者在操作前后复查截止，禁止隐式改读系统时钟。
+
+**发布顺序。** 只有原调用实际停止才传播取消或截止。受信 IConfigSource 抛出的 KxException 若为 configuration.input、limit、key、scope 或 source（均带 configuration 前缀），保留代码，用完整代码重建静态消息，仅 source 可沿用 Retryable 位。其余源异常一律为 source/false，禁止附带原始异常或自动重读。候选完整验证后，在进入同步段前最后复查截止，段内先检查取消、再比版本、交换引用。以最后一次通过停止检查为提交许可，之后不撤回。相同 Revision 的并发候选仅首个成功，重读失败与验证失败按发生顺序先于 stale。
+
+**跨部署切流。** Worker 的请求级 Store 初始为空。发布器先在候选环境完成装配、绑定和校验，再按部署目标串行放行。所有发布者在同一控制面临界区重读活动部署，仅允许更大的正 Revision，否则报 configuration.stale 且不切流。以一次条件替换切换指向已准备就绪的不可变记录（Revision、模式、基线、绑定版本及入口）的活动指针。并发替换失败须重读再判，明确失败保留旧记录，结果不明先核对活动指针再放行后续发布。请求在入场时固定一个部署，不跨版本借环境。DTO 的 Version、配置模式版本和数据 Revision 独立，旧模式升级在部署端用逐版显式键映射重新生成基线，再跑完整绑定与校验。缺映射、未知模式或 Revision 已用尽则停止发布，禁止回绕到 1。
 
 ## 配置载体与绑定示例
 
@@ -109,6 +113,25 @@ bool enabled = flags.Enabled("app.live", requestContext);
 ```
 
 示例中的 input 是上表映射结果。clock 和两个上下文由调用方显式传入。服务热读直接使用 current 的字段。需要凭据时将 `current.Value.ApiKey` 传给当前入口 `WorkerSources.Create(...).Secrets` 的 UseAsync。未登记名称在访问环境前报 `configuration.secret_denied`。名字合法但绑定缺失与回调失败分别归 secret_missing 与 secret_use。
+
+### F03 独立校验根
+
+在单独的联合消费者中定义下列根，引用 Configuration、Validation、Security。
+
+```csharp
+[ConfigRoot("app"), ValidateObject]
+public sealed record PortSettings(
+    [SettingKey("port")][property: IntRange(1, 65535)] int Port,
+    [SettingKey("probe")] string Probe,
+    [SecretName("API_KEY")] SecretRef ApiKey);
+
+internal sealed class PortCheck(IValidator<PortSettings> validator) : IConfigCheck<PortSettings> {
+    public bool Accept(PortSettings value, KxContext context) =>
+        validator.Validate(value, context).IsValid;
+}
+```
+
+向 Store 注入 `new PortSettingsBinder()` 和包装 `new PortSettingsValidator(clock)` 的 PortCheck。仅测试用的普通字符串 Probe 接受一次性合成标记，计数装饰器在 Validate 内做相等判断，只保留命中次数。真实秘密仍经 SecretRef 延迟访问。端口 70000 是合法 Int32，绑定成功后返回 `("/Port","range")`，Accept 返回 false，Store 对外仅报 configuration.invalid。
 
 ### 多错误的确定顺序
 

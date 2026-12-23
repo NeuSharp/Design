@@ -21,11 +21,30 @@ C# 入口为 `[DiagnosticAnalyzer(LanguageNames.CSharp)] public sealed class KxA
 4. 在一次访问同时匹配同一个 ID 时仅报一次，接口菱形按 Operation、SourceTree 和源 span 合并。同一调用同时触发 KXANA002 和 003 时只报 003。只有能给出准确用户位置时才能报告。诊断包含稳定 ID、`Kx.Usage` 类别、英文消息、成员或类型名与一条确定修改方向。禁止输出数据值、令牌、租户、原始源码或绝对路径。自动化比较按相对路径、UTF-16 起点、长度、ID、参数排序，不比较到达顺序。
 5. Error 项始终启用并使用 WellKnownDiagnosticTags.NotConfigurable。Warning 默认启用，可针对确有意图的直接调用做最小范围抑制并保留测试。规则新增或严重度升级是编译契约变更，必须对现有公开示例和上版消费者重放。删除规则保留编号，不复用历史 ID。分析器内部异常、无法加载、无回调造成的空诊断不是成功证据。
 
+### v1 符号表与独立输入
+
+独立材料须含 [Core](core.md) 的公开签名、[Aop](aop.md) 的稳定签名及编译期声明、[Reliability](reliability.md) 的公开 API（含 Sqlite 叶包）、[Resilience](resilience.md) 的公开 API 及带 evidence 构造器、[Generators](generators.md) 的 v1 诊断清单。每个运行库用自有程序集简单名，唯一的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Generation","1")]` 指定协议。缺失、重复、值非 1 时停用该程序集对应项。某个类型或成员缺失、歧义、签名不符只停用依赖它的分支，不能按短名兜底。插件不引用这些程序集。
+
+下表首列同时是程序集简单名和类型命名空间。将其与第二列的类型用点连接即完整元数据名。泛型后缀是反引号和元数，如 ``Kx.Aop.KxNextAsync`1``。成员须为 public，未注明 static 即实例，参数按值、按所列顺序和类型，方法类型参数按位置匹配。BCL 类型按标准命名空间解析。接口方法含具体实现映射。只在对应分支用到跨库类型时要求其绑定成功。
+
+| 程序集 | 类型及检查签名 | 启用项 |
+| --- | --- | --- |
+| Kx.Core | KxContext、KxScope、KxContextLease，逐类型绑定 | KXANA001 |
+| Kx.Core | KxRoot、KxScope 各自的 `ValueTask DisposeAsync()` | KXANA006 各自调用 |
+| Kx.Aop | `KxProxyAttribute(string operationPrefix)`、`KxUseAttribute(KxPhase phase, Type advice, int order = 0)` | KXANA002、003 |
+| Kx.Aop | ``KxNext`1``、``KxNextAsync`1`` 的 `Invoke(CancellationToken additional = default, long? deadlineUnixMs = null)`，返回 R、Task<R> | 两者各自的 KXANA004，后者的 005 |
+| Kx.Aop | KxPipeline 的 `static Task<R> InvokeAsync<T,R>(string operation,T input,IClock clock,IReadOnlyList<KxStep<IKxAsyncAdvice<T,R>>> steps,Func<T,KxContext,Task<R>> target,bool replaySafe,KxContext context)`。KxStep、IKxAsyncAdvice 元数分别为 1、2，IClock、KxContext 来自 Kx.Core | KXANA005 管道调用 |
+| Kx.Reliability | IAtomicStore 的 `Task<CommitResult> CommitAsync(Operation operation,Action<IAtomicWriter> stage,byte[] response,KxContext context)` | KXRELIABILITY001–003 基础入口 |
+| Kx.Reliability.Sqlite | ISqliteAtomicStore 的 `Task<CommitResult> CommitSqliteAsync(Operation operation,Action<ISqliteAtomicWriter> stage,byte[] response,KxContext context)`。Operation、CommitResult 属主包，两个入口的 KxContext 属 Core | KXRELIABILITY001–003 叶入口 |
+| Kx.Resilience | IResiliencePipeline 的 `Task<Attempt<T>> RunAsync<T>(CallSpec spec,Func<int,KxContext,Task<Attempt<T>>> invoke,KxContext context)`，Attempt 元数 1，KxContext 属 Core | 两条 KXRESILIENCE 共同入口 |
+| Kx.Resilience | `ResiliencePipeline(Options options,IClock clock,IResilienceTimer timer,IJitter jitter)` 及追加 `IReplayEvidence evidence` 的重载。IClock 属 Core。Options 以公开 API 中 13 个 int 参数构造，首参 MaxAttempts 默认 3 | KXRESILIENCE001 按所用重载 |
+| Kx.Resilience | `CallSpec(ReplaySafety Safety,string? StableKey)`、ReplaySafety.Never、`Attempt<T>.Observation` 的 Observation getter、Observation.Unknown | KXRESILIENCE002 |
+
 ## 首批规则
 
 | 编号与级别 | 触发边界、位置和修正 |
 | --- | --- |
-| KXANA001 Error | static 字段或自动属性的直接声明类型为 KxContext、KxScope、KxContextLease，或给任一静态字段/属性直接赋上述类型含装箱。在声明标识符报告，若目标已为上述直接类型则不再报赋值；其余报赋值左侧。只允许显式参数或调用级所有权，readonly 也违规。KxRoot 和不可变 KxSlot<T> 不在该规则内 |
+| KXANA001 Error | static 字段或自动属性的直接声明类型为 KxContext、KxScope、KxContextLease，或给任一静态字段/属性直接赋上述类型含装箱。仅有可报告的用户字段或自动属性声明时，在其标识符报告并合并对应写入。其余写入报完整左侧。只允许显式参数或调用级所有权，readonly 也违规。KxRoot 和不可变 KxSlot<T> 不在该规则内 |
 | KXANA002 Warning | 在已知具体实现上直接调用映射到 `[KxProxy]` 接口 `[KxUse]` 方法的成员。用 FindImplementationForInterfaceMember 匹配，包含直接 new 后调用。位置是调用成员名。改为注入由组合根提供的代理接口。对接口类型变量不推断实际目标是否代理 |
 | KXANA003 Warning | 在同一实现内部通过隐式 this、显式 this 或 base 调用上述受拦截成员。定位被调成员名。拆为另一个代理依赖或显式调用所需规则，禁止给出重新注入自身形成环的修复建议 |
 | KXANA004 Error | KxNext<R>、KxNextAsync<R> 类型值直接存入字段、属性、作为返回值或被 lambda/局部函数捕获后逃逸。首三项定位值表达式；捕获仅判定返回或字段/属性赋值中的匿名函数，以及直接将捕获的局部函数转为返回或存储 delegate 的情况，位置为最早捕获的 next 引用。改为当前调用内直接调用并等待 |
@@ -36,7 +55,7 @@ C# 入口为 `[DiagnosticAnalyzer(LanguageNames.CSharp)] public sealed class KxA
 
 ### 调用者写法与精确定位
 
-- KXANA001 由字段和属性的 SymbolAction 检查直接类型，跳过自动属性的隐式后备字段。另用 IFieldInitializerOperation、IPropertyInitializerOperation 与 ISimpleAssignmentOperation 检查扩大到 object 等类型的直接赋值。初始化器定位声明名，普通赋值定位完整左侧。同一字段既声明又初始化为直接受限类型时只报告声明。普通实例字段不在 001 范围。
+- KXANA001 由字段和属性的 SymbolAction 检查直接类型，跳过自动属性的隐式后备字段。另用 IFieldInitializerOperation、IPropertyInitializerOperation 与 ISimpleAssignmentOperation 检查扩大到 object 等类型的直接赋值。初始化器定位声明名，普通赋值定位完整左侧。按目标符号、DeclaringSyntaxReferences 和当前树的生成代码判定预先计算声明能否报告，不能用“声明回调是否已经运行”去重。只有直接受限类型的用户字段或自动属性具备可报告声明，初始化与后续写入均合并到该声明。手写 setter、生成 partial 中的声明、引用程序集成员不具备本地声明位置，每次直接用户写入均报完整左侧。普通实例字段不在 001 范围。
 - KXANA002/003 对具体接收者的 AllInterfaces 中标注代理的接口求实现，去除构造泛型差异后沿 OverriddenMethod 核对继承链，不凭名称合并隐藏方法。base 调用从当前实现类型开始匹配。this 调同一方法与 this.other 调另一实例分开，只有前者报 003。调用接收者为代理接口显式转换时属于接口调用，不推断实参来源。多接口映射同一成员按源码位置只报一次。
 - KXANA004 对匿名函数及局部函数按外层参数或局部变量的符号比对，先找真正的捕获，再定位返回或赋给成员的委托。返回委托调用后的正常结果不算逃逸。KXANA005/006 要求最外层为表达式语句或赋值目标为 IDiscardOperation，名为下划线的真实局部变量按保存处理。直接 `next()` 定位 next，显式 `next.Invoke()` 定位 Invoke。对 `await next()` 和 `return next()` 不报告。Task 是否已完成不改变此静态判断。
 - 六条基础规则的英文标题依次为 `Static request state`、`Concrete proxy bypass`、`Self invocation`、`Escaped continuation`、`Discarded invocation`、`Discarded disposal`。消息模板统一为 `{0}. {1}`。参数 0 是最内层目标成员名或被捕获的变量名，不含实参。参数 1 依次固定为 `Pass request state explicitly.`、`Call through the proxy interface.`、`Move this call to a separate proxied service.`、`Keep next within the invocation.`、`Await or return the invocation.`、`Await disposal.`。作用域错误不能将租户值作为参数。
@@ -51,7 +70,21 @@ C# 入口为 `[DiagnosticAnalyzer(LanguageNames.CSharp)] public sealed class KxA
 | KXRELIABILITY002 | stage 的 writer 参数直接赋给字段、属性，赋给回调外部变量，或在被保存到字段、属性或外部变量的委托中被捕获。定位首次逃逸的 writer 引用。对合法的 Put、Enqueue、ExpectOne 调用无诊断 |
 | KXRELIABILITY003 | 在上述同步 stage 中对同一个 store 参数、局部或 this 上同一字段直接再次调用提交方法。定位内部调用成员，另一个 store 不按相同身份推断 |
 | KXRESILIENCE001 | IResiliencePipeline.RunAsync 的直接回调内再次调用 RunAsync。两层均能从直接构造或单赋值局部的 Options 证明 MaxAttempts 大于 1（含默认 3）时定位内层方法名。任一层为 1 不报告 |
-| KXRESILIENCE002 | 直接构造 CallSpec(Never, null) 的回调中，局部结果来自一次直接调用或 await。若明确判断该结果 Observation 等于 Unknown 后，以同一接收者、方法符号和相同参数符号或常量直接再次调用，定位第二个调用。不同接收者、查询核对方法或未知别名不推断重发 |
+| KXRESILIENCE002 | 直接构造 CallSpec(Never, null) 的回调中，局部结果来自一次直接调用或 await。仅当下述路径分析证明结果仍为 Unknown 时，以同一接收者、方法符号和相同参数符号或常量直接再次调用，定位第二个调用。不同接收者、查询核对方法或未知别名不推断重发 |
+
+KXRESILIENCE002 在当前回调的控制流图上跟踪“该局部的该次定义且 Observation 为 Unknown”。初始无事实。对与绑定枚举成员 Unknown 的直接 ==、!= 比较，分别只在相等的真边、不等的假边建立事实，另一边清除。合流取全部可达前驱的交集，return/throw 不流入后继，循环迭代至稳定后再报告。仅接受同一初次调用支配的唯一定义，结果、接收者或实参被覆盖、按引用逸出或无法证明身份即放弃。按绑定后的参数位置比对，常量比较类型和值。只在第二次调用入口仍有事实时报告，不能只看源码先后。
+
+### 领域描述符金标
+
+类别均为 `Kx.Usage`，模板 `{0}. {1}`，默认启用 Error，带 NotConfigurable。参数 0 只取符号名或下列固定词，参数 1 按末列逐字传入。每个领域交付独立期望常量，禁止从 SupportedDiagnostics 或实测消息生成金标。
+
+| ID | 英文标题 | 参数 0 | 参数 1 |
+| --- | --- | --- | --- |
+| KXRELIABILITY001 | Async transaction stage | 方法组的绑定方法名，匿名函数固定 `async` | `Use a synchronous stage.` |
+| KXRELIABILITY002 | Escaped transaction writer | 首次逃逸的 writer 参数名 | `Keep the writer within the stage.` |
+| KXRELIABILITY003 | Nested store commit | 内层绑定提交方法名 | `Commit after the current operation completes.` |
+| KXRESILIENCE001 | Nested retries | 内层 RunAsync | `Set one retry policy to a single attempt.` |
+| KXRESILIENCE002 | Repeated uncertain write | 第二次写的方法名 | `Verify the original outcome before sending again.` |
 
 ## 声明、生成和用户调用的交界
 

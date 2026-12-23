@@ -34,7 +34,7 @@ public interface ILoadingCache<T> : ICache<T> where T : notnull {
 1. Region 与 TypeId 均匹配 `[a-z][a-z0-9_.-]{0,31}`，Schema 为正 int，Id 为非空、无控制字符的有效 Unicode 字符串。Id 必须覆盖改变返回值的全部规范输入，不能用不稳定 GetHashCode。组合键由生成的调用方按每个字段的 UTF-8 字节长度十进制、冒号和原文拼接，字段按键成员清单的显式顺序，整型用 invariant 十进制，区分空文本与未提供。禁止未声明输入、格式化日期、本地化大小写折叠和隐式 ToString。组合多字段时 null 表示为 `-1:`。初版生成规则只接 string、int、long 和 bool（`1` 或 `0`），复杂类型必须用显式纯函数输出 Id。
 2. Subject 必须有 SubjectId，包含可空的 TenantId；Tenant 要求 TenantId 非空且允许全租户共读；Public 仅限匿名上下文与全局公开数据。缺失或越权报 `cache.scope`。实际物理键按 `kx1|region|typeId|schema|scope|tenant|subject|id` 拼接，scope 为 0/1/2，最后三段由严格 UTF-8 字节的逐字节小写十六进制构成，空槽用 `-`。Tenant 忽略 subject，Public 两槽均空。先按字节预算计长，最多 512 个 ASCII 字节，不截断、不做 Unicode 规范化，超限、格式错误或未定义枚举报 `cache.key`。编码可逆，禁用秘密及敏感个人信息，部署使用不含业务语义的标识，日志不记录键。
 3. 值布局为四字节 ASCII `KXC1`、8 字节有符号大端写入 Unix ms、8 字节有符号大端过期 Unix ms、Codec 字节。总长 20..65536 字节，超限 `cache.limit`。使用 checked 的 `now + ttlSeconds * 1000L`，本地 TTL 1..86400，KV TTL 60..86400，其余或溢出报 `cache.ttl`，不静默向上取整。写入时刻在编码后、实际提交前读取；过期与写入差应为范围内的整秒。读取检验长度、魔数和时间字段，`now < written` 或 `now >= expires` 视为 miss。不可解码、空返回或非法字段报 `cache.corrupt`，绝不当作默认值。编码器失败报 `cache.codec`。失败不重试，不将原消息输出。
-4. 输入和输出均复制私有字节，读取和每个等待者分别调用 Decode，已返回的可变对象不能改变后续命中。调用前、外部 await 前及读取结果后执行 `context.ThrowIfStopped(clock)`；提交成功不因稍后超时重标失败。宿主明确拒绝归 `cache.provider`，仅明确未提交的瞬态故障标记 Retryable。写或失效在发出后确认丢失报 `cache.unknown`，不声称已撤销。外层组合根只允许在读取 provider 故障时绕过缓存做一次已授权的无副作用查询，不能在写结果不明时重放业务。
+4. 输入和输出均复制私有字节，读取和每个等待者分别调用 Decode，已返回的可变对象不能改变后续命中。调用前、外部 await 前及读取结果后执行 `context.ThrowIfStopped(clock)`；提交成功不因稍后超时重标失败。宿主明确拒绝归 `cache.provider`，按下文分别裁定读写的 Retryable。写或失效在发出后确认丢失报 `cache.unknown`，不声称已撤销。外层组合根只允许在读取 provider 故障时绕过缓存做一次已授权的无副作用查询，不能在写结果不明时重放业务。
 
 ## 静态键生成
 
@@ -44,7 +44,7 @@ public interface ILoadingCache<T> : ICache<T> where T : notnull {
 
 端口的值分两层。Cache 拥有物理键、帧头、大小限制和生命周期。应用提供 `ICacheCodec<T>` 并在组合根按 `(Region, TypeId, Schema)` 注册，要求每个三元组唯一绑定一个 Kx 值类型、一种载荷格式和一份键字段顺序。重复注册即在装配时拒绝。类型、格式与版本只从固定注册表获取，禁止按不受信任的载荷选择 CLR 类型或尝试另一个解码器。内存和 KV 使用完全相同的字节帧。仅当应用选择 JSON 时，应用自己的 codec 才能调用 Kx.Serialization 的静态 DTO 编解码器。主包和 KV 桥都不引用该包。禁止对二进制帧再做 JSON 包装、额外 base64、换行或 BOM。
 
-示例为同一程序集内的消费者声明，`clock` 测试时间为 1000，`context` 的租户为 A、主体为 u。`valueCodec` 是应用注册的 `ICacheCodec<Counter>`，TypeId 为 v。组合根对照固定的 (v, 1) 校验 `Kx.Serialization.IJsonCodec<Counter>.TypeId` 和 Version，失败时拒绝装配。应用实现的适配器只把 Encode 传给 JSON codec，Decode 将传入的私有 byte[] 作为 ReadOnlyMemory<byte> 读取。若通用 JSON codec 接受未知属性，则在本适配器额外验证成员清单。示例的 JSON 载荷仅接受一个名称为 n 的字段，类型为规范十进制字符串，精确映射 Int64，字段缺失、额外字段、重名、前导零、数字 token 和尾随内容均拒绝。
+以下四字段 Filter 仅用于 CA08 格式金样，在独立消费者同一程序集声明，`clock` 测试时间为 1000，`context` 的租户为 A、主体为 u。`valueCodec` 是应用注册的 `ICacheCodec<Counter>`，TypeId 为 v。组合根对照固定的 (v, 1) 校验 `Kx.Serialization.IJsonCodec<Counter>.TypeId` 和 Version，失败时拒绝装配。应用实现的适配器只把 Encode 传给 JSON codec，Decode 将传入的私有 byte[] 作为 ReadOnlyMemory<byte> 读取。若通用 JSON codec 接受未知属性，则在本适配器额外验证成员清单。示例的 JSON 载荷仅接受一个名称为 n 的字段，类型为规范十进制字符串，精确映射 Int64，字段缺失、额外字段、重名、前导零、数字 token 和尾随内容均拒绝。
 
 ```csharp
 [CacheId("Locale", "Name", "Live", "Limit")]
@@ -53,9 +53,34 @@ public sealed record Filter(string? Locale, string Name, bool Live, int Limit);
 public sealed partial record class Counter(long n);
 ```
 
+消费者直接引用 Kx.Core、Kx.Cache、Kx.Serialization，并以编译期 analyzer 引用 Kx.Generators（PrivateAssets=all），启用 Cache 与 Serialization。按 [Serialization](serialization.md) 的 `KxJsonAttribute(string typeId, int version)` 标记顶层 public sealed partial record class。公开的 `Kx.Serialization.IJsonCodec<T>` 只有 `string TypeId { get; }`、`int Version { get; }`、`byte[] Encode(T value)`、`T Decode(ReadOnlyMemory<byte> utf8)`。生成的 `public static IJsonCodec<Counter> JsonCodec { get; }` 只读共享。适配器与以下调用仅在独立消费者编译。
+
+```csharp
+internal sealed class CounterCodec : ICacheCodec<Counter> {
+    private readonly Kx.Serialization.IJsonCodec<Counter> json;
+    public CounterCodec(Kx.Serialization.IJsonCodec<Counter> json) {
+        if (json.TypeId != "v" || json.Version != 1) throw new ArgumentException();
+        this.json = json;
+    }
+    public string TypeId => json.TypeId;
+    public byte[] Encode(Counter value) => json.Encode(value);
+    public Counter Decode(byte[] bytes) {
+        var reader = new System.Text.Json.Utf8JsonReader(bytes);
+        if (!reader.Read() || reader.TokenType != System.Text.Json.JsonTokenType.StartObject ||
+            !reader.Read() || reader.TokenType != System.Text.Json.JsonTokenType.PropertyName ||
+            !reader.ValueTextEquals("n"u8) || !reader.Read() ||
+            reader.TokenType != System.Text.Json.JsonTokenType.String ||
+            !reader.Read() || reader.TokenType != System.Text.Json.JsonTokenType.EndObject ||
+            reader.Read()) throw new FormatException();
+        return json.Decode(bytes);
+    }
+}
+```
+
 在消费者异步方法中使用以上类型。
 
 ```csharp
+var valueCodec = new CounterCodec(Counter.JsonCodec);
 var id = FilterCacheId.Create(new Filter(null, "é", false, 12));
 var key = new CacheKey<Counter>("profile", 1, id);
 var cache = new MemoryCache<Counter>(valueCodec, clock);
@@ -73,7 +98,7 @@ var hit = await cache.GetAsync(key, context);
 | 载荷 [20,44) | `{"n":"9007199254740993"}` 的严格 UTF-8。最后一字节是右花括号 |
 | 命中值 | Found=true，Value.n=9007199254740993L。单项 LRU 预算恰为 96 字节 |
 
-读路径严格按以下顺序分类，物理 KV 无值返回 miss，宿主返回零字节表示有值但帧损坏。短于 20 或大于 65536 的已存帧、魔数不匹配、checked 的过期减写入溢出、TTL 不在所属后端范围或不是整秒，均报 `cache.corrupt`，不进入 Decode。帧头合法后才判时间窗，窗外不调用 Decode。通过才把剩余的全部字节交给同一 codec，必须完整消费。Decode 抛出或返回 null 报 corrupt，不能驱逐 KV 的后来值或自动回源。写路径先验键、作用域、TTL 和非空值，再调用 Encode。空引用或编码异常报 `cache.codec`；字节数为零合法，仅代表 codec 允许的空载荷。超过 65516 字节拒绝写入。Codec 只负责载荷，调用方负责在编码前后检查停止条件。KV 的 NotSubmitted 与 SubmittedUnknown 分别映射 provider 与 unknown。KV 条目旧版本不能凭本地锁或读后删除获得全局一致性。
+读路径严格按以下顺序分类，物理 KV 无值返回 miss，宿主返回零字节表示有值但帧损坏。短于 20 或大于 65536 的已存帧、魔数不匹配、checked 的过期减写入溢出、TTL 不在所属后端范围或不是整秒，均报 `cache.corrupt`，不进入 Decode。帧头合法后才判时间窗，窗外不调用 Decode。通过才把剩余的全部字节交给同一 codec，必须完整消费。Decode 抛出或返回 null 报 corrupt，不能驱逐 KV 的后来值或自动回源。写路径先验键、作用域、TTL 和非空值，再调用 Encode。空引用或编码异常报 `cache.codec`；字节数为零合法，仅代表 codec 允许的空载荷。超过 65516 字节拒绝写入。Codec 只负责载荷，调用方负责在编码前后检查停止条件。仅对 KV 写入和删除将 NotSubmitted 与 SubmittedUnknown 分别映射 provider 与 unknown。KV 条目旧版本不能凭本地锁或读后删除获得全局一致性。
 
 ## 本地状态机
 
@@ -87,8 +112,33 @@ var hit = await cache.GetAsync(key, context);
 - 组合根为每个逻辑区域建立只读登记项 `(Region, TypeId, Schema, Scope, KeyFields, Codec, Provider, TtlSeconds)`，先比对声明与运行时 codec，再按登记项构造强类型缓存与键。Scope、Schema 和 Provider 由静态业务操作选择，不能从请求字段覆盖。即使载荷类型相同，不同形状的键也必须有不同的 Region 或 Schema。JSON 适配版本取 1..65535 的交集。本地实例仅在 codec 无状态、线程安全、每次 Decode 都归还独立可变实例时允许部署级共享。禁止在加载记录清理后保留 load、KxContext 或请求服务。请求级 KV 桥使用同一份键清单，端口只借用到最后一次 await，清理由入口负责。两个实现都没有后台任务、定时器或自己持有的宿主租约。
 - GetOrLoad 先验键、作用域、TTL 和 load，命中也拒绝非法 TTL。首次查找和未命中登记在同一短同步段执行，不在段外拿着一次 miss 直接开工。读取在得到不可变帧引用时确定可见版本，锁外检查、复制和解码。若过期或时钟回拨到写入前，回锁仅当索引仍指向原记录才删除并重新查找，不能删除新值。KV 对这两种时间窗外的值只报 miss。损坏的帧一律报 corrupt，不登记 loader。LRU 移动也只作用于同一记录。Put 在锁外完成编码、总预算检查、TTL 溢出检查和停止复核，全部通过才进临界段撤销加载并替换，失败的 Put 不影响在途发布权。
 - 已撤销的加载仍占一个活动名额直至完成。只有登记者与同一上下文的等待者共享一个完成信号，绕过登记者独自执行相同的编码、预算检查及结果复制。先对私有副本做一次 Decode 得到加载者自己的返回值，失败为 corrupt，不能发布。停止条件和写入时钟在编码及试读后复查。只在登记仍相同时发布，已撤销或绕过的调用仍可获得自身加载结果。所有分支先清理登记、释放名额，再于锁外完成共享信号。附加读者每人再独立 Decode 一次并检查停止；拒绝在 continuation 内持锁进入新调用。并行等待者最多 32 人，每次结果最多 65516 字节载荷，帧和解码对象均计入峰值报告，maxBytes 只限制常驻 LRU。限制内存更严的目标在组合层限制并行请求，禁止将 LRU 上限当成总进程预算。
-- ICfKv 的 PutAsync 和 DeleteAsync **没有 Submission 返回值**。正常完成代表已确认，异常读取 `CfPortException.Observation`。NotSubmitted 时原调用已停止先传播停止，否则报 provider，仅 cloudflare.transport 可重试。SubmittedUnknown、发出后原因不明的取消或断流均报 unknown，即使父令牌随后取消。读异常先检查原取消和截止，明确的临时传输错误归可重试 provider，权限/能力等错误不可重试。只允许读取阶段明确可重试的 provider 错误走一次授权回源，禁止在 denied、corrupt、unknown 或已取消时回源。成功写入与删除不做二次读确认。
+- 先按 ICfKv 操作分类。GetAsync 失败始终先检查原取消和截止，再按 Code 映射，cloudflare.transport 为可重试 cache.provider，其他为不可重试 cache.provider，Observation 不改变读分类。PutAsync 和 DeleteAsync **没有 Submission 返回值**。正常完成代表已确认，异常读取 `CfPortException.Observation`。NotSubmitted 时原调用已停止先传播停止，否则报 provider，仅 cloudflare.transport 可重试。SubmittedUnknown、发出后原因不明的取消或断流均报 unknown，即使父令牌随后取消。只允许读取阶段明确可重试的 provider 错误走一次授权回源，禁止在 denied、corrupt、unknown 或已取消时回源。回源不自动 Put，成功写入与删除不做二次读确认。
 - 登记表切换时旧 Schema 的加载者仅可填原命名空间。数据版本由拥有业务数据的服务提供，并作为显式键字段加入每次读写，不能仅靠 Schema 代表对象变更。回滚读者须重新获取当前对象版本，无法确认时绕过缓存。需要 Durable Object 权威读写时走 [SQLite](sqlite.md) 的 DO 适配或实例内已定义的业务存储边界，V1 不注册第三种 CacheConsistency，也不把 KV 成功回执解释成强一致性。
+
+### 业务键与加载版本
+
+应用以独立 Region=profile_live、TypeId=v、Schema=1、Subject 注册下列业务键。通过授权与校验后，从权威源读取当前不可复用的对象版本，将查询条件与版本固定在同一不可变输入。没有版本证据则绕过缓存直接查询权威源。以下 read 由组合根绑定同一对象、租户与主体，返回同一存储快照中的版本和值。
+
+```csharp
+[CacheId("Locale","Name","Live","Limit","ObjectVersion")]
+public sealed record LiveFilter(string? Locale, string Name, bool Live, int Limit,
+    long ObjectVersion);
+```
+
+```csharp
+var filter = new LiveFilter(null, "é", false, 12, version);
+var key = new CacheKey<Counter>("profile_live", 1, LiveFilterCacheId.Create(filter));
+async Task<Counter> Load(KxContext ctx) {
+    var (actual, value) = await read(ctx);
+    ctx.ThrowIfStopped(clock);
+    if (actual != filter.ObjectVersion)
+        throw new KxException(new KxError("app.version_conflict","app.version_conflict"));
+    return value;
+}
+var result = await cache.GetOrLoadAsync(key, 60, Load, context);
+```
+
+read 的类型为 `Func<KxContext,Task<(long Version,Counter Value)>>`。应用错误 app.version_conflict 作为加载原错交付，不编码、不发布、不在旧键上重读。KV 显式填充须在 Put 前同样调用 Load。旧远端写入即使晚于 Delete 也只能触及原版本键。
 
 ## KV 与上游核对 · 2026-12-23
 

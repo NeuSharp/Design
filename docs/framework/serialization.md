@@ -27,14 +27,14 @@ public sealed class CodecException : Exception {
 }
 ```
 
-`TypeId` 匹配 ASCII `[a-z][a-z0-9_.-]{0,31}`，Version 1..65535。类型身份是二元组，区分大小写，不依赖 CLR 名称。构造参数非法抛 ArgumentException，生成阶段先报错。无全局注册表、默认动态类型、反射或未知版本猜测。组合根对每个二元组只允许一个闭合 DTO 和一个实例，冲突或找不到指定版本在接收数据前阻止装配。编码只返回 JSON 值，不嵌入类型/版本信封。请求级取消、I/O 和所属租户由外层管理。
+`TypeId` 匹配 ASCII `[a-z][a-z0-9_.-]{0,31}`，Version 1..65535。类型身份是二元组，区分大小写，不依赖 CLR 名称。构造参数非法抛 ArgumentException，生成阶段先报错。无全局注册表、默认动态类型、反射或未知版本猜测。组合根对每个二元组只允许一个闭合 DTO 和一个实例，声明冲突或找不到配置指定版本在接收数据前阻止装配。未在配置声明的历史版本由接收边界处理。编码只返回 JSON 值，不嵌入类型/版本信封。请求级取消、I/O 和所属租户由外层管理。
 
 ```csharp
 [KxJson("change", 1)]
 public sealed partial record class Change(decimal Amount, long Id, string?[] Tags);
 ```
 
-根必须为顶层 public sealed partial record class，不继承其他记录，不开放泛型。生成一个只读 `public static IJsonCodec<Change> JsonCodec { get; }`，初始化为该类型内部 private sealed 无状态嵌套类 `__KxJsonCodec` 的唯一实例。程序集声明 `[assembly: AssemblyMetadata("Kx.Generation", "1")]` 的版本要求见 [生成协议](generators.md)。消费者只经公开接口使用。手写实现显式注入，不标 KxJson。DTO 构造器与 getter 必须无 I/O、无副作用。读者借用输入至返回，不修改或保存输入内存；返回对象独占所有数组。编码器对属性取值一次，调用期间调用方不得并发修改数组，返回独立 byte[]。同一实例可重入，不存本次操作状态。
+根必须为顶层 public sealed partial record class，不继承其他记录，不开放泛型。生成一个只读 `public static IJsonCodec<Change> JsonCodec { get; }`，初始化为该类型内部 private sealed 无状态嵌套类 `__KxJsonCodec` 的唯一实例。运行库 Kx.Serialization 的程序集声明 `[assembly: AssemblyMetadata("Kx.Generation", "1")]` 的版本要求见 [生成协议](generators.md)。消费者只经公开接口使用。手写实现显式注入，不标 KxJson。DTO 构造器与 getter 必须无 I/O、无副作用。读者借用输入至返回，不修改或保存输入内存；返回对象独占所有数组。编码器对属性取值一次，调用期间调用方不得并发修改数组，返回独立 byte[]。同一实例可重入，不存本次操作状态。
 
 ## 语法、数值和目标类型
 
@@ -53,15 +53,15 @@ public sealed partial record class Change(decimal Amount, long Id, string?[] Tag
 
 1. 生成器在 Features/Serialization 读取直接标记和引用元数据，复用 Rpc 的 DTO 值模型，角色 JsonCodec。先验证根、成员绑定、名称、类型图、可空注解和版本。Ordinal 排序，按闭合类型生成私有静态读写方法，复用重复形状。用静态调用共享已知声明，不读取本轮其他生成器输出、不把 DTO 注册进全局字典。更改一个字段只失效其可达根。
 2. 读取先检查总长和 BOM。Utf8JsonReader 按顺序处理 Token。属性名解码成有效文本，当前对象独立记录全部名称，已知字段用出现位图，未知子树逐 token 扫描，不得直接 Skip 从而漏掉重名键。已知值在暂存区按类型转换；遇 EndObject 检查缺失字段，多个缺失按线名顺序只报第一项。先确认单一根和无尾项再向上层交付。禁止先绑定到 Dictionary 再检查重名。跨分片交由有界帧读取器合并，切片不完整不得试图交付半个 DTO。
-3. 写出前验证形状、可空性和字符串。使用 Utf8JsonWriter，Indented=false、SkipValidation=false、默认转义器。由受限私有缓冲分段承接，写入值达到字节上限仍合法，超出则丢弃全部，不暴露半个结果。允许 writer 为下一个 token 请求超过剩余空间的暂存区，按实际 Advance 字节判定。单字符串最坏临时区按每 UTF-16 单元 6 字节加标点保留，禁为每个字段都分配 1 MiB。复杂度随输入字节和已验证键数线性增长，成员排序在编译期完成。无每次调用 JSON DOM。
-4. 失败统一 CodecException。Message 固定为 Code，Path 为已知声明的 JSON Pointer，根为空，数字索引从 0 起，`~` 与 `/` 依次转义为 `~0` 与 `~1`。未知字段内部只留最近已知父路径。ByteOffset 为输入 token 起点的零基 UTF-8 字节偏移；词法异常使用 JsonException 的行号和行内字节位置换算，写出或不可定位为 null。异常不包含值、未受信键或原始底层消息。RPC 映射 rpc.payload，缓存读失败 cache.corrupt、写失败 cache.codec，消息解码失败进入隔离。授权、业务校验和重试不在本包。
+3. 依次处理每个属性。先写属性名并核对预算，再调用一次 getter，就地验证形状、可空性和字符串后写值。使用 Utf8JsonWriter，Indented=false、SkipValidation=false、默认转义器。由受限私有缓冲分段承接，写入值达到字节上限仍合法，超出则丢弃全部，不暴露半个结果。允许 writer 为下一个 token 请求超过剩余空间的暂存区，不能把所请求的容量当成实际长度。每个属性名、标量、开始或结束定界符写完即以 long 检查 `BytesCommitted + BytesPending`，包括尚未 Advance 的字节。恰等上限合法，超过即在切换 Path、访问下一元素或 getter 之前报 serialization.limit。属性名与值归该属性，数组元素归该索引，定界符归对应容器，根结束符归空路径，分隔符计入本次写入的 token，ByteOffset=null。缓冲的 Advance 也按实际累计字节做硬检查，超限归当前 token。失败时丢弃整个私有结果，清理期间重复 Flush 不能掩盖首错。单字符串最坏临时区按每 UTF-16 单元 6 字节加标点保留，禁为每个字段都分配 1 MiB。复杂度随输入字节和已验证键数线性增长，成员排序在编译期完成。无每次调用 JSON DOM。
+4. 失败统一 CodecException。Message 固定为 Code，Path 为已知声明的 JSON Pointer，根为空，数字索引从 0 起，`~` 与 `/` 依次转义为 `~0` 与 `~1`。未知字段内部只留最近已知父路径。ByteOffset 为输入 token 起点的零基 UTF-8 字节偏移；词法异常使用 JsonException 的行号和行内字节位置换算，写出或不可定位为 null。异常不包含值、未受信键或原始底层消息。RPC 请求解码失败映射 rpc.payload，结果编码失败按内部错误处理。缓存读失败 cache.corrupt、写失败 cache.codec。消息适配器只在 Decode 边界将坏正文的 CodecException 换成无原始内容的 FormatException，由消息层按 messaging.malformed 隔离。用户构造失败属于处理故障，保留外层重试规则。授权、业务校验和重试不在本包。
 5. 先总长，再按读取次序报告首个失败。`serialization.limit` 对应全部上界，`serialization.syntax` 对应 UTF-8、BOM、未配对代理项、畸形或多根，`serialization.duplicate`、`serialization.missing` 对应键，`serialization.type` 对应 null/形状，`serialization.number` 对应范围、非有限或非规范数值，`serialization.construction` 对应用户构造或 getter 异常。数值 token 代替 long 字符串为 type。深度在进入容器前用自有计数检测，底层 Reader 限制设 17，避免先被默认语法异常覆盖。
 
 | 生成诊断 | 位置和排除条件 |
 | --- | --- |
 | KXSERIALIZATION001 | 非法 TypeId 或版本、同程序集不同根抢占同一二元组。报在特性参数 |
 | KXSERIALIZATION002 | 根非 partial、不可访问、非密封或构造器不唯一，定位声明 |
-| KXSERIALIZATION003 | 名称非法、属性和参数不匹配、线名碰撞或冲突特性，定位属性 |
+| KXSERIALIZATION003 | 名称非法、属性和参数不匹配、required 缺构造器承诺、线名碰撞或冲突特性，定位属性 |
 | KXSERIALIZATION004 | 无法静态表示的类型、未知可空性、嵌套数组或循环，报告完整成员路径 |
 | KXSERIALIZATION005 | 保留的 JsonCodec 或 __KxJsonCodec 已存在，定位已有成员 |
 
@@ -70,10 +70,12 @@ public sealed partial record class Change(decimal Amount, long Id, string?[] Tag
 ## 从声明到运行的补充裁决
 
 * 生成与 RPC 共用编译期字段模型，独立于任一运行时包。根和嵌套声明都必须有可见、非泛型、非抽象的密封 record class 形状；只有直接标记的根必须为顶层 partial。只检查公开实例属性，排除合成的非公开 EqualityContract。禁止索引器、公开实例字段、ref/out 参数、普通 set、单侧不可见的 get/init、额外计算属性、形参与属性可空性不一致。位置记录的线名取生成属性上的 `[property: JsonPropertyName(...)]`。除这一特性外，改变字段读写行为的 System.Text.Json.Serialization 特性均报 003。线名为空、控制字符、孤立代理项或长度超限同报 003。未知可空性报 004。不可访问或形状不合法的子类型给根报 004 并给出从根开始的最短成员路径，按线名 Ordinal 打破并列。生成层按符号身份遍历并记忆每个类型，访问栈检测环，已完成节点可重复使用。类型图最长容器路径超过 16（数组也占一层）或静态字段数超过 256 报 004。引用的其他已标记子类型仍按嵌套值展开，不重启深度计数、不写版本信封。
+* Bind 对公开形状检查通过的类型再核对 [C# required 构造规则](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/keywords/required)。有 IsRequired 属性时，所选公开构造器须带 BCL 的 `System.Diagnostics.CodeAnalysis.SetsRequiredMembersAttribute`。只检查该构造器的实际特性，不推断赋值语句，也不使用复制构造器上的特性。缺失时根按线名 Ordinal 定位首个 required 属性报 KXSERIALIZATION003，作为子记录时在根报 KXSERIALIZATION004 并附到该属性的成员路径。仅抑制受影响单元及依赖输出。通过后只发一次构造调用，不补对象初始化器。该标记不免除读取时每个属性必须出现的检查。
 * 属性名与已知及未知字符串的读取都要完成合法性校验。确认 TokenType 后才调用 [GetString](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/System.Text.Json/src/System/Text/Json/Reader/Utf8JsonReader.TryGet.cs#L17-L42)。该调用因非法字节或转义代理项抛出的 InvalidOperationException 在此小范围转 syntax。构造器和 getter 的同类异常单独转 construction，异常对象不保留原始 InnerException。未知键同样执行 1..48 名长限制，超长报 limit，空键和控制字符报 syntax。键先查有效性，再查重名，再计新键容量。未知值中的数字按 JSON 数字语法扫描，不投影为 double，不为将来可能的新字段推断数值范围。声明为 double 的字段由 [TryGetDouble](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/System.Text.Json/src/System/Text/Json/Reader/Utf8JsonReader.TryGet.cs#L1169) 转换后显式查有限性。判断非零下溢只看指数前的有效数字，`0e-400` 和 `-0.00e99` 均为合法零。
 * 已识别重复字段定位第二次属性起始双引号，缺失字段定位对应对象结束大括号，类型/数值/无效字符串定位对应值的 token 起点。未知名字的错误只暴露已知父路径。BOM 定位 0，总长超限定位首个越界字节 1048576。底层 [BytePositionInLine](https://learn.microsoft.com/en-us/dotnet/api/system.text.json.jsonexception.bytepositioninline) 配合 LineNumber，在原始字节中找到第 N 个 LF 后的起点再相加，N=0 取 0，CRLF 只算一个换行。禁止按字符数换算。构造或 getter 失败 ByteOffset=null，Path 为该对象或该属性的已知路径。编码根 null 和读取 null 根均为 type、空路径，前者无偏移，后者为首个非空白 token。
 * 读取按完整文档验证再构造，避免合法前缀触发用户逻辑。第一遍以固定类型分支验证并丢弃临时标量，不调用用户代码。确认根结束且无第二根后，用同样的输入第二遍从内至外各构造一次，未声明值只消费不构造。借用期间调用方冻结输入。数组按实际元素数增长，单个数组容量不得超过 1024，禁止按声明上限为每个节点预留。写入按 Ordinal 逐属性取值一次并立即验证写入，私有缓冲最终 Flush 成功后才公开结果。无预扫 getter。传递路径包含同一实例两次时按两处 JSON 值分别编码，解码不重建引用身份。
-* 绑定只存在于消费组合根。以 `(TypeId,Version)` 查找时键完全相同且 DTO 和 codec 引用均相同的重复声明折叠，其他重复绑定启动即拒绝。缓存把 Schema 显式对齐请求版本，消息把 Kind 和 Version 显式对齐，RPC 按声明绑定方法和 DTO。任一未知映射在创建对应处理器前失败。静态 codec 不跨版本补缺字段。
+* 绑定只存在于消费组合根。以 `(TypeId,Version)` 查找时键完全相同且 DTO 和 codec 引用均相同的重复声明折叠，其他重复绑定启动即拒绝。缓存把 Schema 显式对齐请求版本，消息把 Kind 和 Version 显式对齐，RPC 按声明绑定方法和 DTO。先逐项核对配置声明的外层键、DTO 类型、目标版本及 codec 实例。任一项缺失或不匹配，组合根拒绝启动，零接收、零 handler 调用。静态 codec 不跨版本补缺字段。
+* 运行中保留处理历史帧的外层入口。消息按可信来源与原始头的 Kind、Version 精确查表，已知 Kind 的未登记版本按 messaging.unsupported_version 隔离，零解码、零派发。由消息层按租户内 (source,receiptId) 去重保留完整原帧，隔离确认后才 Ack。恢复双绑定不会自动投递。授权重放同一隔离条目时按原帧和原生产者 ID 进入原版本读者，升级只产生内存对象。组合夹具用持久条目状态阻止完成后再次投递，业务去重由消费方按原键和原字节负责。不得由 codec 自行认领消息或承诺恰好一次。
 
 ## 版本、领域接入和成熟参照
 

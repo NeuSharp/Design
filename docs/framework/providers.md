@@ -44,34 +44,9 @@ public interface IProviderMap<T> where T : class {
 
 ## 云端边界
 
-以下声明在 Kx.Cloudflare.Runtime，由云模块拥有。枚举以声明顺序从零编号。对每个功能分别验证后再开放，未识别位视为关闭。
+[Runtime 对象端口与能力键](cloudflare.md#可移植签名) 是 ICfR2、ICfR2Create、ICfUpload、CfObject、CfRead、CfPage 的唯一声明，须随本模块公开依赖交付。Providers 枚举未显式编号时从零递增。以下 providers.* 错误统一抛 KxException，Error.Code 取对应码，Message 只用固定安全文本，Retryable=false。
 
-```csharp
-public sealed record CfObject(string Key, string ETag, long Size);
-public sealed record CfRead(CfObject Info, ICfBody? Body);
-public sealed record CfPage(IReadOnlyList<CfObject> Items, bool Truncated, string? Cursor);
-public interface ICfUpload : IAsyncDisposable {
-    Task WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation);
-    Task<CfObject?> CompleteAsync(CancellationToken cancellation);
-    Task AbortAsync();
-}
-public interface ICfR2 {
-    bool Supports(string operation);
-    Task<CfObject?> HeadAsync(string key, CancellationToken cancellation);
-    Task<CfRead?> GetAsync(string key, long? offset, long? length,
-        string? ifMatch, CancellationToken cancellation);
-    Task<ICfUpload> BeginAsync(string key, long length, string? ifMatch,
-        CancellationToken cancellation);
-    Task DeleteAsync(string key, CancellationToken cancellation);
-    Task<CfPage> ListAsync(string prefix, int limit, string? cursor,
-        CancellationToken cancellation);
-}
-public interface ICfR2Create : ICfR2 {
-    Task<ICfUpload> BeginCreateAsync(string key, long length, CancellationToken cancellation);
-}
-```
-
-1. Supports 的键依次为 `range`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`，按位映射。缺少所需能力直接报 `providers.unsupported`，禁止以先 HEAD 再 PUT 模拟 CAS。云端 GET 返回 null 表示缺失，返回 metadata 但无 body 表示条件失败，非空 body 即使零字节也是命中。只有 Found 包含由消费者释放的 body，异步读取不可并发。元数据 Size 为对象全长，范围读取按实际 EOF 结算。
+1. Supports 的键依次为 `range`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，按位映射。缺少所需能力直接报 `providers.unsupported`，禁止以先 HEAD 再 PUT 模拟 CAS。云端 GET 返回 null 表示缺失，返回 metadata 但无 body 表示条件失败，非空 body 即使零字节也是命中。只有 Found 包含由消费者释放的 body，异步读取不可并发。元数据 Size 为对象全长，范围读取按实际 EOF 结算。合法范围仅发一次 Get。先判缺失、再判条件失败，二者都不按起点报错。只有确证无交集的 `CfPortException("cloudflare.range", Submission.NotSubmitted)` 映射 providers.range，普通 invalid、transport 分别映射 providers.invalid、providers.transport。范围命中返回有 body 却 Size≤offset 属于矛盾响应，关闭并报 providers.malformed。无法区分结果则关闭 range，零 Head，零全量回退。
 2. PUT 使用固定长度的宿主写流，最多一个在途 64 KiB 缓冲，长度 0 也必须读出 EOF。调用方拥有 source，桥只释放 upload。Begin 后循环检查停止条件，读取一片、验证累计长度、等待对应 WriteAsync，再读取下一片。实际长度不匹配报 `providers.length`。EOF 后确认未停止才允许 Complete。AbortBeforeCommit 要求发出 Complete 之前宿主不得暴露新结果。若实现不能保证，关闭该位并拒绝这类上传。按声明长度保留最后一片到 Complete，空对象只在 Complete 时提交。严禁先发全部字节再试图撤销可见对象。
 3. 正常提交为 Open → Completing → Committed / PreconditionFailed / Unknown。提前拒绝走 Open → PreconditionFailed，缺少确证走 Open → Unknown。Open 期间失败、取消或 Dispose 只发一次 Abort，等待其结算并释放。Abort 失败须保留原始错误与辅助观察；无法证明未提交时返回 Unknown。Complete 返回 null 只在附条件且确认失败时表示 PreconditionFailed，成功含 metadata；已发送后失联、错误响应无法解析或提交确认丢失均为 Unknown。未知写入不重放，留给调用者用独立证据核对。Delete 未附条件，已确认缺失也算完成，超时后保持 Unknown。绝不补发删除来“回滚”。
 4. List 的 limit 为 1..1000，按单页拉取。Truncated 必须有非空新 cursor，结束时 Cursor=null，不以返回条数判断终止。单页相同 token 报 `providers.cursor`。公开静态 `ObjectListings.Pages(IObjectStore store, string prefix, int limit, KxContext context)` 返回 `IAsyncEnumerable<ObjectPage>`，从空 token 开始，保存本次序列的已见 token，拒绝环和超过 1024 页的继续读取，退出时释放集合。游标仅由原调用在同租户、资源和查询范围内复用。跨页不提供并发写入时的快照保证。
@@ -88,7 +63,7 @@ R2 快照 ID 为 `s_` 后接 SHA-256 的 64 位小写十六进制。依次对已
 
 ## 提供者选择、编码及资源上界
 
-* IProviderMap 与 R2Store 均按请求构造。别名固定 `[a-z][a-z0-9_.-]{0,63}`，最多 256 条绑定；构造时不触发远端探测。对象名非规范 Unicode 不合并，拒绝未配对代理项。键含 % 时按字面量处理。前缀形如 `p/a/`，禁止根前缀、空段及点段，所有比较区分大小写。列表游标仅在同一请求的 R2Store 内有效。每一页保存 `(prefix,limit,token)`，跨 store 或修改查询即报 providers.cursor，零派发。不得将游标持久化、作为对象名、解码为 JSON 或日志化。单个游标最多 4096 UTF-8 字节，同实例累计不超过 256 KiB，超限要求缩小前缀并重新查询。
+* IProviderMap 与 R2Store 均按请求构造。别名固定 `[a-z][a-z0-9_.-]{0,63}`，最多 256 条绑定；构造时不触发远端探测。对象名非规范 Unicode 不合并，拒绝未配对代理项。键含 % 时按字面量处理。前缀形如 `p/a/`，禁止根前缀、空段及点段，所有比较区分大小写。列表游标仅在同一请求的 R2Store 内有效。ObjectPage.Cursor 只交付不透明字符串句柄。每个实例建双向表，正向以 (prefix,limit,原始 token) 按 Ordinal 比较，反向以句柄取回原查询和原始 token。整页通过后在同一临界区登记，首次使用目标已验证的唯一 ID 源（如 Guid.NewGuid().ToString("N")），跨实例或查询不得共享句柄；同键必复用旧句柄，不重复占用额度。无可用 ID 源关闭 Paging。ListAsync 在派发前查反向表并核对实例和查询，未知或错配报 providers.cursor，零派发；只把原值交给桥。Pages 每次遍历另持已见句柄集合，在交付页前验环。单个原始 token 最多 4096 严格 UTF-8 字节，同实例累计登记最多 262144 字节，超限报 providers.cursor，不登记或交付该页。请求结束清空两表，不持久化、解析或记录游标。
 * 页中的 metadata 先完整校验再交付。Size 非负且在 JS 安全整数内，ETag 是 1..256 字节无控制字符的字符串，Key 必须非空且满足同一编码规则。页内重复键、Items.Count 超出 limit、错误前缀、缺标签、声明未截断却附带非空 token 均报 `providers.malformed`。读路径校验 Key 与请求一致，条件命中时 ETag 完全匹配。范围读预期字节数为 min(length, Size−offset)，整件为 Size。提前 EOF、负返回数及超过剩余字节均关闭并报 providers.length。提前 Dispose 属于调用方中断，不承诺已经校验余下字节。
 * Put 必须支持 abort_before_commit，取消关闭流程由上传泵唯一持有。每次读取前和读取后、写入前和 Complete 前均执行 ThrowIfStopped。长度刚好满足时额外读 1 字节，以 EOF 排除超长源，此时不得先提交。生产者缓冲从 WriteAsync 结束后可以复用，宿主若延迟发送必须先复制最后一片。64 KiB 泵缓冲外最多保留 64 KiB 宿主尾片和一字节探针。Complete 收到错误 Key、ETag、Size、无条件写返回 null 等不可信确认时按 Unknown 处理。Abort 本身故障不能触发第二次 Abort。List、Get 传输失败未产生写入，报 `providers.transport` 并保留原始异常仅供私有诊断。取消与截止沿用 Core，失效、越权、能力缺失和响应损坏均不重试。
 

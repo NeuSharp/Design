@@ -4,6 +4,8 @@ Core 单独发布为 `Kx.Core`，目标 `net10.0;net11.0`，仅依赖 BCL。无�
 
 ## 公开签名
 
+Kx.Core 仅以 BCL 的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Generation","1")]` 声明公开面版本，恰好一条。手写路径无条件可用，声明不会带入任何编译器或上层依赖。
+
 下表采用 C# 签名记法。命名空间 `Kx.Core`，类型与列出的成员为 public，class 均 sealed，属性仅 get，无隐含公开构造函数。
 
 | 类型 | 构造与成员 |
@@ -21,14 +23,14 @@ Core 单独发布为 `Kx.Core`，目标 `net10.0;net11.0`，仅依赖 BCL。无�
 | `class KxRoot : IAsyncDisposable` | `KxRoot()`，`KxScope OpenScope(KxContext context)`，`ValueTask DisposeAsync()`。根不开放直接解析 |
 | `class KxScope : IAsyncDisposable` | `KxContext Context`，`T Get<T>(KxSlot<T> slot) where T : class`，`ValueTask DisposeAsync()` |
 
-公共非空引用参数传空抛 ArgumentNullException。非法 ID、未定义枚举抛 ArgumentException。KxError 作为值对象不验证外部协议格式，序列化边界拒绝未登记的码。Core 自有 `core.*` 错误都抛带同码静态消息、Retryable=false 的 KxException。工厂用户异常照原样传播。释放后访问 scope 或 lease 的 Context、解析或开子作用域抛 ObjectDisposedException。
+公共非空引用参数传空抛 ArgumentNullException。非法 ID、未定义枚举抛 ArgumentException。KxSlot.Id 适用下文非空主体标识规则，拒绝未配对的 UTF-16 代理项，原样保存，不要求同根唯一。KxError 作为值对象不验证外部协议格式，序列化边界拒绝未登记的码。Core 自有 `core.*` 错误都抛带同码静态消息、Retryable=false 的 KxException。工厂用户异常照原样传播。释放后访问 scope 或 lease 的 Context、解析或开子作用域抛 ObjectDisposedException。
 
 ## 上下文的不可变条件
 
 1. TraceId 为非全零 32 位小写十六进制，按 [W3C Trace Context](https://www.w3.org/TR/trace-context/#trace-id) 检查。无效外部头由入口重建，Core 拒绝格式错误。跨任务只传递明确的关联字段，恢复时由宿主重建上下文。不能序列化令牌、服务实例、未核验租户或宿主句柄。
 2. 构造时主体与租户都为空。只有认证适配器核验完主体与租户关系后才可调用 WithIdentity，返回新对象。非空标识不得为空白、含控制字符或有首尾空白，按 Ordinal 比较，不改写或归一化。已绑定时任何二次赋值（含同值、补租户）均失败 `core.identity_bound`。此 API 不是权限证明，进程内调用者可自行构造上下文，受保护入口仍须验证凭证和策略。任务恢复和长连接再认证均开新上下文与新作用域。
 3. 子预算取父子所有非空绝对截止值的最小值，全空表示不限制。接受过去的截止时间，按 UTC Unix 毫秒直接比较，避免减法溢出。Child 保留 TraceId 和身份。父令牌不可取消时可传新 token，父可取消时传 default 表示继承、同一令牌复用、不同可取消令牌拒绝 `core.link_required`。不得用默认值消除取消。
-4. Link 对单一有效来源或相同来源复用 Child。两个不同有效来源用 `CancellationTokenSource.CreateLinkedTokenSource(parent, additional)`，预取消立即可见。运行时不支持时将 NotSupportedException 映射为 `core.link_unsupported`，不启动业务；缺少符号导致编译或链接失败时该目标整体不合格。lease 只释放自建链接源，Dispose 幂等且不主动取消父子。使用方在最后一次 await、流终止和清理完成后释放，再释放父源，不得返回悬空 Context。
+4. Link 对单一有效来源或相同来源复用 Child。两个不同有效来源用 `CancellationTokenSource.CreateLinkedTokenSource(parent, additional)`，预取消时也成功返回 lease，取消立即可见。仅在显式 ThrowIfStopped 时抛出携带 Context.Cancellation 的 OperationCanceledException，不读时钟。运行时不支持时将 NotSupportedException 映射为 `core.link_unsupported`，不启动业务；缺少符号导致编译或链接失败时该目标整体不合格。lease 只释放自建链接源，Dispose 幂等且不主动取消父子。使用方在最后一次 await、流终止和清理完成后释放。以链接上下文开 scope 时，逐项尝试释放枚举器、scope、该外层 lease，再释放父源。枚举器自己另建的内部链接随其自身关闭，不得返回悬空 Context。
 5. ThrowIfStopped 先调用 `Cancellation.ThrowIfCancellationRequested()`，再检查 `now >= deadline` 抛 `core.deadline_exceeded`。每次启动 I/O、重试和下一步前检查。已提交的外部写入不得因之后超时改判未执行。Core 没有后台计时器，正在进行的 I/O 由具备定时能力的宿主用 Link 或原生超时停止。
 
 ## 装配算法和所有权
@@ -39,9 +41,20 @@ Core 单独发布为 `Kx.Core`，目标 `net10.0;net11.0`，仅依赖 BCL。无�
 var clock = new KxSlot<IClock>("clock", KxLifetime.Singleton, static _ => new HostClock());
 var worker = new KxSlot<Handler>("handler", KxLifetime.Scoped,
     r => new Handler(r.Get(clock), r.Context));
-await using var root = new KxRoot();
-await using var scope = root.OpenScope(verified);
-await scope.Get(worker).RunAsync(verified);
+var root = new KxRoot();
+KxScope? scope = null;
+var errors = new List<Exception>();
+try {
+    scope = root.OpenScope(verified);
+    await scope.Get(worker).RunAsync(verified);
+} catch (Exception e) { errors.Add(e); }
+try { if (scope != null) await scope.DisposeAsync(); }
+catch (Exception e) { errors.Add(e); }
+try { await root.DisposeAsync(); }
+catch (Exception e) { errors.Add(e); }
+if (errors.Count == 1)
+    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(errors[0]).Throw();
+if (errors.Count > 1) throw new AggregateException(errors);
 ```
 
 - 每个 root 只有一个私有对象门闩。开关作用域、完整同步构造链、缓存发布与释放快照在该门闩内串行。只允许 resolver 嵌套解析，门闩可重入，根上构造深度非零时外部 OpenScope、Get 和 DisposeAsync 拒绝 `core.reentrant`。禁止等待其他线程、执行 I/O 或同步等待 Task。释放动作在门闩外串行 await。WASM 单事件循环仍检查重入和状态，不能把锁当作跨 await 的保护。
@@ -56,6 +69,12 @@ await scope.Get(worker).RunAsync(verified);
 | Durable Object | 每次激活一个 | 每个事件一次，休眠唤醒不得依赖上次内存或 Dispose 已执行 |
 | WebSocket | 复用对应实例 | 每次 Invocation，连接只保留可恢复元数据，不保留 I/O 句柄之外的请求上下文 |
 | 队列、任务、Agent | 每次承载实例 | 每个消息或可恢复步骤独立，持久性依靠提交记录，不依赖作用域退出 |
+
+## 作用域的调用者责任
+
+一次调用以验证通过的上下文打开一个 scope，所有使用者结束后才关闭。根不解析服务。按槽实例辨认绑定，Singleton 属于根，Scoped 属于作用域，Transient 属于解析者的实际所有者。根所有者经任何链访问请求身份或 Scoped 均报 core.captive_scope。同步工厂不可重入外层入口，禁止等待与 I/O。环、空结果、跨所有者复用可释放对象分别报 core.cycle、core.null_service、core.owner_conflict。失败不缓存，成功依赖仍由原所有者释放。
+
+按登记逆序逐项等待释放，双接口只走异步，单错原样、多错依次聚合。活跃 scope 阻止根关闭。关闭中的重复关闭报 core.closing，完全关闭后重复释放无操作。同一请求的枚举器、使用其外层链接的 scope、外层 lease 按此顺序清理，任一失败仍尝试后续清理。不得在释放器仍使用上下文时切断链接。
 
 ## 上层复用时不能跨越的边界
 

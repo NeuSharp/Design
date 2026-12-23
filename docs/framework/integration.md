@@ -21,6 +21,16 @@ public interface ISplitter<T,U> { IReadOnlyList<U> Split(Envelope<T> message); }
 public interface IAggregate {
     byte[] Join(IReadOnlyList<Part> ordered, IReadOnlyList<int> missing);
 }
+public sealed class RouteType {
+    internal RouteType(string kind, int version, Type body, Type codec,
+        object instance, Action<ReadOnlyMemory<byte>> validate);
+    internal void Validate(ReadOnlyMemory<byte> bytes);
+    public string Kind { get; }
+    public int Version { get; }
+    public Type Body { get; }
+    public Type Codec { get; }
+}
+public sealed record RouteOutput(string Destination, RouteType Type);
 public interface IConnector {
     Task<Receipt> SendAsync(string destination, Envelope<byte[]> message, KxContext context);
 }
@@ -30,15 +40,20 @@ public sealed record RouteResult(RouteState State, IReadOnlyList<Receipt> Receip
 public interface IRoute {
     Task<RouteResult> RunAsync(Envelope<byte[]> input, KxContext context);
     Task<RouteResult> AcceptAsync(string node, Part part, KxContext context);
-    Task<RouteResult> ExpireAsync(GroupKey key, long revision, KxContext context);
 }
 ```
 
-主包带 `MemoryGroupStore(IClock clock,int capacity=128)`，仅限当前实例内短生命周期处理。`ReadAsync` 读取快照副本，`SaveAsync` 以版本为 0 新建，其他值做 CAS，每次递增 1。重复与超时语义与持久版相同，但不跨实例保证去重。持久实现必须在同一事务中完成组变更与意图写入，禁止复用独立两次 Save/Send。叶包入口 `ReliableRoute(IRoutePlan plan,IAtomicStore store,IJobScheduler scheduler,IResiliencePipeline policy,IClock clock,IIdSource ids)` 实现 IRoute，主包 `DirectRoute(IRoutePlan plan,IGroupStore groups,IConnector connector,IClock clock)` 实现 IRoute。`IRoutePlan` 为生成或手写静态表，只有 `string Route`、`int Version`、`IReadOnlyList<RouteNode> Nodes` 三个 getter。
+主包带 `MemoryGroupStore(IClock clock,int capacity=128)`，仅限当前实例内短生命周期处理。`ReadAsync` 读取快照副本，`SaveAsync` 以版本为 0 新建，其他值做 CAS，每次递增 1。重复与超时语义与持久版相同，但不跨实例保证去重。持久实现必须在同一事务中完成组变更与意图写入，禁止复用独立两次 Save/Send。叶包入口 `ReliableRoute(IRoutePlan plan,IAtomicStore store,IJobScheduler scheduler,IResiliencePipeline policy,IClock clock,IIdSource ids,RouteOutputs outputs)` 实现 IRoute，主包 `DirectRoute(IRoutePlan plan,IGroupStore groups,IConnector connector,IClock clock,RouteOutputs outputs)` 实现 IRoute。`IRoutePlan` 为生成或手写静态表，只有 `string Route`、`int Version`、`IReadOnlyList<RouteNode> Nodes` 三个 getter。
+
+过期入口按能力分开。DirectRoute 提供 `Task<RouteResult> ExpireAsync(GroupKey key,long revision,KxContext context)`。ReliableRoute 仅提供 `Task<RouteResult> ExpireAsync(GroupKey key,long revision,JobLease lease,KxContext context)`，必须使用当前扫描步骤的非空 StepInput.Lease，不提供绕开租约的公共重载。消息接收按下文的分片时窗独立裁决。
 
 ### 路由定义与执行
 
-`RouteNode(string Name,NodeKind Kind,string[] Next,string? Target,IRouteOperation? Operation,int TimeoutMs,Expiry Expiry)` 为 sealed record。NodeKind 按顺序为 Filter、Map、Choose、Multicast、Split、Join、Send、Discard。`IRouteOperation` 提供 `IReadOnlyList<Envelope<byte[]>> Apply(Envelope<byte[]> input)`、`int Select(Envelope<byte[]> input)` 及 `IAggregate? Reducer` getter。生成 `RoutePlan` 实现 IRoutePlan，适配器使用已显式声明的 IMessageCodec 和泛型处理器，Select 仅供 Choose，Reducer 仅供 Join，其他节点未使用的方法抛 NotSupportedException。通过 `[RouteGraph(string route,int version)]` 标记 partial 类，`[RouteStage(string name,NodeKind kind,string[] next)]` 标记静态属性，属性提供 IRouteOperation，Send、Discard、Multicast 节点使用返回 null 的属性。具名参数 Target、TimeoutMs、Expiry 静态传入。手工表与生成表都复制并验证。发布新图时保留旧版实例直到最后一个旧组关闭。
+`RouteNode(string Name,NodeKind Kind,string[] Next,string? Target,IRouteOperation? Operation,int TimeoutMs,Expiry Expiry,RouteType Input,RouteType Output)` 为 sealed record。NodeKind 按顺序为 Filter、Map、Choose、Multicast、Split、Join、Send、Discard。`IRouteOperation` 提供 `IReadOnlyList<Envelope<byte[]>> Apply(Envelope<byte[]> input)`、`int Select(Envelope<byte[]> input)` 及 `IAggregate? Reducer` getter。生成 `RoutePlan` 实现 IRoutePlan，适配器使用已显式声明的 IMessageCodec 和泛型处理器，Select 仅供 Choose，Reducer 仅供 Join，其他节点未使用的方法抛 NotSupportedException。通过 `[RouteGraph(string route,int version)]` 标记 partial 类，`[RouteStage(string name,NodeKind kind,string[] next)]` 标记静态属性，属性提供 IRouteOperation，Send、Discard、Multicast 节点使用返回 null 的属性。具名参数 Target、TimeoutMs、Expiry 静态传入。另要求 string InputKind、int InputVersion、Type InputBody、Type InputCodec，输出同名换为 Output 前缀。除 Map、Split 外 Output 可整体省略并取 Input，显式提供时须一致。Map、Split 必须给齐四项。手工表与生成表都复制并验证。发布新图时保留旧版实例直到最后一个旧组关闭。
+
+类型声明在属性求值前即可读取。Body 与 Codec 均须封闭，Codec 实现 IMessageCodec<Body>，手写表用 `RouteTypes.Create<T,C>(string kind,int version,C codec) where C : class,IMessageCodec<T>` 构造 RouteType（仅此工厂可调用其内部构造器）。codec 为已配置的非空、封闭、无可变共享状态实例，构造时捕获 `bytes => { _ = codec.Decode(bytes); }`，不使用反射构造。生成图以 `RoutePlan.Create(…)` 显式接收各具体 codec 单例，按完整元数据名 Ordinal 排序去重，依次命名 codec0、codec1 等，生成调用同一工厂。节点与 RouteOutputs 对同一 (Kind,Version,Body,Codec) 必须持有同一实例，出现不同引用装配报 integration.type。逐边比较四元组，汇合处所有入边必须一致。缺项、矛盾、开放类型生成时报 KXINTEGRATION002，手写构造时报 integration.type。封套的 Kind、Version 和经声明 codec 可解码的正文在运行时另验，禁止执行 Apply 或 Select 探测类型。
+
+组合根用 `RouteOutputs.Create(IReadOnlyList<RouteOutput> entries)` 复制并冻结唯一输出表，重复或冲突报 integration.type。`void Bind(IMessageBindings bindings,IMessageCodec<byte[]> raw)` 对每个三元组登记一次 Output<byte[]>，raw 只复制已编码正文，避免二次 DTO 编码。进入节点前以 Input.Validate 核验独立副本，每个变换结果与 Join 返回值在入下游、写墓碑、入列或直发前以 Output.Validate 核验，部分结果复用同一实例。FormatException 产生 Quarantined/integration.type，无确认、无关闭、无输出；其他异常按处理故障传播。该表同时驱动连接器目标与可靠桥 Frame 目的地登记，后者每个 Destination 一次。两种构造器均用 `bool Contains(string destination,RouteType type)` 核对全部 Send（含未命中的边）；EmitPartial 的唯一后继另查 Kind=integration.partial、Version=1、Body 与 Codec 沿用 Join 输出的登记。缺任何项即 messaging.unbound，零用户处理和发送。
 
 | 节点 | 算法 | 明确失败路径 |
 | --- | --- | --- |
@@ -58,8 +73,14 @@ public interface IRoute {
 1. Split 将原输入 ID 作为 GroupId，Part.Index 从 1 开始。对外只在同一已部署版本、同一 Join 的 `AcceptAsync` 接受经授权的离散分片。固定 GroupId、Count 和 Kind/Version，1≤Index≤Count≤16。每个编码后分片最多 4096 字节。按租户及完整 GroupKey 隔离。第一片确定 `UntilUnixMs=now+TimeoutMs`，超时范围 100..86400000 毫秒，不随新片续期。IClock 显式传入，过期比较使用 now≥until。
 2. 以 Index 为唯一槽，重复且整帧相同只返回 Waiting，不推进 Revision。重复槽不同内容、总数或类型改变均 Quarantined，错误 `integration.part_conflict`，不污染原组。排序只看 Index，不按到达时间。到齐时一次 CAS 由 Open 转 Released 并生成 Join 结果。CAS 失败重读，最多 4 次，之后返回 `integration.contended` 可重试。Reducer 必须无 I/O、确定且无共享状态，竞争下可重复计算。最终只提交一个结果。
 3. 到期优先于最后一片，旧版过期触发只重读最新状态。默认 Reject 转 Expired，保存缺失索引与 `integration.expired`，输出数 0。显式 EmitPartial 将已到片按序和缺号列表传入 Join，使用单独注册的 `integration.partial` Kind 作为输出并标记 Expired。关闭后保留不可再打开的墓碑；任何迟到片都不再改变结果，已关闭重投走重复响应。内存模式容量含墓碑，满时拒绝新组 `integration.capacity`，避免悄然丢去重。
-4. 可靠模式下没有 Join 的主输入以 Scope=`integration.<route>.<version>` 和输入 ID 在同一 Operation 写全套 Effect，返回 Staged，等待分支无即时回执。发送时使用 Output.Id 作为 Effect.Key，已编码的完整帧为 Effect.Payload，Destination 与 Send 的 Target 相同，目标 Sink 登记为原帧转发。有 Join 时按 Index 逐片走相同持久 AcceptAsync，最后一片与聚合意图同事务；中断重投时全部分片 ID 必须保持。每个组以 `integration.group` 区的独立 Cell 保留整个组，ID 为长度前缀组合 GroupKey，Due 等于过期时刻。每个片的去重按组、索引与消息 ID 归属，操作键为 IIdSource 分配的独立技术 ID，CAS 保证同分片不会重复落库；闭组事务同时写墓碑、清 Due、入单个聚合意图。意图发送者按 [Reliability](reliability.md) 核对，只有已配 Inbox 的目标声明可安全重投。Receipt 未知不调用下一个连接器，不回退为直连。
-5. 每租户注册一个每分钟执行的 Execution Schedule，扫描最多 32 组 Due，逐项 ExpireAsync。其余积压按 Due 顺序在后续轮次继续；100ms 是逻辑截止，无低延迟唤醒承诺。Resilience 仅包装单次可中断读取/连接准入，禁自动重发未确认分支。过期并发与最后一片共用同一 CAS。过期发出后重启也不能再次产出。
+4. 可靠模式下没有 Join 的主输入以 Scope=`integration.<route>.<version>` 和输入 ID 在同一 Operation 写全套 Effect，返回 Staged，等待分支无即时回执。发送时使用 Output.Id 作为 Effect.Key，已编码的完整帧为 Effect.Payload，Destination 与 Send 的 Target 相同，目标 Sink 登记为原帧转发。有 Join 时按 Index 逐片走相同持久 AcceptAsync，最后一片与聚合意图同事务；中断重投时全部分片 ID 必须保持。每个组以 `integration.group` 区的独立 Cell 保留整个组，ID 为长度前缀组合 GroupKey，Due 等于过期时刻。每个片的去重按组、索引与消息 ID 归属，操作键为 IIdSource 分配的独立技术 ID，CAS 保证同分片不会重复落库；闭组事务同时写墓碑、清 Due、入单个聚合意图。意图发送者按 [Reliability](reliability.md) 核对，只有已配 Inbox 的目标声明可安全重投。可靠扇出只承诺全批原子入列，Staged 的 Receipts 为空。Relay 按 due、key 独立领取和核对，单项未知不阻塞其他项，不重跑图或回退直连。仅 DirectRoute 按声明顺序发送并遇未知即停。
+5. 每租户注册一个每分钟执行的 Execution Schedule，扫描最多 32 组 Due，逐项使用当前租约 ExpireAsync。其余积压按持久游标在后续轮次继续；100ms 是逻辑截止，无低延迟唤醒承诺。Resilience 仅包装单次可中断读取/连接准入，禁自动重发未确认分支。过期并发与最后一片共用同一 CAS。过期发出后重启也不能再次产出。
+
+### E04 · 截止判定与扫描进度
+
+- 以存储持写权时的时钟裁决。分片新建、补片、正常闭组都在组 Put 和可选 Enqueue 同一提交 RequireWindow(null,until)。在 199 读取、截止 200、到 200 才判定时整组 Conflict，重读 Open 后按过期处理，禁止接纳新片。新建时若尚无记录，重新取时计算截止。由消息触发的过期用 RequireWindow(until,null)。直发内存版在 SaveAsync 的同一临界区核验时钟与版本。
+- 由扫描触发的过期使用 `lease.Require(writer,group.UntilUnixMs,context)`，在同一次提交核对 Job 和 Slot 的原版本、组 Put 版本、[组截止,租约截止) 与可选意图。不得另加时间条件。无能力报 reliability.atomic_unavailable。旧租约 Conflict 时停止扫描，禁止改用消息入口。仅组版本已变返回 Waiting；不明结果按原 Operation 核对。跨版扫描器 `ExpireGroupsStep(IAtomicStore store,IReadOnlyList<ReliableRoute> routes,IClock clock,IIdSource ids) : IJobStep` 按各实例的只读 `IRoutePlan Plan` 预建唯一 Route、Version 索引。
+- 每次扫描步骤读 `integration.scan` 的单格 `groups`，缺失或空闲取 through=now、after=null，续页沿用持久上界和游标。调用 `DueAfterAsync("integration.group",through,after,32,context)` 一次，按原顺序处理。缺旧图或损坏组只告警，原字节、版本与 Due 不变，仍计作已检查。满页存最后检查的原始 (Due,Id)，短页（含空页）存空闲态。新插在游标前的记录留待下一轮。按读到的版本（首次 0）Put 游标，同批 lease.Require(writer,null,context)。技术 Operation 的 Scope=integration.scan，Key=新技术 ID，Request 为大端 l 旧版本跟新游标字节，Response 为空字节。提交确认后才返回 Complete、Schema=1 的游标副本。过期提交与游标提交分开，断电可重扫，已提交墓碑阻止再输出。失租或未核清时不得前移游标。
 
 ## 二进制分组与升级
 
@@ -71,6 +92,7 @@ public interface IRoute {
 | 02 / 独立 Part | `s GroupId, b Index, b Count, d envelope`。外层订阅绑定确定 Route、Version 与 Node，不允许分片指定处理器 |
 | 03 / 聚合操作请求 | `s Route, h Version, s Node, s GroupId, l expectedRevision, b reason`，reason=0 后跟 `d(Part)`，reason=1 为受信过期任务，无其他字段 |
 | 04 / 持久路由回执 | `b state, b hasCode`，仅 hasCode=1 追加 `s code`，错误码最长 64 ASCII 字节。仅存 Filtered=0、Waiting=1、Staged=3、Quarantined=5，不存尚未确认的供应商 Receipt |
+| 05 / 扫描游标 | `b active`，00 后无字段，01 后为 `l through, l due, s id`，0≤due≤through，id 为原 RecordKey.Id，最多 384 个 ASCII 字符。该 Cell 的 Due 恒为 null |
 
 组主键由 Route、Version 的无前导零十进制、Node、GroupId 按 Reliability 长度前缀组合。读取时必须核对租户、键和 Cell.Version。State=0 为 Open，此时 Cell.Due 必须等于 UntilUnixMs，storedCount 等于置位数，1 至 Count-1；片号与置位一一对应。首片本身完整时直接写闭组。State=1 为 Released，掩码为 Count 个低位全 1；State=2 为 Expired，掩码仍为原值，缺号取 Count 内的补集。两个终态都清空到期索引、storedCount=0、无内层帧。闭组返回空 Parts，墓碑永不恢复为 Open。终态重投只读原结果，不比较已丢弃的正文。过期部分结果通过已提交的 Outbox 原始帧恢复，禁止重新执行 Reducer。
 
@@ -90,10 +112,10 @@ public interface IRoute {
 
 ## 图编译、输出与操作结果
 
-- 节点先按 Kahn 算法从 01 连续编号，每次从剩余入度为零的节点中取名称 Ordinal 最小项。Choose 至少 2 条最多 16 条不同出边，最后一条必为默认。每条从根到终端的路径按深度优先预先编号，包含未命中和 Discard 路径，最多 16 条。路径汇合也不得重编号。Join 的 TimeoutMs 必填，Expiry 缺省 Reject；其余节点 TimeoutMs=0、Expiry=Reject。仅 Send 允许非空 Target。拓扑、类型、数量和目标全部验证后再调用用户处理器。
-- Filter 和 Choose 只转发，不改变消息 ID。Map 与 Split 的 Apply 输出仅提供 Kind、Version 和 Body，框架覆写其余元数据。生成泛型适配器默认保持输入 Kind 和 Version，必须显式注册对应新正文 codec，不能与同一端点的已有正文类型冲突。Join 接口只返回字节，完整输出取第一片 Kind 与 Version，部分输出固定 `integration.partial` v1。按已收到的最小 Index 选代表，输出 CorrelationId 取该片关联或 GroupId，CausationId=GroupId，CreatedUnixMs 取代表片。各片时间、关联（缺省取 GroupId）必须一致。外部分片还要求已授权组来源与唯一可达的 Join 路径。Send 始终派生新的终端 ID，非 Join 的直接父为上游消息，Join 输出紧邻 Send 时沿用聚合的父字段。最终 ID 用 Send 节点号与片号 00，避免不同分支共用逻辑键。
+- 节点先按 Kahn 算法从 01 连续编号，每次从剩余入度为零的节点中取名称 Ordinal 最小项。Choose 至少 2 条最多 16 条不同出边，最后一条必为默认。每条从根到终端的路径按深度优先预先编号，包含未命中和 Discard 路径，最多 16 条。每次节点访问按从根到此节点已经走过的完整路径前缀，取其所有静态终端路径编号的最小值作本节点分支号。后续 Choose 不回改祖先 ID，汇合仍保留入边历史，终端取本路径号。Join 的 TimeoutMs 必填，Expiry 缺省 Reject；其余节点 TimeoutMs=0、Expiry=Reject。仅 Send 允许非空 Target。拓扑、类型、数量和目标全部验证后再调用用户处理器。
+- Filter 和 Choose 只转发，不改变消息 ID。Map 与 Split 的 Apply 输出仅提供 Kind、Version 和 Body，框架覆写其余元数据。生成泛型适配器按 Output 取 Kind 和 Version，必须显式注册对应新正文 codec，不能与同一端点的已有正文类型冲突。Join 接口只返回字节，完整输出取第一片 Kind 与 Version，部分输出固定 `integration.partial` v1。按已收到的最小 Index 选代表，输出 CorrelationId 取该片关联或 GroupId，CausationId=GroupId，CreatedUnixMs 取代表片。各片时间、关联（缺省取 GroupId）必须一致。外部分片还要求已授权组来源与唯一可达的 Join 路径。Send 始终派生新的终端 ID，非 Join 的直接父为上游消息，Join 输出紧邻 Send 时沿用聚合的父字段。最终 ID 用 Send 节点号与片号 00，避免不同分支共用逻辑键。
 - DirectRoute 不保存任意扇出历史。连接器抛错或回执 Id 不符视为该项 SubmittedUnknown，加入预期 ID 后停止。Partial 后禁止自动重入，要求恢复的调用在装配时使用可靠模式。直发闭组前用 SaveAsync 写终态，重投该终态不能推断已送达，返回 Partial 和 `integration.incomplete`，零新发送。Reject 墓碑统一返回 Quarantined 与 expired。可靠模式中 Released 和 EmitPartial 墓碑重投返回 Staged，所有未发送状态的 Receipts 均为空。过期扫描找不到组、组尚未到期或 revision 已改变时不写，返回 Waiting，下一轮依据最新 Due 再查。
-- 无 Join 模式以完整原帧作为 Operation.Request，查重优先于运行纯函数，包括 Filtered 也提交空写集与类别 04 回复。Conflict 返回 Quarantined 和 `integration.input_conflict`。有 Split 的可靠 RunAsync 在第一片前先以相同 Scope、输入 ID、原帧提交空写集与 Waiting，重复同一请求必须继续按索引提交所有片，重启时以墓碑决定终态；即使图把两个不同输入变为相同输出，也不能接受同根 ID 的不同正文。Split 结果为空按 Filtered 处理。独立片操作用 Scope=`integration.group`，Request 为类别 03。只在确认版本竞争时最多尝试 4 次，耗尽抛 Retryable 的 `integration.contended`。Unknown 或 PendingParent 先核对原操作，未决时抛 `integration.pending`，不转直发，不凭未确认写入 Ack。消息桥将 Waiting、Filtered、Staged、Delivered 映射为 Ack，Quarantined 映射同码隔离，pending 与 contended 映射 Retry(5)。禁止以 DirectRoute 作为需要自动重试的订阅者。
+- 无 Join 模式以完整原帧作为 Operation.Request，查重优先于运行纯函数，包括 Filtered 也提交空写集与类别 04 回复。Conflict 返回 Quarantined 和 `integration.input_conflict`。有 Split 的可靠 RunAsync 在第一片前先以相同 Scope、输入 ID、原帧提交空写集与 Waiting，重复同一请求必须继续按索引提交所有片，重启时以墓碑决定终态；即使图把两个不同输入变为相同输出，也不能接受同根 ID 的不同正文。Split 结果为空按 Filtered 处理。独立片操作用 Scope=`integration.group`，Request 为类别 03。只在确认版本竞争或分片跨过时间边界时重读重判，最多尝试 4 次，耗尽抛 Retryable 的 `integration.contended`。Unknown 或 PendingParent 先核对原操作，未决时抛 `integration.pending`，不转直发，不凭未确认写入 Ack。消息桥将 Waiting、Filtered、Staged、Delivered 映射为 Ack，Quarantined 映射同码隔离，pending 与 contended 映射 Retry(5)。禁止以 DirectRoute 作为需要自动重试的订阅者。
 
 ## 研究对照
 

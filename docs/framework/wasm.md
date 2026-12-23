@@ -24,19 +24,28 @@
 ## 运行模型和升级决策
 
 * 可移植层使用已登记的 BCL。`Kx.Cloudflare.Runtime` 与 `Kx.Cloudflare.Abstractions` 各只发行一份 net10.0 契约资产，net11.0 消费者必须复验选中的同一 DLL。其余非 SQL 可移植类库统一面向 net10.0 和 net11.0 双目标，SQL 子图按[项目表](../sqlite/contracts/projects.tsv)逐包确定。预览编译器和宿主 import 仅进入独立测试消费者及平台适配实现。编译期工具只从 analyzer 路径进入编译。无运行时 Roslyn 或 ASP.NET 依赖，禁止从反射回退到动态代理。支持某方法须同时证明编译、链接、裁剪后执行和异常分支。
-* manifest 以 `(module,operation,tfm,rid,sdk,compiler,adapter,compatibility_date,flags,environment)` 为精确键。保存 package/version、compile/runtime DLL 路径与 SHA-256、MVID、生成文件摘要、导入和导出名称及签名、桥协议版本、JS 资源、工具校验和、限制值、警告、观测来源。无记录为 Unknown，发现不匹配为 Blocked；静态校验后为 Built，真实本地宿主正反例后为 Local，真实云端实测后为 Remote。更换键的任一项创建新记录。仅同键、同能力、同层级放行。
+* manifest 以 `(module,operation,tfm,rid,sdk,compiler,adapter,compatibility_date,flags,environment)` 为精确键。保存 package/version、compile/runtime DLL 路径与 SHA-256、MVID、生成文件摘要、导入和导出名称及签名、桥协议版本、JS 资源、工具校验和、限制值、警告、观测来源。资格按下节完整候选身份查询，配置键本身不能放行。更换键的任一项创建新记录。
 * 每次宿主调用独立建立 context、作用域和句柄集合。取消发生在派发前则零次 I/O，派发后必须结算，提交结果不被取消覆盖。Promise 返回时匹配原 invocation 和未释放的 token，重复完成忽略且记录异常，过期回调不得操作新请求。实例被回收时丢弃内存作用域，恢复只读取经过验证的持久化状态。禁止假设线程、文件、定时器、网络套接字或 AsyncLocal 可用。
 * 主线先保持 N 的语义，变更按同编译器换 SDK、同宿主换编译器、同编译器换宿主三个独立对照执行。N+ 只替换 NetWasm 为 0.17.1。W 由具备正式 WASI 资产的上游包重新资格验证。先比较同 TFM 的可移植 API，再比较实际被选中的 net10 与 net11 行为。差异追溯到相关模块和 [U01–U10](../sqlite/contracts/upgrades.tsv)。失败回退至上个通过的完整提交和工具清单。没有通过记录时保持未支持，禁止同一请求运行时切换后端。
 
 ## 证据归属与不可测场景
 
-能力键标识同一配置。每次执行再按产品提交、Design 锁、实际资产清单摘要、探针输入摘要与运行编号独立归档。flags 先去重再按 Ordinal 排序，缺省为空序列。环境固定为 managed、native、workerd、remote 或 wasi-runner，纯编译阶段记录目标环境。Local 与 Remote 绑定不同环境键。Remote 引用同配置 Local 的已部署产物摘要，部署环境的绑定槽和权限单独比对。真实云端未运行时，不能将 Local 行升级为 Remote。
+能力键标识同一配置。每次执行再按产品提交、Design 锁、实际资产清单摘要、探针输入摘要与运行编号独立归档。flags 先去重再按 Ordinal 排序，缺省为空序列。环境固定为 managed、native、workerd、remote 或 wasi-runner，纯编译阶段记录目标环境。Local 与 Remote 绑定不同环境键。Remote 引用除 environment 外同配置、同资产的 Local 原件，部署环境的绑定槽和权限单独比对。真实云端未运行时，不能将 Local 行升级为 Remote。
+
+**资格查询。** 发布工具的输入为 `Resolve(Candidate identity, string positiveRunId, IReadOnlyList<string> controlRunIds)`，返回 Unknown、Blocked、Built、Local 或 Remote。Candidate 按十字段配置键、产品提交、Design 锁摘要、完整资产清单摘要、固定探针输入摘要逐项精确匹配。清单按规范化相对路径和 Ordinal 顺序冻结所有 DLL、wasm、JS、锁、工具、导入导出签名、绑定清单及生成资产的原字节摘要。实际资产重算与声明不符即 Blocked。新身份未登记为 Unknown。禁止只凭配置取最新或最高结果。
+
+每次运行冻结角色 original 或 control。control 另存父原件身份、父运行号、唯一变更及独立预期。它只能向匹配原件贡献对应的预期拒绝证明，自身永不开放。评估先匹配原件及指定运行，再按本列预登记集合逐一核对必需正例、负例的父子关系、实际差异、拒绝阶段与零写入。缺行、重复或错关联不能提升，行为错判阻断本次候选。旧记录不得拼接，原件与故障副本的归档顺序不影响结论。回退仅能选上一套完整通过的身份，并另取新实例只读复验。
+
+**宿主列。** N、N+、W 是独立构建列，Worker 本地资格分别在 workerd 运行。C 是指定某一已通过本地验证的公开发行列在隔离 Cloudflare 上的追加验证。每个 C 记录必须指向唯一原列、Local 运行和原件摘要，沿用其工具、入口和已发布字节，环境为 remote，不能独立选新编译器或研究包。多个原列分别出 C 记录，不得合并。缺少目标映射或参与者输入阻断该项预检，其他已解析项可独立验证。
 
 | 证据 | 裁定 |
 |---|---|
 | 无 SDK、无隔离凭据、宿主不可达且尚未启动该探针 | 本次为环境阻塞，资格 Unknown，保留原因及最后成功步骤。以前的合格记录只供原部署使用 |
-| 已发现必需资产缺失、恢复出错误 DLL、链接失败、ABI 不匹配或实际行为不符 | 对应键 Blocked。失败样例命中单独算负例通过，仍不开放能力 |
+| 已发现必需资产缺失、恢复出错误 DLL、链接失败、ABI 不匹配或实际行为不符 | 对应身份 Blocked。失败样例命中单独算负例通过，仍不开放能力 |
 | 还原、Release、裁剪与 ABI 核对通过，实际运行尚未完成 | 最多 Built。wasi-runner 通过仅证明该 runner，不授予 Worker 能力 |
 | 本地实测通过、远程不可观测，或只取得远端样本没有可靠计数 | 本地保留 Local。缺少必要的远端正确性证据不得宣称 Remote。可选性能项写 unavailable、具体原因及替代观测，按[共同预算](testing.md)单独判定 |
 
 纯工具、分析器及设计期生成器在构建机运行，设备侧验收的是最终消费程序集。没有适用 ABI 的工具不得通过伪造空 Worker 取得资格。若编译器完全消去了某个待测调用，则该正向路径无有效覆盖，须换成宿主提供运行期输入，校验可见输出与实际调度次数。删除导入的反例必须修改已证明可达的调用，不能只删除未用符号。
+
+
+W6 对实测可达的每个必需导入先核对模块、名称、种类和函数类型索引，再比对有序参数与有序结果的数量及每个类型，最后验证实际配套脚本摘要。负例每次只变更宿主一项，guest 仍为原始合法模块，独立记录变更后清单与父清单的差异。仅报摘要不同或 guest 无效不能证明签名拒绝正确。校验在实例化并执行测试写入之前完成。

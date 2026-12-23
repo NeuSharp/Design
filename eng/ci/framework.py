@@ -1,5 +1,6 @@
 """Validate the portable package graph and select affected cross-module contracts."""
 import argparse
+import registry
 import csv
 from graphlib import TopologicalSorter
 import os
@@ -126,6 +127,9 @@ def changed_modules(paths):
 
 
 def documents(modules, gates):
+    if "ci" in modules:
+        expected_routes = "```text\n" + registry.routing_contract() + "\n```"
+        require((ROOT / "ci.md").read_text().count(expected_routes) == 1, "CI route table drift")
     require(modules and modules <= MODULES, "Empty or unknown module selection")
     expected = {f"{m}.md" for m in MODULES} | {"README.md", "packages.tsv", "gates.tsv", "flows.tsv"}
     require({p.name for p in ROOT.iterdir() if p.name != ".DS_Store"} == expected, "Framework file roster")

@@ -12,10 +12,15 @@ public sealed record Operation(string Scope, string Key, byte[] Request);
 public enum Outcome { Committed, Duplicate, Conflict, NotDispatched, RolledBack, PendingParent, Unknown }
 public sealed record CommitResult(Outcome Outcome, byte[]? Response);
 public interface IAtomicWriter {
+    void RequireVersion(RecordKey key, long version);
+    void RequireWindow(long? fromInclusiveUnixMs, long? untilExclusiveUnixMs);
     void Put(RecordKey key, long expectedVersion, byte[] data, long? dueUnixMs);
     void Enqueue(Effect effect);
 }
+public sealed record DueCursor(long DueUnixMs, string Id);
 public interface IAtomicStore {
+    Task<IReadOnlyList<Cell>> DueAfterAsync(string area, long throughUnixMs,
+        DueCursor? after, int limit, KxContext context);
     Task<Cell?> ReadAsync(RecordKey key, KxContext context);
     Task<IReadOnlyList<Cell>> DueAsync(string area, long throughUnixMs, int limit, KxContext context);
     Task<CommitResult> CommitAsync(Operation operation, Action<IAtomicWriter> stage,
@@ -26,6 +31,10 @@ public sealed record EffectReply(SubmissionState State, byte[]? Response, KxErro
 public interface IEffectSink {
     Task<EffectReply> SendAsync(Effect effect, KxContext context);
 }
+public interface IEffectVerifier {
+    Task<EffectReply?> VerifyAllAsync(string destination, string key, long fence,
+        int attempt, long createdUnixMs, KxContext context);
+}
 public interface IRelay {
     Task<int> PumpAsync(int limit, KxContext context);
     Task<EffectReply?> LookupAsync(string key, KxContext context);
@@ -34,7 +43,33 @@ public interface IRelay {
 }
 ```
 
-Sqlite 叶包增加 `ISqliteAtomicWriter : IAtomicWriter` 的 `void ExpectOne(IQuery mutation)` 和 `ISqliteAtomicStore : IAtomicStore` 的 `Task<CommitResult> CommitSqliteAsync(Operation operation, Action<ISqliteAtomicWriter> stage, byte[] response, KxContext context)`。只收同一上下文的已知普通单表 DML，预期直接修改恰好一行。拒绝 raw、视图、REPLACE、IGNORE、FAIL、DDL、外部事务及未知触发器冲突策略。业务表通过此入口与技术记录一起提交。其余模块仅用 Cell API。
+Sqlite 叶包的命名空间为 `Kx.Reliability.Sqlite`，增加 `ISqliteAtomicWriter : IAtomicWriter` 的 `void ExpectOne(IQuery mutation)` 和 `ISqliteAtomicStore : IAtomicStore` 的 `Task<CommitResult> CommitSqliteAsync(Operation operation, Action<ISqliteAtomicWriter> stage, byte[] response, KxContext context)`。只收同一上下文的已知普通单表 DML，预期直接修改恰好一行。拒绝 raw、视图、REPLACE、IGNORE、FAIL、DDL、外部事务及未知触发器冲突策略。业务表通过此入口与技术记录一起提交。其余模块仅用 Cell API。
+
+### 组合根与存储交接
+
+主包公开如下接口，宿主先通过租户与资源映射校验再构造。以下为调用签名。IRelayJournal 供可信的存储适配器实现，不对业务处理器注入。
+
+```csharp
+public sealed record Claim(Effect Effect, int Attempt, long Fence, long CreatedUnixMs,
+    long UntilUnixMs, long? ValidUntilUnixMs, bool PriorUnknown);
+public interface IRelayJournal {
+    Task<IReadOnlyList<Claim>> ClaimAsync(int limit,
+        Func<string,string,KxContext,Task<bool>> canClaim, KxContext context);
+    Task<bool> SettleAsync(Claim claim, EffectReply reply, KxContext context);
+    Task<EffectReply?> LookupAsync(string key, KxContext context);
+    Task<Claim?> ReviewAsync(string key, KxContext context);
+    Task<bool> ResolveAsync(Claim current, EffectReply verified, KxContext context);
+}
+public interface IReviewAccess {
+    Task RequireAsync(string permission, KxContext context);
+}
+```
+
+- 叶包 `SqliteJournal(DslContext database,string tenantId,EffectTargets targets,IClock clock)` 同时实现 ISqliteAtomicStore 和 IRelayJournal。只借用同一已验证资源的 database，固定 tenantId，每个入口核对上下文租户不变。调用方在该入口全部异步工作结束后清理。主包 `OutboxRelay(IRelayJournal journal,EffectTargets targets,IReviewAccess access,IClock clock)` 实现 IRelay，必须传同一冻结目标表。执行者取同一个 SqliteJournal 实例作写入与中继端口，不新建第二个库。布局验证与迁移在部署时完成，构造器不做 I/O。
+- 每轮 PumpAsync 先按下文的顺序领取，返回取得的租约数，即使领后失租而未发也计一次。ClaimAsync 的原子转换包含到期恢复、可用性、窗口与尝试次数检查。每次物理发送前复核停止条件和截止；已失效不发。SettleAsync 依下表处理一次回执，存储端按租户、键、Leased、fence、截止校验，失配返回 false，不得覆盖后继。ReviewAsync 只强读待核项，授权在中继调用前完成。ResolveAsync 只在原状态与版本仍匹配时原子记账，false 映射为 stale。Journal 不从队列回执合成业务结果。所有跨层数组按值复制。
+- OutboxRelay 按 destination 选择 canClaim，已登记且无回调按 true；缺目标一律停止该项。Journal 先处理过期 Leased 的不确定性，再按 due、key 取本轮最多 limit 个 Ready 候选，在事务外以 destination、原键、已验证上下文逐项等待准入。false 时只按当前租户、键、Ready、fence、原 due 做 CAS，把 due 推到 now+30000（饱和至时间上限），保留所有原始证据、attempt、有效期及 prior_unknown，不领取、不计数、不发送。回调失败不领取该项，外层取消立即停止，其他异常报告并跳过该项。true 也须重新检查状态、同一 fence、due、有效期及授权，权限不能从预检沿用。先完成本批预检，再逐行短事务领取，返回后由中继依次派发。预检期间不持有其他候选的租约。
+
+- 主包 `InboxHandler<T>(string consumer,IAtomicStore store,Action<Delivery<T>,IAtomicWriter> apply) : IMessageHandler<T>` 只接已授权投递。consumer 固定作 Scope，消息 ID 作 Key，空响应为零字节。apply 在同步 stage 里调用一次，禁止直接执行 I/O。带业务 SQL 的叶入口改由宿主实现 IMessageHandler，调用 CommitSqliteAsync 并应用完全相同的 Request 和结算表。
 
 ### Key 与所有权
 
@@ -42,6 +77,14 @@ Sqlite 叶包增加 `ISqliteAtomicWriter : IAtomicWriter` 的 `void ExpectOne(IQ
 - Operation 按 `(tenant,scope,key)` 唯一，Request 为操作规范化后的完整字节，包含输入版本、目标与授权分区，不含截止时间、重试次数或 receipt。每次读取缓存结果前重新授权。请求字节不同返回 Conflict，同字节且已提交返回 Duplicate 和已存副本。不存在返回 null，无权确定时返回 Unknown。Inbox 用唯一消费者名作 Scope、生产者消息 ID 作 Key、原帧作 Request。订阅者之间不共享确认。HTTP 幂等请求同理并纳入调用主体分区。
 - 每个输入立即复制，输出每次独立持有，默认上限 Request 120000、Response 32768、Cell.Data 131072、Effect.Payload 32768 字节。每次提交至多 16 个变更（含意图）、合计 512 KiB，实际再取已验证的后端字节、参数、语句数和内存上限。跨界大对象写不可变引用与版本，发布引用前确认对象存在，未引用对象由应用回收。禁止在日志写入原帧、存储凭据、身份令牌或明文回复。
 - 首版不自动删除去重键或未决记录，保证延迟重投不会重新激活。应用做离线压缩时先停止该分区发布与重放，归档全量操作和响应，保留不可复用键墓碑，墓碑命中只返回 `reliability.retired_key`。无法证明重放窗口关闭则保留原记录。
+
+### 租约和时间条件
+
+`RequireVersion` 只读核对同租户已存在的正版本记录，不增加版本。每键限一次，不与 Put 重叠，计入 16 项。更新的键直接以 Put 的 expectedVersion 核对。`RequireWindow` 最多一次，约束区间为 [from,until)，空端表示无界，两端皆空、越界、空区间或重复条件报 reliability.invalid。查重优先。新操作在持有数据库写权时验证条件，失败整组撤销，强读先判同键已提交，否则条件不满足返回 Conflict。时钟与 fence 是本次运行前提，不加入稳定请求字节。无时间能力时允许不需要租约的普通写。
+
+SQLite 在最后一个业务守卫后按键排序插入 `INSERT INTO kx_guard VALUES(EXISTS(SELECT 1 FROM kx_cell WHERE tenant=? AND area=? AND id=? AND version=?))`。清理 guard 之前最后检查 `INSERT INTO kx_guard VALUES(CASE WHEN t>=? AND t<? THEN 1 ELSE 0 END)`。t 用同一步的 `CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER)` 代入，缺端绑定 0 或 253402300800000。以[同一 sqlite3_step 的 now](https://sqlite.org/lang_datefunc.html#time_values) 为判定点，后续提交确认晚到不改判。先以同一宿主数据库校准租约的 UTC 毫秒基准、同一步稳定读钟、CHECK 失败整批回滚和直接计数。宿主不支持、时间为 NULL 或不可证明时关闭该能力并报 reliability.atomic_unavailable，不以客户端预读放行。Relay 回写在相同写权下校验状态、fence、until_ms，过期竞争反向使用 t≥until_ms。
+
+`DueAsync` 等同 DueAfterAsync 的 after=null。分页只返回当前租户与 area 中 due 非空、due≤through 且 (due,id) 严格大于游标的记录，按数值、BINARY 排序，限 1..64。页之间无快照承诺，较早插入项在下轮重扫。
 
 ### 原子写算法
 
@@ -63,9 +106,9 @@ Sqlite 叶包增加 `ISqliteAtomicWriter : IAtomicWriter` 的 `void ExpectOne(IQ
 | Leased | 提交未知、回执丢失、租约到期 | 只有 ReusableKey 与已登记目标能力均为真且仍在去重有效期内，才允许同键重投。超过 8 次或任一条件不满足转 NeedsReview |
 | NeedsReview | ResolveAsync 提交可核对的 Accepted 或已明确未提交证明 | 重新验权并核对当前 fence，记录授权主体、时间与结果，成功转 Done，确认未发转 Dead；未知证明拒绝 |
 
-核对者先调用 ReadReviewFenceAsync。宿主组合根按当前身份与租户分别要求 `reliability.review.read`、`reliability.review.resolve` 许可，两个入口独立验权，未授权在查库前拒绝。仅强读该租户下处于 NeedsReview 的记录，返回当前 fence 数值。其他状态、租户外和不存在统一返回 null。读取不续租、不修改状态，不泄露正文，fence 不能作为凭证。ResolveAsync 在同一事务条件更新租户、键、NeedsReview 和原 fence 并写 kx_resolution，零行或并发冲突时回滚，返回 `reliability.stale`。此时重新 LookupAsync 核实终态，仍需核对才重新取 fence 和业务证明，不得直接套用先前决定。
+核对者先调用 ReadReviewFenceAsync。宿主组合根按当前身份与租户分别要求 `reliability.review.read`、`reliability.review.resolve` 许可，两个入口独立验权，未授权在查库前拒绝。仅强读该租户下处于 NeedsReview 的记录，返回当前 fence 数值。其他状态、租户外和不存在统一返回 null。读取不续租、不修改状态，不泄露正文，fence 不能作为凭证。ResolveAsync 先强读当前 NeedsReview 与 fence，冻结人工 proof，再按持久目标调用 VerifyAllAsync。核对端口只信当前租户下供应方或独立核对账本中覆盖 1..attempt 全部尝试的终局证据，未知、部分或迟到仍可能成功时返回 null。禁止从人工参数自身构造证明。仅当非空、合法、与人工提交的 State、Response（逐字节且 null 不等于空）、Error 各字段完全一致才可继续。否则 reliability.invalid_proof、零写入，端口异常保持待核。复核授权后在同一事务条件更新租户、键、NeedsReview 和原 fence 并写 kx_resolution，零行或并发冲突时回滚，返回 `reliability.stale`。此时重新 LookupAsync 核实终态，仍需核对才重新取 fence 和业务证明，不得直接套用先前决定。
 
-每次落库都校验状态和 fence，过期写者不能覆盖新结果。重复提交效果由目标按稳定键去重，fence 只防止本地过期写入。`IEffectSink` 按静态 Destination 分发，队列用 `IMessageBus.SendAsync<byte[]>` 且 Envelope.Id=Effect.Key。普通意图按固定 Kind=`reliability.effect`、Version=1、空关联与父 ID 和持久化 created_ms 封装，重发复用全部原值。Integration 的帧意图按单独静态登记的目的地解码原帧（必须 ID=Effect.Key），直接转发，禁止双重封套。仅在已配 Inbox 的目标声明可重用键。外部请求由适配器保存供应商原生幂等能力、截止时刻与最终响应，默认不支持。LookupAsync 对未找到返回 null，Ready/Leased/NeedsReview 返回 SubmittedUnknown 并附区分状态的错误码，Dead 返回 NotSubmitted，Done 返回 Accepted。队列接受只证明已入队，不能据此唤醒等待业务回执的 Job。配合 [Execution](execution.md) 由宿主事件驱动 Pump，运行时无常驻线程。
+每次落库都校验状态和 fence，过期写者不能覆盖新结果。重复提交效果由目标按稳定键去重，fence 只防止本地过期写入。Relay 按静态 Destination 分发，队列用 `IMessageBus.SendAsync<byte[]>` 且 Envelope.Id=Effect.Key。普通意图按固定 Kind=`reliability.effect`、Version=1、空关联与父 ID 和持久化 created_ms 封装，重发复用全部原值。Integration 的帧意图按单独静态登记的目的地解码原帧（必须 ID=Effect.Key），直接转发，禁止双重封套。仅在已配 Inbox 的目标声明可重用键。外部请求由适配器保存供应商原生幂等能力、截止时刻与最终响应，默认不支持。LookupAsync 对未找到返回 null，Ready/Leased/NeedsReview 返回 SubmittedUnknown 并附区分状态的错误码，Dead 返回 NotSubmitted，Done 返回 Accepted。队列接受只证明已入队，不能据此唤醒等待业务回执的 Job。配合 [Execution](execution.md) 由宿主事件驱动 Pump，运行时无常驻线程。
 
 ## 持久列编码与迁移
 
@@ -77,12 +120,12 @@ Sqlite 叶包增加 `ISqliteAtomicWriter : IAtomicWriter` 的 `void ExpectOne(IQ
 
 ## 装配、提交证据与租约恢复
 
-主程序集声明 `[assembly: AssemblyMetadata("Kx.Generation", "1")]`。装配根把每个 Destination 绑定到一个 `EffectTarget(IEffectSink Sink, long? DedupMs)` 封闭记录，重复名称拒绝。DedupMs 为正整数毫秒，null 表示无能力，使用持久 Inbox 且键永不复用才允许 long.MaxValue。修改目标地址、去重域或键语义必须换 Destination。启动缺旧绑定时停止相应意图派发并告警，不修改其证据。Put 对负版本、负 due、越界时间、无效域在提交前报 `reliability.invalid`。没有业务写入的合法 stage 仍插入操作记录。超出限额报 `reliability.limit`。NotDispatched 仅指存储调用尚未发出。只有 Committed 与 Duplicate 携独立非空响应，其余 Response=null。
+主程序集和 Kx.Reliability.Sqlite 各自声明唯一 `[assembly: AssemblyMetadata("Kx.Generation", "1")]`。组合根以 `EffectTargets.Create(Action<IEffectBindings> bind)` 一次建表。`IEffectBindings` 仅有三个 void 方法 Queue、Frame、External，首参 string destination，次参前两种为 IMessageBus bus，第三种为 IEffectSink sink。三者接着传 long? dedupMs、IEffectVerifier verifier，末参均为 `Func<string,string,KxContext,Task<bool>>? canClaim=null`。复制后冻结，同名跨种类拒绝。仅 External 调用 Sink，另两类由 Relay 按上文构造 Envelope 并只提交一次。External 原样保留合法回复和错误，按下文核验状态。以下仅限 Queue 与 Frame。回执 ID 不匹配、异常无证据或 SubmittedUnknown 一律转 SubmittedUnknown/null/reliability.unknown；Accepted 转 Accepted/null/null；明确 NotSubmitted 转 NotSubmitted/null/reliability.not_submitted，只有该码 Retryable=true。DedupMs 为正整数毫秒，null 表示无能力，使用持久 Inbox 且键永不复用才允许 long.MaxValue。修改目标地址、去重域或键语义必须换 Destination。启动缺旧绑定时停止相应意图派发并告警，不修改其证据。Put 对负版本、负 due、越界时间、无效域在提交前报 `reliability.invalid`。没有业务写入的合法 stage 仍插入操作记录。超出限额报 `reliability.limit`。NotDispatched 仅指存储调用尚未发出。只有 Committed 与 Duplicate 携独立非空响应，其余 Response=null。
 
 1. 提交时冻结目标能力与当前时间 t。新行 Ready、attempt=fence=0、created_ms=due=t、until_ms=response=error=NULL。仅 ReusableKey 且有有效能力时写 valid_until_ms=min(253402300799999,t+DedupMs)，先截差再相加。未登记目标拒绝整批。首次发送不需要重复保护。每次领取同时检查最初有效期与当前登记窗口的较早者，永久禁止延长旧记录。领取后 Leased 的 due=until_ms=t+30000，回写须满足旧 fence、状态与当前时刻严格早于 until_ms。终态及 NeedsReview 清 due 和 until_ms，Ready 清 until_ms。未确认领取提交、未通过输出门或租约已到，一律零外调。
 2. 到期 Leased 当作一次 Unknown，独立 CAS 失效，不增加 attempt。若还可重投则转 Ready、due=now，允许本轮重新领取一次。明确收到 Unknown 使用与暂时拒绝相同的延期，不在同一轮循环派发。未知后再次派发的条件为新租约截止严格早于有效期，需目标能保证在该期限内完成去重接纳，不能证明则 NeedsReview。对同键尚未核清的更早尝试，将 `error=reliability.prior_unknown` 持续保存在 Ready 和 Leased，即使后一次明确未派发也不能返回 Dead。除非得到覆盖同键全部尝试的最终证明，耗尽、窗口不足、能力撤回或永久拒绝一律 NeedsReview。人工的 NotSubmitted 证明也必须覆盖全部尝试并排除迟到接纳。
 3. Accepted 要求 Error=null，Response 为 null 表示仅接单，空数组为有效零字节回复。其余状态必须有已登记的错误且无回复。发送途中异常、超限回复、非法状态组合、取消无证据均按 Unknown 落账，无法落账靠租约到期接续。人工提交非法证明则报 `reliability.invalid_proof` 且不改记录。LookupAsync 对 Ready、Leased、NeedsReview 的 Error.Code 依次为 `reliability.ready`、`reliability.leased`、`reliability.needs_review`，Retryable 均为 false。Dead 返回最终固定码，Done 按原字节返回。不得把内部 prior_unknown 误报为允许调用者再次发送。
-4. InboxHandler 冻结原帧作 Operation.Request，先按消费身份验权。Committed 或 Duplicate → Ack，Conflict → Quarantine(`reliability.conflict`)，其余未证实成功 → Retry(5)。仅由 Messaging 完成宿主结算，遇到 PendingParent 必须等到外层提交可见或让本次投递失败。通用队列封套 created_ms 来自技术行。内部 Relay 在已读取该列的队列分支构造封套，不能要求仅收到 Effect 的外部 Sink 猜出创建时刻。
+4. InboxHandler 在业务调用前复制 Delivery.Original 作 Operation.Request，不把 ReceiptId、Attempt 或 DTO 重编码写入 Request。组合根通过 MessageTable 显式登记 reliability.conflict，先按消费身份验权。Committed 或 Duplicate → Ack，Conflict → Quarantine(`reliability.conflict`)，其余未证实成功 → Retry(5)。仅由 Messaging 完成宿主结算，遇到 PendingParent 必须等到外层提交可见或让本次投递失败。通用队列封套 created_ms 来自技术行。内部 Relay 在已读取该列的队列分支构造封套，不能要求仅收到 Effect 的外部 Sink 猜出创建时刻。
 
 ## 研究对照
 

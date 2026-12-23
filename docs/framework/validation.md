@@ -41,16 +41,16 @@ public interface IViolationText {
 | `[Nested]` / `[Each]` | Nested 递归访问带 ValidateObject 的子对象。Each 访问数组或 IReadOnlyList 的元素，元素为对象则自动按 Nested 处理。Each 与 Required 同用时 Required 约束容器，Length 约束容器，NotBlank 与 IntRange 逐元素应用。null 元素一律 required |
 | `[ValidateCall]` | 标记显式接口方法。除末尾 KxContext 外的值参数应用相同属性规则。生成仅用于调用前的静态验证入口 |
 
-1. 根 null 即 `("",required)`。普通可空字段无 Required 或 NotBlank 时 null 跳过其余规则。其余情况按表顺序执行，每个标量保留第一个失败。字段按未转义线名 ordinal 升序，数组按索引升序，深度优先，失败字段不继续深入，其他字段继续。相同对象出现在不同分支按路径分别验证。属性 getter 抛错转 `validation.fault`，不暴露输入。禁止异步流、延迟枚举、动态 getter 与静态属性参与。
+1. 根 null 即 `("",required)`。普通可空字段无 Required 或 NotBlank 时 null 跳过其余规则。其余情况按表顺序执行，每个标量保留第一个失败。字段按未转义线名 ordinal 升序，数组按索引升序，深度优先，失败字段不继续深入，其他字段继续。相同对象出现在不同分支按路径分别验证。属性访问异常先按下文复查停止条件，不暴露输入。禁止异步流、延迟枚举、动态 getter 与静态属性参与。
 2. 固定预算为从根到叶最多 16 段，任一列表至多 1024 项，任一 string 至多 65536 个 UTF-16 单元，最多访问 4096 个节点（根、属性值、元素各一次）。深度超限、列表或字符串超限在该位置返回 `limit` 且不展开。访问第 4097 个节点前记录当前位置的 `limit` 并停止。遇到第 33 项错误时保留前 32 项设 Truncated 并停止。每个节点检查停止条件，长字符串每处理最多 256 个 UTF-16 单元复查。循环类型图编译期拒绝。自定义手写验证器仍适用预算。
-3. Kx.Generators 的 Validation 特性在声明命名空间生成 `internal sealed <Type>Validator(IClock clock) : IValidator<Type>`。方法验证为同命名空间 `internal sealed <Interface>CallValidator(IClock clock)`，生成 `ValidationResult Validate<MethodName>(...原参数..., KxContext context)`，例如 `ValidateSubmit(Order order, KxContext context)` 的首段是 `/order`。重载按参数签名区分，禁用 ref/out、开放泛型和静态方法。角色为 Validator 与 CallValidator。只读声明和编译引用，不读取其他生成器的产物。诊断 `KXVALIDATION001` 规则与类型冲突或不可见，`002` 非法区间与线名，`003` 递归图，`004` 本地重复线名（与 RPC 的跨描述符冲突归 KXRPC006），`005` 方法形状不支持，均为 error。
+3. Kx.Generators 的 Validation 特性在声明命名空间生成 `internal sealed <Type>Validator(IClock clock) : IValidator<Type>`。方法验证为同命名空间 `internal sealed <Interface>CallValidator(IClock clock)`，生成 `ValidationResult Validate<MethodName>(...业务参数..., KxContext context)`，例如 `ValidateSubmit(Order order, KxContext context)` 的首段是 `/order`。已有末位按值 KxContext 时复用且只传一次，其他位置或多个上下文报 KXVALIDATION005。缺少时补入末参，按 context、context1、context2 依次取未占用名，以源符号名按 ordinal 比较，忽略 C# 的 @ 转义。路径始终取源参数线名。按补齐后的 C# 签名检查重载，两项冲突报 KXGEN003，抑制整个冲突 CallValidator。禁用 ref/in/out、开放泛型和静态方法。角色为 Validator 与 CallValidator。只读声明和编译引用，不读取其他生成器的产物。诊断 `KXVALIDATION001` 规则与类型冲突或不可见，`002` 非法区间与线名，`003` 递归图，`004` 本地重复线名（与 RPC 的跨描述符冲突归 KXRPC006），`005` 方法形状不支持，均为 error。
 4. 编译时预排序并发射直接属性访问和循环，不复制整个对象图。成功路径共享空结果，路径以有界段栈延迟物化，避免每个成功字段分配字符串。预算内时间上界与节点及实际字符串长度之和成正比，存储与深度及错误数成正比。原生 AOT、NetWasm、.NET 12 WASI 分别运行同一 UTF-16、长整型和终止测试。构建期元数据不能进入运行时闭包。
 5. 外层收到无效结果时使用 `validation.invalid`，保留只读结果供调用端提取。HTTP 返回 400。SignalR 与 RPC 遵循其协议允许的 Completion/错误封装，不能把原始异常、DTO 或本地化字符串塞入消息。跨入口等价性比较编码前的结构化结果。流式输入逐项校验，在首个无效项时终止，已提交的前项仍算已提交。
 
 ## 消费者装配和确定性顺序
 
 1. 组合根为每个 (Operation, DTO) 恰好注册一条 ValidationChain，未要求验证的入口在清单中显式登记跳过。构造时复制 checks，拒绝 null、重复实例或超过 16 项。链不拥有注入的检查器，含 I/O 的检查器只在当前调用的 scope 内使用，最后一个检查及其异步清理都结束后才释放 scope。独立同步场景直接使用生成的 IValidator。按清单整体替换新规则，单次调用及其流固定一份规则和同一字段表，无后台更新。回放只对照错误，不能从先前成功推导本次有效。
-2. 图中访问声明了任一校验规则的公共实例属性，单独的 FieldName 不触发验证。对象根计一个节点，ValidateCall 的全部参数共用一个合成根。成员与参数同样按最终线名排序。先检查停止、深度和剩余节点，若已超预算则直接报告该路径，**不取值**。随后只取一次 getter，列表的 Count 只读一次，索引只访问一次。深度上限的节点仍可检查自身，超深的子节点只报 limit；总量耗尽立即终止整图。每次外部 getter 返回后复查停止。手写索引器或 Count 异常、负 Count 归 validation.fault。校验期间禁止原地改变输入，运行时有不受信任可变容器时先由传输入口构造私有 DTO。
+2. 图中访问声明了任一校验规则的公共实例属性，单独的 FieldName 不触发验证。对象根计一个节点，ValidateCall 的全部参数共用一个合成根。成员与参数同样按最终线名排序。先检查停止、深度和剩余节点，若已超预算则直接报告该路径，**不取值**。随后只取一次 getter，列表的 Count 只读一次，索引只访问一次。深度上限的节点仍可检查自身，超深的子节点只报 limit；总量耗尽立即终止整图。同步直调与链调用均在每次 getter、Count、索引器正常返回或抛错时先对原上下文执行 ThrowIfStopped(clock)，先取消后截止。未停止才把访问异常、负 Count 或其他本地故障转为 `new KxException(new KxError("validation.fault","Validation failed",false))`，不保留原异常和输入，不追加 Violation。校验期间禁止原地改变输入，运行时有不受信任可变容器时先由传输入口构造私有 DTO。
 3. null 的判断优先于 Length。标记 Required 的 null 字段或 Each 的 null 元素报 required，只有 NotBlank 的普通 null 字段报 blank，其他 null 一律跳过，包含缺 Required 的非空注解字段。非空先判断容器/字符串硬上限，字符串单次扫描同时检查代理对、标量数与空白集合；非法编码优先于其他字符串规则。再按 Required、NotBlank、Length、IntRange、Nested 或 Each 顺序应用，容器失败不读元素。Required 不要求数组非空，非空集合须另用 Length(1,...)。Length 下限须非负，范围均要求 min≤max；Each 与 Nested 互斥。Each 自身遍历元素，Required 只作用于容器，null 元素独立判 required。Each 的 NotBlank 不会使 null 容器失败。只有 Each 才枚举列表。错误上限 32 时继续判定是否确有第 33 个错误，恰好 32 不能提前设 Truncated。
 4. 外部检查按构造参数顺序运行，每次异常或返回 null 时先复查原上下文停止条件。真正的取消/截止照原样传播，其余本地故障为 `validation.fault`，外部故障为 `validation.unavailable`。两类都不产生 Violation，不转成客户端参数错误。外层本地故障只暴露 HTTP 500 http.internal，外部不可用为 503。`IViolationText` 由消费界面注入，按显式 locale 与 Code 的 Ordinal 键查询，禁止回退到线程区域或用请求文本当格式模板。找不到本地化时显示 Code。
 
@@ -70,6 +70,18 @@ public sealed record Payload(
 ```
 
 对 `{"z":" ","a/b~c":[0,9,10]}`，入口先获得授权、完成 DTO 绑定，再调用 `new PayloadValidator(clock).Validate(value, context)`。首项是 `("/a~1b~0c/2","range")`，第二项是 `("/z","blank")`，IsValid=false、Truncated=false。DTO 根不额外加 `/request`。同一对象在独立的 ValidateCall 参数级入口才使用参数名前缀。不得对同一 DTO 连续执行两次并重复收集错误。
+
+调用级只遍历带规则的参数。即使类型有 ValidateObject，也仅在参数声明 Nested 时递归进入该对象。以下适配器由组合根提供，调用入口仅注册它作为 `ValidationChain<Payload>` 的 local。多参用单个强类型参数记录解包后转发，不添加节点、路径或第二个根。独立 DTO 入口直接注册 PayloadValidator。
+
+```csharp
+public interface IOrders {
+    [ValidateCall] void Submit([Nested] Payload payload, KxContext context);
+}
+internal sealed class SubmitValidator(IOrdersCallValidator calls) : IValidator<Payload> {
+    public ValidationResult Validate(Payload value, KxContext context) =>
+        calls.ValidateSubmit(value, context);
+}
+```
 
 ```json
 {"code":"validation.invalid","errors":[{"code":"range","path":"/a~1b~0c/2"},{"code":"blank","path":"/z"}],"status":400,"title":"Bad Request","traceId":"11111111111111111111111111111111","type":"about:blank"}

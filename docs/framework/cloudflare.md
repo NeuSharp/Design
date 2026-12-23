@@ -8,7 +8,9 @@
 * `Kx.Cloudflare.Runtime` 引用 Abstractions，net10.0，只含 BCL 端口。使用 `Kx.Cloudflare.Runtime.SharpFlare` 接入真实 SharpFlare，后者引用 Runtime 与既有 Cloudflare.SharpFlare。使用对应宿主资产，桌面不提供隐式模拟实现。具体业务桥归 Http、SignalR、Messaging、Execution、Cache、Configuration、AI 和 Providers。管理包只引用 Core，不进入 Worker 默认图。
 * 以下签名按单个绑定传递。禁止把整个 env 放进服务定位器。组合根从部署清单按固定的名称、资源类型和权限建立当前调用可用的端口。数据库句柄使用旧工厂。其余绑定由实现包的请求级 `RuntimeBindings` 实例提供工厂，名称与返回接口去掉 ICf 后一致，例如 `ICfQueue Queue(CfQueue queue)`、`ICfKv Kv(CfKvNamespace kv)`、`ICfAlarm Alarm(CfDurableObjectStorage storage)`、`ICfR2 R2(CfR2Bucket bucket)`。有多个同类资源时逐个调用工厂，不能按用户输入查 env。
 
-实现包 `sealed class RuntimeBindings : IAsyncDisposable` 的构造函数接收 `(string invocationId, IReadOnlyList<string> variables, IReadOnlyList<string> secrets, IReadOnlyList<string> models, IReadOnlyList<string> gateways)`。invocationId 由宿主入口分配，须在当前 Worker 实例内唯一。四份清单只含允许的名称，逐项复制并拒绝空名、重复项以及变量与秘密交集。每次 fetch、queue、alarm、socket 事件各新建一个实例，所有响应流关闭且待定调用结束后释放。所有绑定均借用，入口在 RuntimeBindings.DisposeAsync 完成之后再释放原生对象。
+实现包 `sealed class RuntimeBindings : IAsyncDisposable` 的构造函数接收 `(string invocationId, IReadOnlyList<string> variables, IReadOnlyList<string> secrets, IReadOnlyList<string> models, IReadOnlyList<string> gateways, IReadOnlyList<(object Binding, string Slot)> bindings)`。invocationId 由宿主入口分配，须在当前 Worker 实例内唯一。前四份清单只含允许的名称，逐项复制并拒绝空名、重复项以及变量与秘密交集。每次 fetch、queue、alarm、socket 事件各新建一个实例，所有响应流关闭且待定调用结束后释放。所有绑定均借用，入口在 RuntimeBindings.DisposeAsync 完成之后再释放原生对象。
+
+可信入口按部署表固定名称取得本次借用的 SDK 对象，连同事件输入一起填入 bindings，立即按引用身份和 Ordinal 槽名复制双向索引。静态表只存元数据。空对象、空槽、重复槽、同一对象出现两次或类型不符，在注册前报 cloudflare.invalid。工厂只按引用查找，未登记报 cloudflare.denied，不读对象属性推测别名，不按调用次序分配。包装固定槽名、调用代与清单版本，每次派发再验该槽当前的版本、操作和目标资格，不能合并同类绑定的权限。Env 只登记一次，变量、秘密和 Workflow 名在该槽的静态子清单内复核。Ai 分别核验 model 与各索引实例，索引的登记槽须与别名一致。派生正文和上传继承父槽与租约，独立 Body 输入须先登记。释放时清空索引。
 
 额外的公开工厂签名如下，均为实例方法。接口类型属于 Runtime，SDK 类型来自 SharpFlare 和 SharpFlare.Bindings。
 
@@ -60,8 +62,8 @@ public sealed record QueueItem(string Id, byte[] Body, int Attempts);
 public interface ICfDelivery {
     string Queue { get; }
     IReadOnlyList<QueueItem> Items { get; }
-    void Ack(string id);
-    void Retry(string id, int delaySeconds);
+    void Ack(QueueItem item);
+    void Retry(QueueItem item, int delaySeconds);
 }
 public interface ICfAlarm {
     Task<long?> GetAsync();
@@ -89,22 +91,50 @@ public interface ICfService {
 }
 public sealed record CfReply(int Status, IReadOnlyList<KeyValuePair<string,string>> Headers,
     ICfBody Body);
+public sealed record CfObject(string Key, string ETag, long Size);
+public sealed record CfRead(CfObject Info, ICfBody? Body);
+public sealed record CfPage(IReadOnlyList<CfObject> Items, bool Truncated, string? Cursor);
+public interface ICfUpload : IAsyncDisposable {
+    Task WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation);
+    Task<CfObject?> CompleteAsync(CancellationToken cancellation);
+    Task AbortAsync();
+}
+public interface ICfR2 {
+    bool Supports(string operation);
+    Task<CfObject?> HeadAsync(string key, CancellationToken cancellation);
+    Task<CfRead?> GetAsync(string key, long? offset, long? length,
+        string? ifMatch, CancellationToken cancellation);
+    Task<ICfUpload> BeginAsync(string key, long length, string? ifMatch,
+        CancellationToken cancellation);
+    Task DeleteAsync(string key, CancellationToken cancellation);
+    Task<CfPage> ListAsync(string prefix, int limit, string? cursor,
+        CancellationToken cancellation);
+}
+public interface ICfR2Create : ICfR2 {
+    Task<ICfUpload> BeginCreateAsync(string key, long length, CancellationToken cancellation);
+}
 public sealed class CfPortException(string code, Submission submission) : Exception(code) {
     public string Code { get; } = code;
     public Submission Observation { get; } = submission;
 }
 ```
 
-[对象端口 ICfR2](providers.md) 也在 Runtime，Providers 模块只实现消费端，云团队拥有端口和 SDK 桥。拒绝理由固定为 `cloudflare.unsupported`、`cloudflare.invalid`、`cloudflare.expired`、`cloudflare.overlap`、`cloudflare.denied`、`cloudflare.malformed`、`cloudflare.transport`、`cloudflare.precondition_failed`。按缺能力、参数错误、租约过期、重叠、权限、返回结构、传输、已确认的 R2 写入条件拒绝分类。调用前取消抛原 token 的 OperationCanceledException。写入已发出则等待真实 settlement。明确拒绝且确认未执行归 NotSubmitted，成功响应归 Accepted，失联或不明归 SubmittedUnknown。返回 Submission 的 API 对已发送且结论不明直接返回该值，其他方法抛 CfPortException。未获得成功响应不能宣称操作完成。数据库仍使用六态 [CloudflareObservation](../sqlite/runtime/cloudflare.md#failure-evidence)。
+**对象端口。** 上述声明只在 Runtime 定义，云模块实现桥，[Providers](providers.md) 消费。Supports 按 Ordinal 精确识别 `range`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，其他值为 false，查询不派发。创建另需 ICfR2Create 和 put、abort_before_commit。Head/Get 的 null 只表示缺失，条件不符返回 CfRead(全长元数据,null)，命中交出调用方独占释放的非空 body。仅在同一次 Get 已排除缺失与条件失败并确证请求区间与对象无交集时抛 `CfPortException("cloudflare.range", Submission.NotSubmitted)`。不得 HEAD 探测或解析错误文本，桥不能区分时关闭 range。尾部可截短，Size 始终是全长。List 只在 Truncated 为真时给出非空原生 Cursor。
 
-**R2 提前拒绝。** 仅限带 ifMatch 的 BeginAsync、BeginCreateAsync 以及由两者返回的 ICfUpload.WriteAsync。若同一宿主 put 已明确返回条件不成立且未写入，桥抛 `CfPortException("cloudflare.precondition_failed", Submission.NotSubmitted)`。NotSubmitted 描述未发生写入，实际已派发的 put 仍计入 BridgeStats。Begin 尚未交出句柄时桥负责清理。Write 阶段若 writer 先报错，桥先终止本次写流以解除阻塞并等待同一 put 的结论，不得仅凭 writer 关闭、异常文本或独立 HEAD 推测条件失败。已发出但无可靠结论时抛 `CfPortException("cloudflare.transport", Submission.SubmittedUnknown)`。已进入 CompleteAsync 才确认条件失败时仍返回 null。AbortAsync 和 DisposeAsync 只清理，不触发提交、不补发、不充当结果查询。
+BeginAsync 的 ifMatch=null 为无条件，非空要求 etagMatches，BeginCreateAsync 要求同一次 put 的 If-None-Match: *。上传交给调用方串行写入并释放。每次写入非空且至多 65536 字节，累计不能超过声明长度。首个非尾片启动 put 并等待写入背压，**保留恰好达到声明长度的整片副本**，仅在 Complete 时送尾、关闭并等待该 put。单片与零长度的 put 也推迟至 Complete。长度不符拒绝完成。Open 退出用 Abort 丢尾、中止并等待已有 put，Dispose 兜底且不重复中止。成功返回对象元数据。
+
+**失败通道。** 运行时错误码固定为 `cloudflare.unsupported`、`cloudflare.invalid`、`cloudflare.expired`、`cloudflare.overlap`、`cloudflare.denied`、`cloudflare.malformed`、`cloudflare.transport`、`cloudflare.precondition_failed`、`cloudflare.range`、`cloudflare.rate_limited`。按缺能力、参数错误、租约过期、重叠、权限、返回结构、传输、已确认的 R2 写入条件拒绝、范围无交集、已确认的 AI 限流分类。调用前取消抛原 token 的 OperationCanceledException。写入已发出则等待真实 settlement。明确拒绝且确认未执行归 NotSubmitted，成功响应归 Accepted，失联或不明归 SubmittedUnknown。返回 Submission 的 API 对已发送且结论不明直接返回该值，其他方法抛 CfPortException。未获得成功响应不能宣称操作完成。数据库仍使用六态 [CloudflareObservation](../sqlite/runtime/cloudflare.md#failure-evidence)。
+
+**AI 限流。** ICfAi.RunAsync 和 QueryAsync 仅凭同次调用的可信结构化 429 状态抛 `CfPortException("cloudflare.rate_limited", observation)`。明确未受理取 NotSubmitted，否则取 SubmittedUnknown。无状态的已发断线即使消息含 429 也只报 cloudflare.transport / SubmittedUnknown。取得错误响应先关闭一次，零重发、零换路。缺状态证据的 SDK 不授予此项资格。管理端与 ICfService 保留各自的状态通道。
+
+**R2 提前拒绝。** 仅限带 ifMatch 的 BeginAsync、BeginCreateAsync 以及由两者返回的 ICfUpload.WriteAsync。若同一宿主 put 已明确返回条件不成立且未写入，桥抛 `CfPortException("cloudflare.precondition_failed", Submission.NotSubmitted)`。NotSubmitted 描述未发生写入，实际已派发的 put 仍计入 BridgeStats。Begin 尚未交出句柄时桥负责清理。首片才启动 put 的实现不会在 Begin 收到宿主条件结论，此处保留给能在 Begin 确证同一次 put 结果的实现及独立端口替身，禁止额外探测。Write 阶段若 writer 先报错，桥先终止本次写流以解除阻塞并等待同一 put 的结论，不得仅凭 writer 关闭、异常文本或独立 HEAD 推测条件失败。已发出但无可靠结论时抛 `CfPortException("cloudflare.transport", Submission.SubmittedUnknown)`。已进入 CompleteAsync 才确认条件失败时仍返回 null。AbortAsync 和 DisposeAsync 只清理，不触发提交、不补发、不充当结果查询。
 
 ## 资源与差异处理
 
 1. SDK 包装按调用创建，登记 `(generation, invocation, handle, owner, state)`。Pending → Open → Closing → Closed。执行前验证调用归属、有效代和权限，逸出对象的再次调用直接失败。最后一个待定调用结算后逆序释放自有资源，借用者不释放底层 DO storage 或原始 env。清理失败不覆盖首个故障。仅保留调用不变的静态配置和生成表，禁止共享当前用户、绑定对象、Promise 或 IO 流。
 2. 每个 body 单读者，非空缓冲，单次未完成读取上限 1，0 表示 EOF。取消或 DisposeAsync 关闭底层 reader 一次。请求体由调用方持有直到发送结束，响应体转交调用方。服务绑定只接收以 / 起始的相对路径，拒绝双斜线、反斜线、换行及任意目标主机，头字段保留顺序和重复项，不自动透传认证字段。R2、大响应和 AI 流不得在适配器内聚合整包。
 3. Vars 和 Secrets 按互斥静态清单区分，合法缺失返回 null，错类别拒绝。KV 读空数组与缺失分离，TTL 最少 60 秒，过期和失效只声明最终一致。模型、Gateway 和向量索引使用部署名白名单，消息负载只携带业务数据。实现包的 `RuntimeBindings.Ai(CfAi? model, IReadOnlyDictionary<string,CfVectorizeIndex> indexes)` 返回 `ICfAi`，复制按 ordinal 唯一的索引映射，借用绑定且只活到本次调用结束。RunAsync 仅使用模型绑定，QueryAsync 仅按精确别名选取 Vectorize 绑定。请求的绑定缺失直接报 cloudflare.unsupported，别名不在清单则报 cloudflare.denied。[CfAi 公开方法](https://github.com/sebastienros/SharpFlare/blob/1563d5dfddf7e2db95367013ff80c7eaae3db9f2/src/SharpFlare/Bindings/CfAi.cs#L68-L155) 不接受 Gateway 选项。gateway 非 null 时必须验证带 Gateway 参数的宿主桥已启用，否则在模型调用前报 cloudflare.unsupported，不能忽略配置改走直连。未开放的检索、Hyperdrive、TCP、AI Search、邮件及多媒体操作无默认绑定、无隐式公网替代。新增提供者以单独 operation、版本和能力测试进入。
-4. 队列按 bytes 精确快照。单条可复用 SharpFlare SendBytesAsync。批次需证明原始字节语义，不能把 RawJsonBody 当二进制；不满足时用单次 sendBatch 的薄桥，禁止改为多次发送。首投 Attempts=1，逐条仅允许 Open → Ack 或 Retry。重复决定、未知 ID 和交叉批次失败。返回成功前逐条决定，不依赖整批隐式 ack。Cron 时间来自事件，DO 只有一个 Alarm，设置替换旧值，缺失返回 null，唤醒后重新读取持久化任务。
+4. 队列按 bytes 精确快照。单条可复用 SharpFlare SendBytesAsync。批次需证明原始字节语义，不能把 RawJsonBody 当二进制；不满足时用单次 sendBatch 的薄桥，禁止改为多次发送。首投 Attempts=1，逐条仅允许 Open → Ack 或 Retry。每个原生批次只建一次投递状态和只读 Items 快照，重复取包装共享同一状态。Id 原样供 [Messaging](messaging.md) 作 ReceiptId，拒绝重复 ID、非严格 UTF-8、长度不在 1..512 字节或含 NUL 的 ID 及 Attempts<1。决定只收本批发布的 QueueItem 原引用，用 ReferenceEquals 找到原生项，不按 ID 或 record 值相等查找。先验归属、Open 和延时 0..min(86400,宿主上限)，失败报 cloudflare.invalid / NotSubmitted，状态不变。通过后原子占用决定再调用宿主一次，异常也不重新开放，立即中止批处理。返回成功前逐条决定，不依赖整批隐式 ack。Cron 时间来自事件，DO 只有一个 Alarm，设置替换旧值，缺失返回 null，唤醒后重新读取持久化任务。
 5. Workflow 的 Start、Status、Terminate、SendEvent 分别绑定 create、get 后 status、terminate、sendEvent。payload 传 `{v:1,base64:<标准带填充编码>}`，工作流定义必须显式接受该 schema，拒绝未知版本、重复字段、非规范填充或包含空白的编码，状态返回原字符串，未知状态按不可推进处理。不把 Worker 函数伪装成 [WorkflowEntrypoint](https://developers.cloudflare.com/workflows/build/workers-api/)。未证实桥存在时四项关闭。DO socket 使用休眠 API，保存最多 1024 字节的版本化会话引用。缺少 attachment 方法时仅允许专用宿主桥，经持久化与真实唤醒测试再开启。唤醒始终重新授权。
 6. SharpFlare 已有的公开方法优先。薄桥仅补绑定缺口，通过输入清单裁剪并以 `kx_cf_runtime_v1_` 前缀隔离导出。共享同一 Worker 时，与原数据库 companion 各注册一次，通过入口统一组合，禁止两方分别重写 shim。ABI、导出或能力不匹配即在调用前拒绝。[双工具链](wasm.md) 逐能力复测。
 
@@ -117,7 +147,7 @@ public sealed class CfPortException(string code, Submission submission) : Except
 | runtime | `env.variable`、`env.secret`、`kv.get/put/delete`、`service.fetch`、`body.read` | 斜线分隔同组不同方法，如 kv.get 与 kv.put。只读 KV 不产生写权限。body 的读和释放归同一资格 |
 | runtime | `queue.send/send_batch/deliver/ack/retry`、`cron.tick`、`alarm.get/set/delete`、`workflow.start/status/terminate/event` | 投递和消费分别验收。整批发送是一项 Submission，不能拆成逐条提交证据。消费入口必须同时具备 deliver、ack、retry |
 | runtime | `socket.send/close/save/load`、`ai.run/gateway/query` | 休眠另需 save 与 load 及真实唤醒证据。Gateway 同时需要 run 与 gateway。query 只证明 Vectorize |
-| runtime | `r2.head/get/put/delete/list`，外加 [对象端口](providers.md) 每个 Supports 键前缀 `r2.` | `r2.create_only` 另需 ICfR2Create、put 和 abort_before_commit。条件读、条件写和仅创建逐项独立。数据库沿用原能力矩阵 |
+| runtime | `r2.head/get/put/delete/list`，外加上述对象端口每个 Supports 键前缀 `r2.` | `r2.create_only` 另需 ICfR2Create、put 和 abort_before_commit。条件读、条件写和仅创建逐项独立。数据库沿用原能力矩阵 |
 | management | `r2.buckets.list`、`dns.list`、`routes.list`、`access.list`、`rulesets.list`、`analytics.workers`、`usage.read` | 每条独立作用域与凭据。不从管理查询推断运行绑定存在，不从运行绑定推断读取管理数据的权限 |
 
 入口先校验调用代和取消，再以可信上下文选取已授权资源槽，检查操作、精确版本、实际资产与当前环境的资格，最后验证入参。替身只能由测试组合根显式注入。真实环境首次资格试验只在单独的受控测试部署中直连被测操作，不给业务入口预先开放权限。缺资格、版本、桥或绑定在派发前报 cloudflare.unsupported，权限或别名越界为 cloudflare.denied。运行时用 CfPortException 和 NotSubmitted，管理端用 ManagementException，均不重试。仅在所有必要操作合格时注册组合入口。资格下降即停止新调用，已提交操作独立收尾。
@@ -161,13 +191,14 @@ public sealed record AccessApp(string Id, string Type, string? Name, string? Dom
 public sealed record Ruleset(string Id, string Name, string Kind, string Phase, string Version);
 public sealed record RulesetPage(IReadOnlyList<Ruleset> Items, string? After);
 public sealed record UsageLine(string MetricId, string Unit, string? QuantityText,
-    string PeriodStart, string PeriodEnd, string? Region, string? ChargeClass);
+    string PeriodStart, string PeriodEnd, string? Region, string ChargeCategory, string? ChargeClass);
+public sealed record UsageReport(IReadOnlyList<UsageLine> Importable, IReadOnlyList<UsageLine> Review);
 public interface IResourceAdmin {
     Task<NumberPage<DnsEntry>> DnsAsync(string zoneId, int page, KxContext context);
     Task<IReadOnlyList<WorkerRoute>> RoutesAsync(string zoneId, KxContext context);
     Task<NumberPage<AccessApp>> AccessAsync(string accountId, int page, KxContext context);
     Task<RulesetPage> RulesetsAsync(string zoneId, string? after, KxContext context);
-    Task<IReadOnlyList<UsageLine>> UsageAsync(string accountId, DateOnly from, DateOnly to,
+    Task<UsageReport> UsageAsync(string accountId, DateOnly from, DateOnly to,
         KxContext context);
 }
 public sealed record WorkerSample(long AtUnixMs, string Script, string Status,
@@ -190,10 +221,10 @@ public interface IWorkerAnalytics {
 | [RoutesAsync](https://developers.cloudflare.com/api/workers/routes/methods/list/) | `/zones/{z}/workers/routes`，该 zone 的 Workers Routes Read | id、pattern、script。单次全表，无 script 仍保留路由。不能据此推断运行中 Worker 的健康。 |
 | [AccessAsync](https://developers.cloudflare.com/api/zero-trust/access/applications/methods/list/) | `/accounts/{a}/access/apps?page={p}&per_page=50`，该账号的 Access: Apps Read | id、type、name、domain。仅应用清单，不访问用户、策略或秘密，也不据此给请求授权。 |
 | [RulesetsAsync](https://developers.cloudflare.com/api/rulesets/methods/list/) | `/zones/{z}/rulesets?per_page=50`，可附加 `&cursor={after}`，该 zone 的 Zone WAF Read | id、name、kind、phase、version。WAF 视图只选 http_request_firewall_custom 和 http_request_firewall_managed，保留其余可见 phase 元数据。不能证明规则实际启用或具有账号级完整权限。 |
-| [UsageAsync](https://developers.cloudflare.com/api/billing/usage/methods/get-account-usage-v2/) | `/accounts/{a}/billable/usage?from=yyyy-MM-dd&to=yyyy-MM-dd`，账号 Billing Read，v2 Alpha Restricted，默认不支持未获准账户 | x_BillableMetricId、ConsumedUnit、ConsumedQuantity、ChargePeriodStart、ChargePeriodEnd、RegionId、ChargeClass。只导入 ChargeCategory=Usage，不读取价格、发票或支付资料。 |
+| [UsageAsync](https://developers.cloudflare.com/api/billing/usage/methods/get-account-usage-v2/) | `/accounts/{a}/billable/usage?from=yyyy-MM-dd&to=yyyy-MM-dd`，账号 Billing Read，v2 Alpha Restricted，默认不支持未获准账户 | x_BillableMetricId、ConsumedUnit、ConsumedQuantity、ChargePeriodStart、ChargePeriodEnd、RegionId、ChargeCategory、ChargeClass。只提供普通 Usage 作为导入候选，不读取价格、发票或支付资料。 |
 
 * 页码从 1 到 1024。DNS、Access 每次只取一页，result_info.page、per_page、count 存在时与请求及实际数组核对；total_pages 存在则按其判定，空结果允许第一页 total_pages=0。缺失时满 50 条才请求下一页。Rulesets 使用 result_info.cursors.after，禁止误用 R2 的 result_info.cursor。空值结束，非空游标沿用 R2 编码限制。单页最多 50 条。目录扫描调用方按操作和资源保存已见 token 及 ID，重复、页数超界、宣称后续页却无进展均报 cloudflare.cursor。不可把失败前的半份清单当完整结果。Routes 和 Usage 不拼接未知分页格式，出现后续页指示即拒绝。
-* 用量要求两个日期均显式传入，0 ≤ to.DayNumber−from.DayNumber ≤ 30；原样发送，不猜日期端点的闭合规则。以返回的 RFC 3339 计量时段为准，必须起点早于终点，按左闭右开导入。数量保留原 JSON 数字词法，禁止经 double。缺失为 null，显式 0 是已知用量。修正项或未知类别进入独立复核，不覆盖旧值。只有组合根具备稳定行标识、确定单位与无损整数换算时才能交给 [Usage](usage.md)，否则仅保留查询结果。不支持 POST 成本查询。
+* 用量要求两个日期均显式传入，0 ≤ to.DayNumber−from.DayNumber ≤ 30；原样发送，不猜日期端点的闭合规则。以返回的 RFC 3339 计量时段为准，必须起点早于终点，按左闭右开导入。数量保留原 JSON 数字词法，禁止经 double。缺失为 null，显式 0 是已知用量。整份通过结构校验后按原顺序稳定分流，不合并同维度的行。仅 ChargeCategory 精确为 Usage 且 ChargeClass 缺失或 null 进入 Importable。Correction、其他非空分类或未知类别进入 Review，保留类别与分类原文，不覆盖旧值。缺少必填 ChargeCategory 或类型错误拒绝整份，无部分报告。只有组合根具备稳定行标识、确定单位与无损整数换算时才能交给 [Usage](usage.md)，否则仅保留查询结果。不支持 POST 成本查询。
 * Workers 使用[官方查询](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-workers-metrics/)和[账号级 Account Analytics Read](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)。仅固定 POST `/graphql`，Content-Type application/json。query 操作名 GetWorkersAnalytics，四个 string 变量 accountTag、scriptName、datetimeStart 和 datetimeEnd 分别来自已授权账号、脚本、UTC 起点和排他终点减 1 毫秒。时间格式为 UTC 毫秒 ISO 8601、窗口 1..3600000 毫秒，禁止脚本插值。只请求 viewer.accounts 按 accountTag 过滤后 workersInvocationsAdaptive，limit=100，filter 为 scriptName、datetime_geq、datetime_leq。dimensions 只取 datetime、scriptName、status，sum 只取 requests、errors、subrequests。
 * GraphQL 不使用 REST success 外层。HTTP 成功仍检查 errors，非空时丢弃部分 data 并报 cloudflare.provider。只接受 data.viewer.accounts 恰有一项且包含上述数组；空数组仅表示没有样本。校验脚本完全匹配、时刻在窗口内，计数为非负且不超过 9007199254740991 的整数。达到 100 条时不直接交付，按毫秒中点二分窗口后顺序查询，最多 63 次，仍饱和或同一毫秒不可分时报 cloudflare.cursor。按时刻、脚本、状态排序，重复维度拒绝。未知 status、type、kind 和 phase 原样保存，不赋予成功、放行或激活语义。自适应统计不作为可结算用量。
 

@@ -9,7 +9,10 @@
 public enum RpcBinding { Http, SignalR }
 public enum RpcShape { Void, Unary, Stream }
 public sealed record RpcMethod(string Operation, string Verb, string Path,
-    string Target, RpcShape Shape);
+    string Target, RpcShape Shape)
+{
+    public string? ResourceMember { get; init; }
+}
 public sealed class RpcServiceAttribute : Attribute
 {
     public RpcServiceAttribute(string name, int major);
@@ -36,7 +39,7 @@ public interface IRpcJson<T>
 [RpcService("catalog", 1)]
 public interface ICatalog
 {
-    [RpcOperation("find", "GET")]
+    [RpcOperation("find", "GET", ResourceMember="Id")]
     Task<Item> FindAsync(Find request, KxContext context);
 
     [RpcOperation("submit", "POST")]
@@ -63,7 +66,7 @@ public interface ICatalog
 1. Rpc 特性按完整接口元数据名和绑定类型分别增量处理。按 [Generators](generators.md) 角色 Contract、Codec、HttpClient、HttpServer、SignalRClient、SignalRServer 划分文件，每个角色的所有者均为接口完整元数据名，Codec 文件内类名以接口名作前缀。每个接口生成一份共用、按 operation ordinal 排列的只读 `RpcMethod` 清单及每个 DTO 的封闭 `IRpcJson<T>`。按绑定生成 `<Interface>HttpClient`、`<Interface>HttpServer`、`<Interface>SignalRClient`、`<Interface>SignalRServer`，位于接口命名空间下 `.KxGenerated`，类型均 internal sealed，方法 public。两绑定同时启用不能重复发射共用代码。生成和编译诊断不得读取其他生成器的输出。手写调用者可直接构造 RpcMethod、实现 IRpcJson、装配 HttpRoute 或 HubMethod。
 2. DTO 使用公开 sealed record class，单个公开构造器与同名可读 init 属性一一对应。闭合支持 string、bool、int、long、decimal、double、对应可空类型、嵌套 DTO、一维数组，不允许 object、反射多态或用户转换器。顶层 T 可为上述非空标量、数组或 DTO。字段名默认保持原名，显式重命名只接受 JsonPropertyName，配合 Validation 时须有相同 FieldName。名称为 1..48 个有效 UTF-16 单元，无控制字符。不依赖受运行时选项影响的命名规则。
 3. 直接生成 Utf8JsonReader 属性分支、构造器调用和 Utf8JsonWriter 代码，不反射，不依赖另一轮 JsonSerializable 扫描。每个属性单次取值，按线名 ordinal 输出。跨语言使用十进制字符串表示 Int64 与 decimal，long 最短有符号十进制，decimal 非指数、无多余尾零、小数点固定为点，零统一为 "0"。读取必须能无损转回并按同规则重写得到原串。int 用 JSON 整数，double 仅接受有限数。保持 null 与缺失语义，所有声明属性必须出现，可空属性允许显式 null。缺字段、重名、尾随字符、非法 UTF-8、孤立代理项、注释、溢出、非法标量形状一律拒绝 `rpc.payload`，未知附加字段在校验深度与重名后跳过，除非 GET 查询。默认最大深度 16、数组 1024、字符串 65536 UTF-16 单元，字节总量受更小的传输上限约束。整数测试比较精确文本与类型，不经 double。
-4. 生成服务器构造参数为 `KxRoot root, KxSlot<TService> slot, IClock clock, Func<string,object,KxContext,Task> validate`。validate 只在生成的操作分支传 DTO 引用与固定 operation，组合根按 operation 静态转型至对应验证器，不动态解析类型。无校验场景也须显式注册空验证函数。失败抛 validation.invalid 或 validation.unavailable，结构化错误通过调用级输出适配器提供，禁止静态共享。HTTP server 暴露 `HttpRoute[] Routes()`，SignalR server 暴露 `HubMethod[] Methods()`。传输入口先授权，生成层开 scope、绑定和验证、调用 scope.Get(slot)。验证时未触发服务构造。对流保持 scope 到最后一次 DisposeAsync。Aop 已有同名入口绑定时只执行一次。先获调用错误，再释放 scope 并独立记录清理错误。
+4. 生成服务器构造参数为 `KxRoot root, KxSlot<TService> slot, IClock clock, Func<string,object,KxContext,Task> validate`。validate 只在生成的操作分支传 DTO 引用与固定 operation，组合根按 operation 静态转型至对应验证器，不动态解析类型。无校验场景也须显式注册空验证函数。失败抛 validation.invalid 或 validation.unavailable，结构化错误通过调用级输出适配器提供，禁止静态共享。HTTP server 暴露 `HttpRoute[] Routes()`，SignalR server 暴露 `HubMethod[] Methods()`。传输入口先授权，生成层开 scope、绑定和验证、调用 scope.Get(slot)。验证时未触发服务构造。对流保持 scope 到最后一次 DisposeAsync。Aop 已有同名入口绑定时只执行一次。HTTP 将原始序列和关闭 scope 的回调交给 SseWriter。Hub 由生成 handler 枚举一次 Guard 并逐项 await YieldAsync，清理成功后才正常返回给 HubSession。显式保存首个调用、写入或取消错误，依次等待枚举器（含内部链接）、scope 关闭，再由入口释放调用 lease。每步均须尝试，有主错时清理错误单独诊断；仅清理失败时不得报告成功，已提交的输出遵守传输边界。
 5. 服务器资源权限若依赖 DTO 字段，先检查大小和语法，用同一生成读取器提取规范 ID。HttpAdmission 在请求内接收可重读的有界字节副本，HubAdmission 接收 HubCall；最终方法复核资源和执行 DTO 一致性。跨租户入口禁止使用客户端提供的上下文或 TraceId 代替身份校验。重启订阅建立新入口，取消订阅不取消持久任务。
 
 ## 客户端与桥接
@@ -92,7 +95,7 @@ Spring Framework [稳定 7.1.1](https://github.com/spring-projects/spring-framew
 
 **选择独立 Serialization 时。** `[KxJson(typeId, version)]` 声明为 public sealed partial record class。Kx.Serialization 的 `IJsonCodec<T>` 拥有 TypeId、Version、Encode 和 Decode。适配写方向取 Encode 的无 BOM UTF-8 字节严格转成 string，读方向把 string 以严格 UTF-8 编码后传给 Decode。TypeId 与 Version 必须等于声明值，只用于装配校验，不在 JSON 外添加版本信封，也不替代服务 major。RPC 的运行时包和桥不引用 Kx.Serialization。
 
-* 同一编译时仅根据用户的 KxJson 标记与 DTO 声明决定分支。Serialization 生成 DTO.JsonCodec，Rpc 只为该类型生成消费侧适配调用，不能为已标记类型再发射另一套属性编码逻辑。该调用由应用程序集编译时绑定，不能在生成器里读取另一个生成器的输出符号。仅元数据引用时，要求公共静态 `IJsonCodec<T> JsonCodec { get; }` 已存在且签名吻合。缺少已编译成员或成员签名不符报 KXGEN002，协议版本不匹配报 KXGEN001。当前源码标记但刻意禁用 Serialization 生成时由消费编译报缺少 JsonCodec，不静默切换编码。
+* 同一编译时仅根据用户的 KxJson 标记与 DTO 声明决定分支。Serialization 生成 DTO.JsonCodec，Rpc 只为该类型生成消费侧适配调用，不能为已标记类型再发射另一套属性编码逻辑。该调用由应用程序集编译时绑定，不能在生成器里读取另一个生成器的输出符号。仅元数据引用时，要求公共静态 `IJsonCodec<T> JsonCodec { get; }` 已存在且签名吻合。缺少已编译成员或成员签名不符报 KXGEN002，协议版本不匹配报 KXGEN001。同编译源码在 Rpc 单元的 Requires 中登记直接依赖的 `(Serialization,DTO 完整元数据名)`。未登记所需上游单元时由直接依赖者报 KXGEN002；上游已登记但声明非法或输出冲突时仅报源错误。按依赖传递停发受影响接口的整组输出，保留独立接口，不读取生成树，不切换编码。
 * 域生成器共用一份只读值模型。共享一份程序集内的 codec 适配实例，复用前提为无状态。嵌套 DTO 独立按标记决定归属，外层先检查整个 JSON 的深度、重复名和限制，进入子编解码器不能重新获得完整的外层预算。序列化模块错误按方向转换，读入外部请求失败仅报 rpc.payload，服务结果写出失败只报告内部错误。取消与 deadline 保留原意。
 * 编码为紧凑 UTF-8，无 BOM、缩进、尾 LF。属性按解码后的线名 .NET Ordinal 排序。采用 Utf8JsonWriter 默认转义，包括非 ASCII 的大写十六进制 `\uXXXX` 及补充平面的代理对。读入接受等价的原始 UTF-8 和合法 JSON 转义，拒绝替换字符回退。重名校验在解码转义后逐对象进行，大小写敏感，不做文化或 Unicode 归一化。未知子树也要走键唯一性与深度检查。仅以同一版本 Kx 写出侧为字节金样，第三方客户端按解析值比较。
 
@@ -108,12 +111,23 @@ HTTP 普通成功正文上限 1048576 UTF-8 字节，problem 上限 16384，SSE 
 
 ## 组合根接线与真实客户端
 
-**资源和校验。** 示例为 `[RpcOperation("find","GET", ResourceMember="Id")]`。值是顶层**线名**，只允许不可空类型 string、int、long，数值转规范十进制文本。无绑定返回 null。生成的两种 server 分别提供 `public static Task<string?> ResourceAsync(string operation,HttpCall call,KxContext context)` 和 `public static string? Resource(string operation,HubCall call)`，组合根据此注册 [Security](security.md) 选择表。读取器先核对固定路径和方法或 target 与 operation 一致，再从规范查询、一次 JSON 视图或唯一 Hub 实参中抽取。错误形状或重复 ID 为 rpc.payload。只做语法与资源抽取，授权后才构造 DTO，实际执行从相同不可变输入解析，ID 必须与选择器一致。不可空性、字段名或类型不符报 KXRPC006；启动时策略要求资源与选择器存在性不一致拒绝装配。
+**资源和校验。** 示例为 `[RpcOperation("find","GET", ResourceMember="Id")]`。值是顶层**线名**，只允许不可空类型 string、int、long，数值转规范十进制文本。无绑定返回 null。生成的两种 server 分别提供 `public static Task<string?> ResourceAsync(string operation,HttpCall call,KxContext context)` 和 `public static string? Resource(string operation,HubCall call)`，组合根据此注册 [Security](security.md) 选择表。读取器先按下文匹配固定路径和方法，或检查 target 与 operation 一致，再从规范查询、一次 JSON 视图或唯一 Hub 实参中抽取。错误形状或重复 ID 为 rpc.payload。只做语法与资源抽取，授权后才构造 DTO，实际执行从相同不可变输入解析，ID 必须与选择器一致。不可空性、字段名或类型不符报 KXRPC006。
+
+* 生成及手写清单都在 RpcMethod.ResourceMember 写入最终线名，无绑定为 null，保留五参数构造。发布分两步。第一步由组合根按 Operation 配对唯一的 RpcMethod 和规则，要求 `rule.ResourceRequired == (method.ResourceMember != null)`。规则缺失、歧义或该条件不成立时抛 InvalidOperationException，不进入第二步。
+* 第二步核对实际分发表。组合根对同一闭合业务方法只登记一条规则，资源描述符由声明方静态导出，固定 Operation、最终线名和规范化规则。HTTP 的 ResourceAsync 与 Hub 的 Resource 是这份描述符的两个读端，各自只绑定本传输。Security 按选中的绑定逐一核对方法、Operation、描述符引用及读端归属。遗漏、重复、错绑或换成同值的另一描述符均抛 ArgumentException。无资源时描述符与读端均不登记。全程禁止试调读端或工厂。任一步失败都不发布候选路由或 target，更新时保留原版。
+* HTTP 资源读取与执行绑定共用同一判定。先核对已选路由、路径与 operation，方法相同或**选中 GET Unary 且实际为 HEAD** 才接受。后者沿用 GET 的查询、准入和表示元信息，保留 HttpInput.Method=HEAD，由 Router 抑制全部正文（含 problem）。显式 HEAD 优先，POST 无此回退。
 
 `Kx.Rpc` 增加 `public sealed record RpcValidationIssue(string Path,string Code)` 和 `public sealed class RpcValidationException : Exception`，构造 `RpcValidationException(IReadOnlyList<RpcValidationIssue> errors,bool truncated)`，同名首字母大写只读属性，按 [Validation](validation.md) 复核路径与规则码并复制 1..32 项，truncated 为真要求 32 项，非法输入抛 ArgumentException。validate 回调投影后抛此异常，HTTP server 按原序映射为 HttpValidationException，Hub server 仅将 validation.invalid 交给 Completion。无共享状态，其他故障不得伪装成字段错误。
 
-**HTTP。** 生成客户端以 channel.Clock 复查停止。普通响应取得后在 finally 关闭 Body。流式请求在 Guard 首次 Move 内才 Send，状态或媒体错误由接收方释放，成功后由外层迭代器保留所有权直至 SseReader 开始读取，交接后由 reader 释放。以一次性关闭门处理读前取消与释放竞争。[Blazor WebAssembly](https://learn.microsoft.com/en-us/aspnet/core/blazor/call-web-api?view=aspnetcore-11.0) 应用保留浏览器响应流，使用 `HttpClient.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,token)` 和异步 ReadAsStreamAsync，Body 释放时关闭流及 response。JS 使用 fetch、AbortController、response.body.getReader()，取消时 abort 并在 finally 释放 reader 锁。都由组件在交互阶段发起订阅，组件卸载取消并等待读取退出，预渲染阶段不打开第二份订阅。禁止对无限流先调用 text、json 或整流缓冲。
+**HTTP 服务端。** 流 handler 调用 SseWriter 的六参重载，最后一参为本次的 `Func<ValueTask> beforeEnd`。回调在第一次进入时先标记已接管清理，再等待 scope.DisposeAsync。异常照原样传播，不重试。若在回调前失败，handler 在退出时自行等待 scope 关闭。两个分支合计只释放一次。调用 lease 和 Router 的准入资源独立保留至输出终结，尾帧重验不用已关闭的业务 scope。
 
-**Hub。** 官方 SDK 的依赖留在应用端。先把 argumentsJson 解析为长度 1 的数组。Blazor 取唯一 JsonElement.Clone() 放入 `object?[] args`，调用 [InvokeCoreAsync](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/csharp/Client.Core/src/HubConnection.cs#L486-L490) 并传 typeof(JsonElement) 和调用 token。无结果的 null 引用传回 channel 的 null，实际 JsonElement 用 GetRawText，显式 null 得字符串 "null"。流改用 [StreamAsyncCore<JsonElement>](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/csharp/Client.Core/src/HubConnection.cs#L958-L984)，逐项转文本，提前退出取消 token 并释放枚举器。[JS invoke](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/ts/signalr/src/HubConnection.ts#L489-L506) 用 `connection.invoke(target,dto)`，undefined 表示缺失，null 仍是值。用 `connection.stream(target,dto).subscribe(observer)` 订阅并保存 disposable，离开时 dispose。所有 SDK 仅负责标准传输，数值字符串不可转 JS Number。SDK 可能先解析、合并重复键或缓存待消费项，原始帧的重名检测和峰值缓存须另用协议夹具和真实客户端分别测量，不能把 Kx 队列上限归给 SDK。
+**HTTP 客户端。** 生成客户端以 channel.Clock 复查停止。普通响应取得后在 finally 关闭 Body。流式请求在 Guard 首次 Move 内才 Send，状态或媒体错误由接收方释放，成功后由外层迭代器保留所有权直至 SseReader 开始读取，交接后由 reader 释放。以一次性关闭门处理读前取消与释放竞争。[Blazor WebAssembly](https://learn.microsoft.com/en-us/aspnet/core/blazor/call-web-api?view=aspnetcore-11.0) 应用保留浏览器响应流，使用 `HttpClient.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,token)` 和异步 ReadAsStreamAsync，Body 释放时关闭流及 response。JS 使用 fetch、AbortController、response.body.getReader()，取消时 abort 并在 finally 释放 reader 锁。都由组件在交互阶段发起订阅，组件卸载取消并等待读取退出，预渲染阶段不打开第二份订阅。禁止对无限流先调用 text、json 或整流缓冲。
+
+**Hub。** 官方 SDK 的依赖留在应用端。先把 argumentsJson 解析为长度 1 的数组。Blazor 取唯一 JsonElement.Clone() 放入 `object?[] args`，调用 [InvokeCoreAsync](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/csharp/Client.Core/src/HubConnection.cs#L486-L490) 并传 typeof(JsonElement) 和调用 token。无结果时 channel 返回 null 引用，显式 JSON null 返回字符串 "null"，实际 JsonElement 用 GetRawText。字段存在性按下文协议记录核对。流改用 [StreamAsyncCore<JsonElement>](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/csharp/Client.Core/src/HubConnection.cs#L958-L984)，逐项转文本，提前退出取消 token 并释放枚举器。[JS invoke](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/ts/signalr/src/HubConnection.ts#L489-L506) 用 `connection.invoke(target,dto)`，undefined 表示缺失，null 仍是值。用 `connection.stream(target,dto).subscribe(observer)` 订阅并保存 disposable，离开时 dispose。所有 SDK 仅负责标准传输，数值字符串不可转 JS Number。SDK 可能先解析、合并重复键或缓存待消费项，原始帧的重名检测和峰值缓存须另用协议夹具和真实客户端分别测量，不能把 Kx 队列上限归给 SDK。
+
+**Hub 终态。** 应用在官方连接的 JSON 协议外包一层 IHubProtocol，保留 JSON 协商和标准帧。应用以 RpcMethod.Target 为键装入形状表，仅跟踪表内 RPC。发送时从具有 ID 的 type=1/4 登记连接代次、ID 与调用形状。接收时在 [.NET TryParseMessage 分派前](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/csharp/Client.Core/src/HubConnection.cs#L1964) 和 [JS parseMessages](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/ts/signalr/src/HubConnection.ts#L682) 内按同一 ID 检查原始 Completion 的字段存在位、类型与重复。仅看 [JS subject.complete()](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/ts/signalr/src/HubConnection.ts#L419-L424) 无法判断 result 是否存在。
+
+* type=4 只允许无 result、无 error 正常结束。只有合法 error 则按下文映射。出现 result（含 null）、两者共存或非法 error 均为 KxException（rpc.payload）。type=1 成功按声明区分 Void 缺字段和 Unary 有值。对含 result 的非法流终态，协议包装器只向 SDK 交付同 ID 的本地错误完成，channel 抛 rpc.payload，不能向线路发送替代帧。按记录顺序先交付同一批已解析项，避免整批抛错吞掉首项。
+* 每个订阅只进入一次终态，未见终态的断线为 rpc.interrupted，本地取消按 Core，均保留已交付项。完成、断线、取消时注销登记并释放订阅一次。IRpcHubChannel.StreamAsync 签名不变。若 SDK 组合无法在丢失字段存在性之前检查，流能力不通过，协议双桩不能替代客户端记录。
 
 **失败。** HTTP 仅放行 status/code 配对 400 的 rpc.payload、validation.invalid、streaming.cursor、streaming.unsupported，401 的 security.unauthenticated，403 的 security.forbidden，410 的 streaming.expired，503 的 security.unavailable、validation.unavailable、core.deadline_exceeded，以及前述未知操作特例。Hub 仅精确匹配对应码与 signalr.unknown，不截取异常字符串的片段。未知远端错误归 rpc.remote，传输丢失且缺少终态归 rpc.interrupted，本地停止按 Core 优先裁定。

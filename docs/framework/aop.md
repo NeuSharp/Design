@@ -4,7 +4,7 @@
 
 ## 稳定签名
 
-下列为 `Kx.Aop` 公开签名。所有策略可独立用手写类实现。T 是请求，R 是结果或单个流元素。无参数、void 及非泛型 Task 使用默认值 KxUnit。
+程序集 `Kx.Aop` 声明 `[assembly: System.Reflection.AssemblyMetadata("Kx.Generation","1")]`，命名空间同名。下列为公开签名。所有策略可独立用手写类实现。T 是请求，R 是结果或单个流元素。无参数、void 及非泛型 Task 使用默认值 KxUnit。
 
 ```csharp
 public readonly record struct KxUnit;
@@ -16,6 +16,7 @@ public enum KxEnd { Completed = 0, Failed = 1, Canceled = 2, Abandoned = 3 }
 public delegate R KxNext<R>(CancellationToken additional = default, long? deadlineUnixMs = null);
 public delegate Task<R> KxNextAsync<R>(CancellationToken additional = default, long? deadlineUnixMs = null);
 public interface IKxAdvice<T,R> { R Invoke(KxCall<T> call, KxNext<R> next); }
+public interface IKxSyncTransaction<T,R> : IKxAdvice<T,R> { bool IsAvailable { get; } }
 public interface IKxAsyncAdvice<T,R> { Task<R> InvokeAsync(KxCall<T> call, KxNextAsync<R> next); }
 public interface IKxStreamAdvice<T,R> {
     Task<IKxStreamExit> EnterAsync(KxCall<T> call);
@@ -33,6 +34,10 @@ public static class KxPipeline {
     public static IAsyncEnumerable<R> Stream<T,R>(string operation, T input, IClock clock,
         IReadOnlyList<KxStep<IKxStreamAdvice<T,R>>> steps,
         Func<T,KxContext,IAsyncEnumerable<R>> target, KxContext context);
+    public static IAsyncEnumerable<R> Stream<T,R>(string operation, T input, IClock clock,
+        IReadOnlyList<KxStep<IKxStreamAdvice<T,R>>> steps,
+        Func<T,KxContext,IAsyncEnumerable<R>> target, KxContext context,
+        Action<string,string,string> report);
 }
 ```
 
@@ -46,9 +51,9 @@ public static class KxPipeline {
 - `[KxUse(KxPhase phase, Type advice, int order = 0)]` 可多次标在方法，指定实现对应闭合策略接口的可见、非抽象类。校验可空性、请求和返回类型，无隐式转换。无特性的成员仍由代理转发并检查停止条件。属性在构建时解析，运行时不读取 Type。
 - `[KxReplaySafe]` 标在已具备幂等证明的单值方法。它只允许一次调用中发起多个串行尝试。重放仍由 Resilience 策略依据运行时请求和副作用证据决定。领域适配器将 RunAsync 每次提供的子上下文的 Cancellation 和 DeadlineUnixMs 传给 next，已确认结果保持 Confirmed；未知外部副作用无重放证据时禁止再调。没有该属性时第一次调用后禁止再次进入。
 
-接口只能声明普通抽象实例方法，名称唯一，末参必须为非空 KxContext，前面为零个或一个值参数。多个输入使用具名 DTO。无继承、默认实现、属性、事件、重载、泛型方法、引用参数、指针或 ref-like 类型。支持 `void/R/Task/Task<R>/ValueTask/ValueTask<R>/IAsyncEnumerable<R>`；不支持嵌套任务、Task 包流、async void 和自定义 awaitable。ValueTask 只消费一次，桥到 Task 管道再包装返回。可空普通返回值保留可空性。流中禁止 ReplaySafe、Idempotency、Cache、Resilience、Transaction。异步方法禁止 Transaction，单次 D1 batch 放在服务内部。同步 Transaction 只接受声明为同步的实际事务适配器，禁止外部 I/O。静态检查无法证明任意目标内部的副作用，须用真实宿主回滚测试约束。
+接口只能声明普通抽象实例方法，名称唯一，末参必须为非空 KxContext，前面为零个或一个值参数。多个输入使用具名 DTO。无继承、默认实现、属性、事件、重载、泛型方法、引用参数、指针或 ref-like 类型。支持 `void/R/Task/Task<R>/ValueTask/ValueTask<R>/IAsyncEnumerable<R>`；不支持嵌套任务、Task 包流、async void 和自定义 awaitable。ValueTask 只消费一次，桥到 Task 管道再包装返回。可空普通返回值保留可空性。流中禁止 ReplaySafe、Idempotency、Cache、Resilience、Transaction。异步方法禁止 Transaction，单次 D1 batch 放在服务内部。同步 Transaction 槽必须实现精确闭合的 `IKxSyncTransaction<T,R>`。普通同步 advice 放在此槽时生成器在 typeof 报 KXAOP003。若方法为异步或流，先对禁止阶段报 KXAOP005，不再检查该项的策略类型。手写和生成路径每次同步 Invoke 在结构检查后、进入第一步前验证接口和 IsAvailable，缺接口或返回 false 抛 `aop.invalid_chain`，零进入、零写入。IsAvailable 只读当前宿主具备的同步事务能力，无 I/O。实际 Invoke 在每次尝试内取得真实事务，拿不到不得调用 next，目标失败必须回滚并保留原异常。禁止外部 I/O。静态检查无法证明任意目标内部的副作用，须用真实宿主回滚测试约束。
 
-生成同命名空间 `internal sealed <接口名>Proxy : <接口名>`，role 为 Proxy。公开构造参数顺序固定为接口目标、IClock、去重后的各策略具体类型（完整 metadata name 按 Ordinal 排序）。例如以下显式声明。
+生成同命名空间 `internal sealed <接口名>Proxy : <接口名>`，role 为 Proxy。公开构造参数顺序固定为接口目标、IClock、去重后的各策略具体类型。以 SymbolEqualityComparer.Default 对闭合符号去重，不折叠同一定义的不同实参。先比定义的完整元数据名（命名空间、嵌套 +、元数），再按从外到内、从左到右的实参位置递归比较相同键。数组排在命名类型之后，先比秩再比元素键。形状相同时按相同遍历次序比较每个定义的程序集完整标识，字符串均按 Ordinal。此序同时约束发射器和手写公开工厂，方法重排不改变参数。含流方法时另发一个构造器，前述参数之后追加 `Action<string,string,string> report`，转交每个流调用。原构造器和原 Stream 签名均转交静态空接收器。显式传 null 抛 ArgumentNullException。组合夹具及生产流工厂显式注入接收器。以下是无流示例。
 
 ```csharp
 [KxProxy("catalog")]
@@ -65,7 +70,7 @@ public interface ILookup {
 | --- | --- |
 | KXAOP001 | 非法接口或操作标识，定位接口或重复标识 |
 | KXAOP002 | 不支持的签名、重载或参数，定位第一个违规成员 |
-| KXAOP003 | 策略不实现匹配的闭合接口、类型不可见或抽象，定位 typeof |
+| KXAOP003 | 策略不实现匹配的闭合接口（含同步事务专用接口）、类型不可见或抽象，定位 typeof |
 | KXAOP004 | 阶段、重复顺序、单例槽或容量冲突，定位冲突特性 |
 | KXAOP005 | 异步事务、流上受禁阶段或重放声明，定位该特性 |
 | KXAOP006 | 代理名称冲突，定位接口 |
@@ -101,6 +106,8 @@ public interface ILookup {
 代理传给每一步的 next 绑定当前输入和身份，仅能通过 Link 缩短预算和增加取消来源，内层结束后释放 lease。默认只能调用一次，只有 replaySafe 且位于 Resilience 的 next 可按 1、2、3…顺序重用，次数上界、退避和瞬态分类归 Resilience。每个异步调用跟踪实际进行中的内层 Task；并发重入、越界重放、外层已退出后延迟调用一律拒绝 `aop.invalid_next`。外层返回而内层仍运行时先禁止新调用，等待已启动任务清理，若另有主错保留主错，否则报 `aop.unjoined`。不得以不同线程或未 await 的 Task 脱离调用。捕获 continuations 的状态必须属于本次调用，不能缓存在策略单例内。同步重入和单线程 WASM 上的嵌套回调遵守相同检查。
 
 **流的结束点是枚举终态。** Stream 返回时不取目标，不开启策略。每个返回值仅允许一次枚举，重复报 `aop.consumed`。首次 Move 以枚举器 token 和 Context 建 lease，逐个 Enter，把已成功的非空 exit 压栈，然后才取得目标枚举器。Move 前后检查取消和预算，禁止并发 Move 或并发释放（`aop.busy`），每次最多拉一项，不缓冲。未开始就 Dispose 不触发 Enter。耗尽、失败、取消、主动 break 分别为 Completed、Failed、Canceled、Abandoned，预算耗尽为 Failed。取源、Current 或 Enter 抛错时也退出已经进入的栈。先释放源，再逆序 await 所有 ExitAsync，最后释放 lease。失败时保留第一主错，后续清理异常只交诊断适配器，单独清理失败则整次失败并向外层报告 Failed。完成后的 Dispose 幂等，关闭后再次 Move 返回 false，Current 在没有已交付项时抛 InvalidOperationException。scope 由入口在整个枚举结束后关闭。
+
+流清理依次尝试源 DisposeAsync、每层 ExitAsync 和内部 lease.Dispose。没有主错时首个失败成为主错，之后未退出的外层收到 Failed 和同一异常。已确定的取消保留其异常及 Canceled。每个被主错压住的清理异常在执行下一项前同步调用一次 `report(operation, context.TraceId, classification)`，按来源分别使用 `aop.source_dispose_failed`、`aop.exit_failed`、`aop.lease_dispose_failed`。不传异常、消息或输入，不对主错额外报告。接收器抛错就地忽略，禁止递归、重试或改变终态。重复 Dispose 不重复报告。外部 scope 的释放仍由入口处理。
 
 ### 单值调用的可观察边界
 

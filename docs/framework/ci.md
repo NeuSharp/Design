@@ -11,6 +11,31 @@ Plan 和 Design 的校验各自在文档仓根运行。只需 Python 3.11+ 标�
 5. 同一事件在一个调度入口中由线程并行启动独立 Python 子进程。[端到端路径](flows.tsv) 按 F 编号求交，漏掉任何一个 F 或引用不存在的编号均失败。每条检查只启动一次，互不写共享工作目录。所有结果汇总后再返回，任一失败均失败。框架内容在一个子进程中按选定小集合检查，避免每个文件创建解释器与冷读索引。`--list --json` 返回路径、原因、检查、模块与 F 清单。`--all` 强制执行每个已注册检查。同一变更的多次执行，所选集合必须一致。
 6. [最终判定](../../eng/ci/verification.py)只接受唯一 documents job 成功。失败、取消、跳过、缺结果、额外 job、格式错误均失败。PR 与 push 使用不同状态名。工作流保持只读，重复提交按 ref 取消旧运行。保留事件两端和选择理由，以 head SHA 匹配实际结论。
 
+### Design 路径和命令清单
+
+`fnmatchcase` 在完整仓内路径匹配，星号可跨斜杠。所有匹配类型合并，递归取 affected types，再取去重的 checks。减号表示空集合。prose 只免自己的检查，不能排除其他匹配。现存文件没有任何类型即失败。已删除路径按仍有效的注册取并集，连同旧注册一起删除时允许零匹配。清单与本仓 registry 逐字校验。
+
+```text
+[paths]
+docs/framework/*, README.md, CURRENT-PHASE.md, docs/sqlite/contracts/projects.tsv -> framework
+LICENSE, .gitignore, .gitattributes, eng/ci/LICENSE, docs/*.md -> prose
+eng/ci/README.md, README.md, CURRENT-PHASE.md, docs/sqlite/*.md -> contracts
+eng/ci/*.py, .github/workflows/*.yml -> infrastructure
+docs/sqlite/contracts/features.tsv, docs/sqlite/contracts/experiments.tsv, docs/sqlite/contracts/projects.tsv, docs/sqlite/contracts/upgrades.tsv, docs/sqlite/contracts/qualifications.tsv -> contracts
+docs/sqlite/contracts/index.json, docs/sqlite/surface/README.md, docs/sqlite/surface/api.tsv, docs/sqlite/surface/tooling.tsv, docs/sqlite/surface/manual.tsv, eng/surface/*.py -> surface
+[types: checks / affected types]
+contracts -> contracts / -
+framework -> framework / -
+infrastructure -> ci-self-test / framework, surface
+prose -> - / -
+surface -> surface / contracts
+[commands]
+ci-self-test = python3 -m unittest discover -s eng/ci/tests -v
+contracts = python3 eng/ci/contracts.py
+framework = python3 eng/ci/framework.py
+surface = python3 eng/ci/surface.py
+```
+
 ## 两仓数据契约
 
 Design 维护包边、模块签名、状态与验收语义。Plan 复制三张表，锁定 Design 的完整提交以及 docs/framework 下每个文件的 SHA-256。离线检查锁结构和本地复制表的实际字节。关联复核从锁定提交读取每个对象，不以当前分支目录或远端最新内容替代。锁更新顺序是审查 Design 变更、同步表、回写受影响步骤与负例、重锁、复验所有对象。旧 SQL 图另有自己的基线，不能用新锁覆盖历史证据。
@@ -21,7 +46,7 @@ Plan 检查四阶段顺序、联合调度和每页源码到验收的实施映射
 
 单纯的无环约束不会阻止 Cache 静态引用 Sqlite、RPC 引入独立 Serialization、Testing 绑定领域包或 SQLite 端口上移。因此两仓对这些不形成环的反例也单独拒绝。F 覆盖率按整体和局部同时判断。E02 即使在别处已覆盖 F02 仍必须包含事务拦截，E05 必须具备对象读取、任务、模型与审批四方证据。E09 与 F27 独立，只依赖文档。
 
-Plan 另维护 acceptance.tsv，作为实施分工而非第四份共享契约。按 gates.tsv 的参与者顺序逐一绑定正文用例、执行目标和负对照。改动单页时校验该页及受影响模块的引用。变更分工表、关联表、首页或全量审计时检查全部。调度失效以验收边反向传播，操作只计算需重验的集合，不能修改既有结论。
+Plan 另维护 acceptance.tsv，作为实施分工而非第四份共享契约。按 gates.tsv 的参与者顺序逐一绑定正文用例、执行目标和负对照。运行列取场景中运行时参与方的交集，F08 仅为 R 与 M 两份编译证据。E01 和 E07 另需 F07 的 R 证明；E02 增补 F09、F17 的本地 SQLite M 对照。附加的 B、C 逐门独立验证，不把浏览器当云环境。E09 仅使用 D。改动单页时校验该页及受影响模块的引用。变更分工表、关联表、首页或全量审计时检查全部。调度失效以验收边反向传播，操作只计算需重验的集合，不能修改既有结论。
 
 ## 成熟实现和测试依据 · 2026-12-23
 

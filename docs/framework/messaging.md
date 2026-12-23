@@ -7,7 +7,15 @@
 ```csharp
 public sealed record Envelope<T>(string Id, string Kind, int Version, string? CorrelationId,
     string? CausationId, long CreatedUnixMs, T Body);
-public sealed record Delivery<T>(Envelope<T> Message, string Source, string ReceiptId, int Attempt);
+public sealed class Delivery<T> {
+    public Delivery(Envelope<T> message, string source, string receiptId, int attempt,
+        ReadOnlyMemory<byte> original);
+    public Envelope<T> Message { get; }
+    public string Source { get; }
+    public string ReceiptId { get; }
+    public int Attempt { get; }
+    public ReadOnlyMemory<byte> Original { get; }
+}
 public enum SubmissionState { NotSubmitted, SubmittedUnknown, Accepted }
 public sealed record Receipt(string Id, SubmissionState State);
 public enum Decision { Retry, Ack, Quarantine }
@@ -59,21 +67,24 @@ public interface IMessageDispatch {
 ## 可装配入口与主机翻译
 
 ```csharp
+public sealed record MessageLimits(int FrameBytes, int Count, int TotalBytes);
 public interface IMessageTransport {
+    MessageLimits? GetLimits(string destination);
     Task<IReadOnlyList<Receipt>> SubmitAsync(string destination,
         IReadOnlyList<ReadOnlyMemory<byte>> frames, KxContext context);
 }
 public interface IMessageBindings {
+    void Reason(string code);
     void Input<T>(string source, string kind, int version, IMessageCodec<T> codec,
         Func<KxScope,IMessageHandler<T>> resolve);
     void Output<T>(string destination, string kind, int version, IMessageCodec<T> codec);
 }
 ```
 
-- 以 `MessageTable.Create(Action<IMessageBindings> bind)` 同步运行一次装配，返回封闭的 MessageTable，不得再改。生成代码仅调用同一注册入口。不同 T 复用同一个输出三元组同样拒绝，避免在线路上产生歧义。codec 是无共享可变状态的纯函数。处理器通过 scope 解析，归该作用域所有。实例入口为 `MessageBus(MessageTable table,IMessageTransport transport,IClock clock)` 和 `MessageDispatch(MessageTable table,KxRoot root,IQuarantine quarantine,IClock clock)`。
-- `QueueBus(IReadOnlyDictionary<string,ICfQueue> queues)` 实现传输层，复制已验证的逻辑目标映射，1 条使用 SendAsync，2..100 条使用 SendBatchAsync。按名字转换 Submission 或 CfPortException.Observation，每项返回对应帧 Id。其他传输允许乱序回执，以 Ordinal Id 还原，重复项即使值相同也标未知，无法识别的 ID 不匹配任何条目。已交传输后无证据的异常整批未知。禁止仅凭 HTTP 状态推断未提交。单发等价于长度 1 的批次。
-- `QueueConsumer(IMessageDispatch dispatch,IClock clock)` 仅接收已由绑定入口核验的批次。部署按实际 Queue 名登记 Source，必须符合逻辑名约束，无动态别名。共享入口无法证明整批同一已授权租户时拒绝整批。先快照全部条目并验证来源、宿主 ID（非空、严格 UTF-8 1..512 字节且无 NUL）、唯一性、Attempts≥1；任何元数据错误在首个结算前失败。每条以 `context.Child(default,null)` 建新上下文，DispatchAsync 用 OpenScope 再解析处理器，await 释放后才返回决定。外部直接调用 DispatchAsync 同样要求可信来源及合法元数据。
-- 处理前复制原帧，隔离使用原副本。合法帧最短 24 字节，超上限走 `messaging.limit`，未知 Kind 走 `messaging.unknown_kind`，已知 Kind 未登记版本走 unsupported_version，坏 DTO 走 malformed。codec 仅用 FormatException 表示坏正文，其他异常按处理故障。Quarantine 的 Reason 为已登记静态码，Retry 的 Reason 允许 null 或静态码，Ack 必须为 null。DispatchAsync 内部完成隔离，只返回 Ack 或 Retry，消费循环不再隔离。隔离唯一键为可信租户分区内的 (source,receiptId)，原字节不同时拒绝覆盖、Retry(5) 并告警。处理期间发生父取消或截止立即终止，同一条尚未调用宿主结算时由供应商重投；已明确完成的条目维持原决定。
+- 以 `MessageTable.Create(Action<IMessageBindings> bind)` 同步运行一次装配，返回封闭的 MessageTable，不得再改。生成的 `internal static class Kx.Generated.MessageDispatch` 提供 `internal static void Bind(IMessageBindings bindings, …)`。其余形参先为具体 codec 实例，再为 `Func<KxScope,H>` 处理器工厂。每组按具体类型去重并按完整元数据名 Ordinal 升序排，参数依次命名 codec0、codec1、resolve0 等。只发 Input、Output 调用，各按逻辑名、Kind、数值版本升序。同一 codec 双读又用于输出时只传一次。应用另调 Reason 登记业务静态码。不同 T 复用同一个输出三元组同样拒绝，避免在线路上产生歧义。codec 是无共享可变状态的纯函数。处理器通过 scope 解析，归该作用域所有。实例入口为 `MessageBus(MessageTable table,IMessageTransport transport,IClock clock)` 和 `MessageDispatch(MessageTable table,KxRoot root,IQuarantine quarantine,IClock clock)`。
+- `QueueBus(IReadOnlyDictionary<string,ICfQueue> queues,IReadOnlyDictionary<string,MessageLimits> limits)` 实现传输层，复制同键集合的逻辑目标和三个正上限，缺项或非正值拒绝装配。GetLimits 同步无 I/O，未登记返回 null。非空批次先查目标，再逐项取绑定与产品限额较小者后进行整批校验；空批直接返回。1 条使用 SendAsync，2..100 条使用 SendBatchAsync。按名字转换 Submission 或 CfPortException.Observation，每项返回对应帧 Id。其他传输允许乱序回执，以 Ordinal Id 还原，重复项即使值相同也标未知，无法识别的 ID 不匹配任何条目。已交传输后无证据的异常整批未知。禁止仅凭 HTTP 状态推断未提交。单发等价于长度 1 的批次。
+- `QueueConsumer(IMessageDispatch dispatch,IClock clock,IReadOnlyDictionary<string,int> maxDelaySeconds)` 仅接收已由绑定入口核验的批次。启动时复制每个源的最大延迟秒数，缺项或小于 5 拒绝启用，未知来源整批拒绝。Ack 与 Retry 必须传入本批的原 QueueItem 对象，快照保留其引用，绝不以相同 Id 重建对象。调用宿主前按 min(86400,该源上限) 复核，越界决定替换为 Retry(5,null)，不得对已经调用的宿主结算再补一次。部署按实际 Queue 名登记 Source，必须符合逻辑名约束，无动态别名。共享入口无法证明整批同一已授权租户时拒绝整批。先快照全部条目并验证来源、宿主 ID（非空、严格 UTF-8 1..512 字节且无 NUL）、唯一性、Attempts≥1；任何元数据错误在首个结算前失败。每条以 `context.Child(default,null)` 建新上下文，DispatchAsync 用 OpenScope 再解析处理器，await 释放后才返回决定。外部直接调用 DispatchAsync 同样要求可信来源及合法元数据。
+- DispatchAsync 在首个 await 和解码前取得完整原帧快照。Delivery 构造器复制该快照，Original 每次返回独立副本，含帧头，禁止 DTO 重编码。codec 只收到另拷的正文切片，隔离用未修改原帧。合法帧最短 24 字节，超上限走 `messaging.limit`，未知 Kind 走 `messaging.unknown_kind`，已知 Kind 未登记版本走 unsupported_version，坏 DTO 走 malformed。codec 仅用 FormatException 表示坏正文，其他异常按处理故障。Reason 按 `[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*` 全串核对，默认登记 messaging.limit、messaging.unknown_kind、messaging.unsupported_version、messaging.malformed。重复、非法码装配失败。应用组合 Inbox 时显式登记 reliability.conflict。未登记码返回 Retry(5,null)，零隔离写。Quarantine 的 Reason 为已登记静态码，Retry 的 Reason 允许 null 或静态码，Ack 必须为 null。DispatchAsync 内部完成隔离，只返回 Ack 或 Retry，消费循环不再隔离。隔离唯一键为可信租户分区内的 (source,receiptId)，原字节不同时拒绝覆盖、Retry(5) 并告警。处理期间发生父取消或截止立即终止，同一条尚未调用宿主结算时由供应商重投；已明确完成的条目维持原决定。
 
 ## 研究对照与限制
 

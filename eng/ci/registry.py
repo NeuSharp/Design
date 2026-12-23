@@ -46,3 +46,16 @@ REGISTRATIONS = (
                   "docs/sqlite/surface/api.tsv", "docs/sqlite/surface/tooling.tsv",
                   "docs/sqlite/surface/manual.tsv", "eng/surface/*.py"), ("surface",)),
 )
+
+
+def routing_contract():
+    """Render the exact route and command contract for isolated CI readers."""
+    rows = ["[paths]"]
+    for entry in REGISTRATIONS:
+        rows.append(", ".join(entry.paths) + " -> " + ", ".join(entry.types))
+    rows.append("[types: checks / affected types]")
+    for name, item in sorted(TYPES.items()):
+        rows.append(name + " -> " + (", ".join(item.checks) or "-") + " / " + (", ".join(item.affects) or "-"))
+    rows.append("[commands]")
+    rows.extend(name + " = " + " ".join(item.command) for name, item in sorted(CHECKS.items()))
+    return "\n".join(rows)

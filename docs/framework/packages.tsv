@@ -49,6 +49,6 @@ ai	AI.Mcp	bridge	AI,Core
 ai	AI.Cloudflare	bridge	AI,Core,Streaming,Cloudflare.Runtime
 ai	AI.Usage	bridge	AI,Core,Usage
 harness	Harness	portable	Core,AI,Streaming
-harness	Harness.Execution	bridge	Harness,Execution,Reliability,Core
+harness	Harness.Execution	bridge	Harness,Execution,Reliability,Core,Streaming,Messaging
 testing	Testing	testing	Core
 serialization	Serialization	portable	-

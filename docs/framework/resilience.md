@@ -32,13 +32,13 @@ public interface IResiliencePipeline {
 }
 ```
 
-`ResiliencePipeline(Options options,IClock clock,IResilienceTimer timer,IJitter jitter)` 按实例注入。装配要求 Attempts 1..16，所有正时长 1..86400000 毫秒，BaseDelayMs≤MaxDelayMs，AttemptMs≤TotalMs；Concurrency 1..1024，PerTenant 1..Concurrency，QueueSize 0..1024，与 QueueWaitMs 同为 0 或同为正，Minimum 1..Window≤4096，FailPercent 1..100。错误报 `resilience.invalid_policy`。禁止把策略名或租户 ID 映射到无界静态字典。ProviderKey 要求经验证的目标按同一非空键抑制重复且去重时长覆盖总预算，能力由装配者绑定，调用方传入 StableKey 缺失、变更或未绑定直接拒绝。无能力时只允许 Never 或无副作用读取。
+公开密封类 `ResiliencePipeline(Options options,IClock clock,IResilienceTimer timer,IJitter jitter) : IResiliencePipeline` 按实例注入。具体类另提供宿主管理方法 `public void StopAccepting()`，不要求业务调用方管理生命周期。装配要求 MaxAttempts 1..16，所有正时长 1..86400000 毫秒，BaseDelayMs≤MaxDelayMs，AttemptMs≤TotalMs；Concurrency 1..1024，PerTenant 1..Concurrency，QueueSize 0..1024，与 QueueWaitMs 同为 0 或同为正，Minimum 1..Window≤4096，FailPercent 1..100。错误报 `resilience.invalid_policy`。禁止把策略名或租户 ID 映射到无界静态字典。ProviderKey 要求经验证的目标按同一非空键抑制重复且去重时长覆盖总预算，能力由装配者绑定，调用方传入 StableKey 缺失、变更或未绑定直接拒绝。无能力时只允许 Never 或无副作用读取。
 
 ### 顺序、取消和结果
 
-1. `ThrowIfStopped` 在入队、获准、每次调用及延迟后运行。以入口时钟取 `min(TotalMs, DeadlineUnixMs - now)`，把本地剩余时间锚定到单调 ElapsedMs，计算前先比较绝对时间，差值与加法按 long 饱和，每次重算取历史最小剩余、单调剩余与当前绝对截止的最小值。向后调整时钟不得增加预算。倒退的单调源报 `resilience.clock_invalid`。无可用计时器或链接能力在进入回调前拒绝。计时器来自宿主异步机制，禁止 Thread.Sleep、阻塞信号量或全局轮询线程。
-2. 顺序固定为总预算 → 有界准入 → 熔断许可 → 重试循环 → 每次预算 → 用户委托。将一次逻辑调用（含退避）作为一个并发槽和一个统计样本，半开探针永远只调用一次。退避期间不释放槽，减少持续故障时新增流量。跨服务组合先选一层所有者，Analyzer 对可见的 RunAsync 内再套多次策略报 `KXRESILIENCE001`，对声明为 Never 却对 Unknown 显式再次调用同一写操作的分支报 `KXRESILIENCE002`。纯可重试委托直接注入，无反射代理。
-3. 每次通过 `timer.Arm(min(AttemptMs,remaining))` 及 `context.Link(timerToken,absoluteDeadline)` 传入子上下文，计时器只负责取消。始终等待本次回调真正结束，逆序释放 Link 和计时器后才可能再次进入。不承诺硬中断忽略取消的 I/O。超时后迟到的已确认结果保留 Confirmed 与原值，记录超时，不再重试。未确认的超时返回 `resilience.timeout`、Unknown。父取消优先于超时，抛带父 token 的 OperationCanceledException；已确认写入必须在供应商适配层独立记录，取消不能证明未写。没有证据的外部调用按 Unknown 核对。用户抛出的未分类异常保持原异常，不自动重试。
+1. `ThrowIfStopped` 在入队、获准、每次调用及延迟后运行。每次逻辑调用保存最早单调截止 D，入口初始化为 `sat(m0 + TotalMs)`。每次成对采样 `(m=timer.ElapsedMs,u=clock.UtcNowUnixMs)`，若有父截止 p，先比较 p 与 u，令 `a = p <= u ? 0 : sat(p-u)`，更新 `D=min(D,sat(m+a))`。无父截止跳过更新。所有队列授权、证明复核、Arm、回调结算与退避决策都按 `remaining = D <= m ? 0 : sat(D-m)` 计算，sat 为 long 饱和运算。UTC 回拨不可放宽已收紧的 D。倒退的单调源报 `resilience.clock_invalid`。无可用计时器或链接能力在进入回调前拒绝。计时器来自宿主异步机制，禁止 Thread.Sleep、阻塞信号量或全局轮询线程。
+2. 顺序固定为总预算及重放证明 → 停收与熔断短路 → 同步取得准入槽和熔断许可 → 重试循环 → 每次预算 → 用户委托。将一次逻辑调用（含退避）作为一个并发槽和一个统计样本，半开探针永远只调用一次。退避期间不释放槽，减少持续故障时新增流量。跨服务组合先选一层所有者，Analyzer 对可见的 RunAsync 内再套多次策略报 `KXRESILIENCE001`，对声明为 Never 却对 Unknown 显式再次调用同一写操作的分支报 `KXRESILIENCE002`。纯可重试委托直接注入，无反射代理。
+3. 每次取 `span=min(AttemptMs,remaining)`，仅在 span>0 时通过 `timer.Arm(span)` 及 `context.Link(timerToken,sat(u+span))` 传入子上下文，计时器只负责取消。始终等待本次回调真正结束，逆序释放 Link 和计时器后才可能再次进入。不承诺硬中断忽略取消的 I/O。超时后迟到的已确认结果保留 Confirmed 与原值，记录超时，不再重试。未确认的超时返回 `resilience.timeout`、Unknown。父取消优先于超时，抛带父 token 的 OperationCanceledException；已确认写入必须在供应商适配层独立记录，取消不能证明未写。没有证据的外部调用按 Unknown 核对。用户抛出的未分类异常保持原异常，不自动重试。
 4. 成功要求 Error=null 且 Confirmed。确认的终态错误不重试。其余仅当 Error.Retryable=true、未到尝试上限、未取消且符合下表时再试。失败 Attempt 不得携带有所有权的 Value，适配器先释放失败响应。RetryAfterMs 负数报 `resilience.invalid_result`。
 
 | 安全类别 | NotSubmitted | Unknown |
@@ -47,13 +47,17 @@ public interface IResiliencePipeline {
 | ReadOnly | 允许 | 允许 |
 | ProviderKey | 允许 | 保持原键并验证剩余去重窗口后允许 |
 
-第 i 次失败（从 1 计）取 `cap=min(MaxDelayMs,BaseDelayMs×2^(i-1))`，采用饱和乘法。取 `max(jitter.Next(cap+1),RetryAfterMs??0)`，不缩短供应商等待指示。超出 MaxDelayMs 或不小于剩余预算直接交回最后结果；零延迟不调计时器。重试前重新检查同一稳定键。无流式重放，一旦交出流即把释放权交给消费者，本模块只包装建立连接阶段；禁止在已输出第一帧后重新调用。
+第 i 次失败（从 1 计）取 `cap=min(MaxDelayMs,BaseDelayMs×2^(i-1))`，采用饱和乘法。取 `max(jitter.Next(cap+1),RetryAfterMs??0)`，不缩短供应商等待指示。超出 MaxDelayMs 或不小于剩余预算直接交回最后结果；零延迟不调计时器。重试前重新检查同一稳定键。流只包装建连，不重放已交付流。invoke 的子上下文和计时器仅供建连。返回 Confirmed 前，适配器须结算所有依赖子令牌的操作并解除注册。消费者以原父上下文独立控制后续读取和截止，先清理流，再释放其作用域和父租约。无法脱离建连子令牌的流交宿主在此管道之外管理整个生命周期。未交付的流由适配层在退出前释放。
 
 ### 准入与熔断
 
 实例内短同步区只保护计数、队列和状态，不跨 await、不在锁内执行委托或唤醒回调。空租户共享匿名桶。按租户 FIFO、多租户按首次进入顺序循环，每次释放从下一个有资格桶取一项，不越过同租户队首。满载且无等待位返回 `resilience.busy`，排队超时返回 `resilience.queue_timeout`，均为 NotSubmitted，不计样本。撤销、超时和授权竞争对同一等待项只允许一次状态转换，取消已获槽项仍必须归还。空桶立即删除，桶数最多 Concurrency+QueueSize。此限流只保护本实例。
 
-Closed 保留最近 Window 个完成样本，成功记 0，暂时故障、超时、未分类上游异常记 1。无关的调用方错误、主动取消、准入拒绝不采样。样本数达到 Minimum 且 `100*failed >= FailPercent*sampled` 时切 Open，记录单调时间及递增代数，拒绝排队剩余与新入调用 `resilience.open`。达到 OpenMs 后由第一个调用转 HalfOpen 并获得唯一探针，其他调用立即拒绝。探针成功清空窗口转 Closed，失败转 Open 重新计时；探针取消或不采样则释放资格保持 HalfOpen。每次切换增代，旧代完成仅归还槽，不再更改窗口。释放顺序为记录结果、退还探针和槽、出队、锁外唤醒。Inspect 返回一致只读副本。
+Closed 保留最近 Window 个完成样本，成功记 0，暂时故障、超时、未分类上游异常记 1。无关的调用方错误、主动取消、准入拒绝不采样。样本数达到 Minimum 且 `100*failed >= FailPercent*sampled` 时切 Open，记录单调时间及递增代数，拒绝排队剩余与新入调用 `resilience.open`。在同一准入锁内，未到期 Open 或已有探针的 HalfOpen 在检查并发槽和队列之前一律返回 retryable 的 resilience.open、NotSubmitted，不排队、不采样。Open 到期或 HalfOpen 空闲时，仅在取得可用槽时原子授予唯一探针，Open 同步转 HalfOpen。若旧代仍占满槽或租户额度，本次立即 busy，不占探针也不排队。探针成功清空窗口转 Closed，失败转 Open 重新计时；探针取消或不采样则释放资格保持 HalfOpen。每次切换增代，旧代完成仅归还槽，不再更改窗口。释放顺序为记录结果、退还探针和槽、出队、锁外唤醒。Inspect 返回一致只读副本。
+
+### 在线替换
+
+宿主校验新实例后停止向旧实例路由，调用旧实例的幂等 StopAccepting。该方法在准入锁内永久关闭新准入，摘除尚在等待的项，清空等待桶。抢先取得槽的调用按原预算运行至结算，不能取消已提交操作。出队、取消、超时与停收按同一等待项的首次终态转换判胜。锁外撤销等待计时和注册，唤醒被摘除者，统一返回 resilience.busy、Retryable=true、NotSubmitted，既不计样本也不转移到新队列。后到旧实例的有效请求在判熔断前返回同一拒绝。StopAccepting 不阻塞等待活跃调用，宿主须等待所有旧 RunAsync（含被拒等待者）结算再释放依赖。进程崩溃时没有清队回调，重启只重建实例，未决写另由持久层核对。
 
 ## 状态的持久化边界
 
@@ -65,7 +69,7 @@ Snapshot 只供当前实例观察。禁止序列化许可、等待者、取消�
 
 - 计次从 1 开始。未知枚举、无 Error 却未 Confirmed、失败带非默认 Value、成功带 RetryAfterMs 均报 `resilience.invalid_result`，不启动下一次。非法 jitter 值报 `resilience.invalid_jitter`。重试时任何一次 Unknown 持续有效，此后某一次 NotSubmitted 不能抵消它。仅同一操作已 Confirmed 才清除不确定性，否则返回最后错误与 Unknown，异常退出由持久调用方保留未决记录。
 - 入队到期取 QueueWaitMs 与总剩余较小者，等时先父取消、再总限、再队列限、最后发槽。总限在首发前耗尽返回 timeout 和 NotSubmitted，重试等待中耗尽则交回已累积结果。busy、queue_timeout、open 和 timeout 的 Error.Retryable=true，重试资格仍须另判。其余配置或协议错误抛 KxException，不采样。回调 OCE 只有父取消或子计时器实际到期才归因，否则保留原异常。
-- 每次逻辑调用只以最终结果计样。迟到 Confirmed 仍返回原值，但本次记超时失败。及时成功记成功，Retryable 故障或未分类异常记失败，及时非 Retryable 业务拒绝不采样。Open 拒绝在队列和并发额度判定前短路，不入等待队列。半开无样本时探针位释放，代数不变，下一调用仍可成为唯一探针。
+- 每次逻辑调用只以最终结果计样。迟到 Confirmed 仍返回原值，但本次记超时失败。及时成功记成功，Retryable 故障或未分类异常记失败，及时非 Retryable 业务拒绝不采样。未到期 Open 与已有探针的 HalfOpen 在队列和并发额度判定前短路，不入等待队列。半开无样本时探针位释放，代数不变，下一调用仍可成为唯一探针。
 
 ## 研究对照
 
