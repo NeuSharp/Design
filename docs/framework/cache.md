@@ -15,6 +15,17 @@ public interface ICacheCodec<T> where T : notnull {
     byte[] Encode(T value);
     T Decode(byte[] bytes);
 }
+public interface ICacheEvictionSink {
+    void Record(string code);
+}
+public static class CacheWire {
+    public static string Key<T>(CacheKey<T> key, string typeId, KxContext context) where T : notnull;
+    public static byte[] Encode<T>(T value, ICacheCodec<T> codec) where T : notnull;
+    public static byte[] Frame(ReadOnlyMemory<byte> payload, long now, int ttlSeconds,
+        CacheConsistency consistency);
+    public static CacheRead<T> Decode<T>(ReadOnlyMemory<byte> frame, ICacheCodec<T> codec,
+        long now, CacheConsistency consistency) where T : notnull;
+}
 public interface ICache<T> where T : notnull {
     CacheConsistency Consistency { get; }
     Task<CacheRead<T>> GetAsync(CacheKey<T> key, KxContext context);
@@ -53,7 +64,7 @@ public sealed record Filter(string? Locale, string Name, bool Live, int Limit);
 public sealed partial record class Counter(long n);
 ```
 
-消费者直接引用 Kx.Core、Kx.Cache、Kx.Serialization，并以编译期 analyzer 引用 Kx.Generators（PrivateAssets=all），启用 Cache 与 Serialization。按 [Serialization](serialization.md) 的 `KxJsonAttribute(string typeId, int version)` 标记顶层 public sealed partial record class。公开的 `Kx.Serialization.IJsonCodec<T>` 只有 `string TypeId { get; }`、`int Version { get; }`、`byte[] Encode(T value)`、`T Decode(ReadOnlyMemory<byte> utf8)`。生成的 `public static IJsonCodec<Counter> JsonCodec { get; }` 只读共享。适配器与以下调用仅在独立消费者编译。
+JsonConsumer 直接引用 Kx.Core、Kx.Cache、Kx.Cache.Memory、Kx.Serialization，并以编译期 analyzer 引用 Kx.Generators（PrivateAssets=all），启用 Cache 与 Serialization。按 [Serialization](serialization.md) 的 `KxJsonAttribute(string typeId, int version)` 标记顶层 public sealed partial record class。公开的 `Kx.Serialization.IJsonCodec<T>` 只有 `string TypeId { get; }`、`int Version { get; }`、`byte[] Encode(T value)`、`T Decode(ReadOnlyMemory<byte> utf8)`。生成的 `public static IJsonCodec<Counter> JsonCodec { get; }` 只读共享。适配器与以下调用仅在独立消费者编译。
 
 ```csharp
 internal sealed class CounterCodec : ICacheCodec<Counter> {
@@ -170,8 +181,9 @@ internal static partial class App {
 
 1. Cache 新增两个 public sealed 方法特性，单次、不可继承。`CacheableAttribute(string region, int ttlSeconds)` 的 Region、TtlSeconds 只读，命名属性 `int Schema` 默认 1，`CacheScope Scope` 默认 Subject。`CacheEvictAttribute(string region)` 只读 Region。同一根内一个 Region 对应一个查询声明，零到多个失效方法引用它，复用同一请求类型、键函数、值类型、Schema、Scope 和缓存槽。查询限非空 Task<R>，失效限 Task，唯一输入须有 CacheId，另带末位 KxContext。声明者保证键覆盖所有变化来源，固定输入缺有效版本证明则禁用此声明。
 2. 只对同编译中 [UseService] 选中的 KxProxy 生效。无选中根、跨版键、孤立失效、同名多读、两特性同标、与同方法显式 KxUse(Cache,…) 争用、非法返回和 TTL 等报 KXBOOT005，定位冲突标记。CacheId 自身仍报 KXCACHE001/002。Boot 读原始符号，Aop 单元 Requires 对应 CacheId 单元；接口、DTO 与代理必须在同一编译。类型按完整元数据名参与代理构造器排序。
-3. 仅显式安装 `Kx.Cache.Memory` 并在当前应用程序集声明 `[assembly: Kx.Cache.UseMemoryCache]` 后才提供缺省工厂。按 Region 作 Key 注入唯一单例 `ICacheCodec<R>` 和无键 IClock，生成单例 MemoryCache<R>，默认 256 项、1048576 字节。显式同键 `ICache<R>` 可替换此槽，登记方负责核对 codec、版本、Scope 与一致性，KV 必须显式选择并限定调用级，最小 TTL 为 60。缺 codec 且无替代报 KXDI001，同层冲突 KXDI002；启动期或请求级工厂在首次使用前再次校验声明与实际提供者，不能匹配即拒绝，业务调用为零。
-4. 在代理内生成 internal sealed `Cache_Read(ICache<Counter> cache)`、`Cache_Retire(ICache<Counter> cache)`，分别实现 `IKxAsyncAdvice<PriceKey,Counter>` 和 `IKxAsyncAdvice<PriceKey,KxUnit>`，均为 Cache 阶段 Order=0。调用 PriceKeyCacheId.Create 一次。同一实例加载接口使用 GetOrLoadAsync，loader 只调用本次 next。普通端口按 Get、Found 判断、一次 next、成功后 Put 排序。默认传播读故障，明确需要上文有限回源时改用手写策略。失效先固定旧键，等 next 正常完成才调用 RemoveAsync；提交后失效失败只按固定错误类别报告，保留写结果，不重放。一次失败、取消及过期均按前述状态机结算。
+3. 仅显式安装 `Kx.Cache.Memory` 并在当前应用程序集声明 `[assembly: Kx.Cache.UseMemoryCache]` 后才提供缺省工厂。按 Region 作 Key 注入唯一单例 `ICacheCodec<R>` 和无键 IClock，生成单例 MemoryCache<R>，默认 256 项、1048576 字节。显式同键 `ICache<R>` 可替换此槽，登记方负责核对 codec、版本、Scope 与一致性，KV 必须显式选择并限定调用级，最小 TTL 为 60。按 profile 过滤后，(ICache<R>,Region) 为独占槽。显式候选超过一份即报 KXDI002，普通标量的 Primary 不参与消歧。仅在需要默认工厂时才检查同键 codec，缺失报 KXDI001，多份同样报 KXDI002；启动期或请求级工厂在首次使用前再次校验声明与实际提供者，不能匹配即拒绝，业务调用为零。
+4. 在代理内生成 internal sealed `Cache_Read(ICache<Counter> cache)`、`Cache_Retire(ICache<Counter> cache, ICacheEvictionSink sink)`，分别实现 `IKxAsyncAdvice<PriceKey,Counter>` 和 `IKxAsyncAdvice<PriceKey,KxUnit>`，均为 Cache 阶段 Order=0。调用 PriceKeyCacheId.Create 一次。同一实例加载接口使用 GetOrLoadAsync，loader 只调用本次 next。普通端口按 Get、Found 判断、一次 next、成功后 Put 排序。默认传播读故障，明确需要上文有限回源时改用手写策略。失效先固定旧键，等 next 正常完成才调用 RemoveAsync 一次。仅捕获删除阶段故障，提交后保留 next 的结果，不重放、不回滚。业务失败时删除和报告均为零。
+   - 仅含 CacheEvict 的根需要无键单例 ICacheEvictionSink。用户用 `[KxBind("evictions", typeof(ICacheEvictionSink), typeof(EvictionCounter), KxLife.Singleton)]` 提供，零份时由 Core/Composition 生成空实现，多份在 Primary 选择前报 KXDI002。删除成功不报告。失败时只同步调用一次 Record，已知码 cache.unknown、cache.provider、cache.scope、cache.key、cache.codec、core.deadline_exceeded 按常量逐一映射，取消映射 cache.cancelled，其他一律 cache.provider。丢确认后又取消仍报 cache.unknown。禁止传原文、未知码、键、Exception 或 context。接收器只计数或有界入队，抛错即丢弃，不重试、不改变提交结果。
 5. 方法特性仅描述已具备读写语义的业务接口，不判定提交状态。返回值中携带失败分支或需要跨事务提交钩子的操作，去掉便捷特性并使用手写 KxUse 或直接 ICache。需要重试的读取把有 Observation 的上游调用放在查询实现内，按 [Resilience](resilience.md) 先核对终态再返回 R，禁止把失败 Attempt 缓存成业务值。
 
 ## CA12 缓存故障时保留一次受控查询
@@ -190,7 +202,10 @@ return reply.Value;
 
 ## CA13 · 按后端安装，默认值只能由应用激活
 
-应用需要手写读穿或自定义缓存时只取 `Kx.Cache`。主包导出 `public static class CacheWire`，成员均 public static，`Key<T>(CacheKey<T> key, string typeId, KxContext context) → string`、`Encode<T>(T value, ICacheCodec<T> codec, long now, int ttlSeconds, CacheConsistency consistency) → byte[]`、`Decode<T>(ReadOnlyMemory<byte> frame, ICacheCodec<T> codec, long now, CacheConsistency consistency) → CacheRead<T>`，均 `where T : notnull`。键、编码、时间窗口和错误按 CA01、CA02、CA08 的共同规则。两个后端固定传各自枚举，未定义枚举在操作前抛 ArgumentOutOfRangeException。Encode 交付新数组，Decode 不保留传入内存且向 codec 交副本。codec 的 TypeId 必须在构造时冻结，后续有变化立即报 cache.codec。不得在两个后端复制格式代码、给程序集开友元访问或跨包调用内部成员。
+应用只需 Kx.Cache 即可按公开签名使用 CacheWire。Key 和 Decode 按 CA01、CA02、CA08 执行。Decode 不保留帧内存，向 codec 交付私有副本。后端固定传各自一致性枚举，操作开始前拒绝未知枚举，Frame 和 Decode 对未知枚举抛 ArgumentOutOfRangeException。TypeId 在后端构造时冻结，每次调用 codec 前后核对，改变即 cache.codec。禁止两个实现自行编写帧格式或靠友元调用内部方法。
+
+1. Put、加载者在进入写路径前验证键、作用域、TTL 范围与停止条件。CacheWire.Encode 只编码一次，拒绝空引用或失败为 cache.codec，载荷超过 65516 字节为 cache.limit，交付独立私有副本。内存后端检查键与完整帧预算。加载者用载荷的另一份副本试读，失败为 cache.corrupt，不写入。
+2. 编码、预算、必要的试读和停止复核均结束后，才读 `clock.UtcNowUnixMs` 传给 `CacheWire.Frame(payload, now, ttlSeconds, consistency)`。Frame 只复核一致性、TTL、大小与 checked 到期值，复制载荷并交付完整新数组，不调用 codec。随后按前述发布权与停止条件提交，锁内无用户代码。丢失发布权时不写。KV 的 expirationTtlSeconds 用同一 TTL，逻辑命中窗以帧内时间为准。
 
 `Kx.Cache.Memory` 独占 LRU、加载合并、容量预算、失效时序与 `[AttributeUsage(AttributeTargets.Assembly, AllowMultiple=false)] public sealed class UseMemoryCacheAttribute : Attribute`。应用未声明该特性时，即使某个依赖带入 Memory，也不能生成默认实例。显式同键实现优先，零候选报 KXDI001，多候选报 KXDI002，禁用按安装顺序选择。`Kx.Cloudflare.Cache` 只负责 KV 输入输出和平台故障，作独立参数传入，不带 Memory。保留 CA11 业务方法签名和 CA12 故障语义。
 

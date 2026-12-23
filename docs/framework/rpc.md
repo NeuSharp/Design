@@ -31,7 +31,9 @@ var order = await orders.FindAsync(new OrderKey(7), context);
 await orders.SubmitAsync(order, context);
 ```
 
-生成客户端可在 App 的 `[KxProvide("ordersClient",KxLife.Scoped)]` 静态工厂中返回 IOrderService，通过构造器注入。契约库的 internal 访问表与验证器由库自己的 public 方法转发，禁止跨程序集直调。服务端在独立的 App 上声明 `[KxBind("orderService",typeof(IOrderService),typeof(OrderService),KxLife.Scoped)]` 和 `[KxExport("OrderService",typeof(IOrderService))]`，由应用实现 OrderService。以 `new Shop.KxGenerated.IOrderServiceHttpServer(host.Root,App.OrderServiceSlot,host.Clock,validate).Routes()` 加入现有路由，Hub 同理调用 Methods()。validate 按 operation 选择唯一验证器，当所有验证器在同编译可见且无需请求级检查时，ServerEmitter 增发省略末参的三参构造重载，内部按 ValidateObject 声明生成静态分支并登记 Requires，外部契约绑定显式委托。无规则也发显式空分支，未知操作拒绝。自定义 validate 完整替换，不再经 Aop 重复验证。两端在准入后通过 [HttpCall.OpenScope](http.md) 或 [HubCall.OpenScope](signalr.md) 取本次 scope 工厂，未提供时使用 root.OpenScope。取消、失败、关流均先等待资源释放。
+生成客户端可在 App 的 `[KxProvide("ordersClient",KxLife.Scoped)]` 静态工厂中返回 IOrderService，通过构造器注入。声明库按 SEC10 生成公开 IOrderServiceAccessRules.Export()，内部验证器用声明库公开 IValidator 门面在消费根按 Operation 绑定。服务端在独立的 App 上声明 `[KxBind("orderService",typeof(IOrderService),typeof(OrderService),KxLife.Scoped)]` 和 `[KxExport("OrderService",typeof(IOrderService))]`。HTTP 调 `App.CreateIOrderServiceHttpServer(host,App.OrderServiceSlot).Routes()`，Hub 调 `App.CreateIOrderServiceSignalRServer(host,App.OrderServiceSlot).Methods()`。两个入口分别选择 RpcGenerate。
+
+选择 Boot 且服务接口已绑定并导出时，根 Core/Composition 为选中的非 ClientOnly 绑定发 `internal static Shop.KxGenerated.IOrderServiceHttpServer CreateIOrderServiceHttpServer(KxApplicationHost host,KxSlot<IOrderService> slot)`，Hub 替换 HttpServer 为 SignalRServer。按实际接口名与命名空间展开，冲突报 KXGEN003。根 Requires 相应 server 及所用本编译授权和验证单元。web 切片从接口槽、准入、请求输入、按 Operation 的校验链展开。两工厂直接传 host.Root、slot、host.Clock 和根生成的带 scope 回调 App.ValidateRpc。回调按 [VAL09](validation.md) 的 Operation、业务形参序号 0 和 DTO 生成显式类型分支，无规则也校验类型后跳过，未知或错型抛 InvalidOperationException。每次只取当前 scope 的一条链，失败投影 RpcValidationException。禁止 Aop 重复验证。缺外部验证器报 KXDI001。手装保留显式 validate。仅默认本地对象验证器全部可见且无请求依赖时另发三参构造，直接调用本地验证器。ValidateCall 或需请求级检查只发带 scope 构造。两端在准入后通过 [HttpCall.OpenScope](http.md) 或 [HubCall.OpenScope](signalr.md) 取本次 scope 工厂，未提供时使用 root.OpenScope。取消、失败、关流均先等待资源释放。
 
 ### 仅代理既有 REST 服务
 
@@ -116,6 +118,7 @@ public interface ICatalog
 | DTO 图非法、递归、字段重名、GET 复合字段或非 GET/POST 输入 | KXRPC004 |
 | 缺少目标桥、流程序集、请求的契约不可见或遗漏操作标记 | KXRPC005 |
 | Validation 的 FieldName 与 JsonPropertyName 或缺省线名不一致，或调用入口所需资源绑定与实际 DTO 名称不符 | KXRPC006 |
+| ClientOnly 选择或 HttpPath 语法、位置、绑定不合法 | KXRPC007 |
 
 ### R-Isolation · 按选中接口的返回形状装配
 
@@ -157,7 +160,7 @@ RpcSse.Read 和 RpcHubStreams.Read 按下文的状态与错误契约分别实现
 1. Rpc 特性按完整接口元数据名和绑定类型分别增量处理。按 [Generators](generators.md) 角色 Contract、Codec、HttpClient、HttpServer、SignalRClient、SignalRServer 划分文件，每个角色的所有者均为接口完整元数据名，Codec 文件内类名以接口名作前缀。每个接口生成一份共用、按 operation ordinal 排列的只读 `RpcMethod` 清单及每个 DTO 的封闭 `IRpcJson<T>`。默认按绑定生成 `<Interface>HttpClient`、`<Interface>HttpServer`、`<Interface>SignalRClient`、`<Interface>SignalRServer`，位于接口命名空间下 `.KxGenerated`，类型均 internal sealed，方法 public。两绑定同时启用不能重复发射共用代码。生成和编译诊断不得读取其他生成器的输出。手写调用者可直接构造 RpcMethod、实现 IRpcJson、装配 HttpRoute 或 HubMethod。
 2. DTO 使用公开 sealed record class，单个公开构造器与同名可读 init 属性一一对应。闭合支持 string、bool、int、long、decimal、double、对应可空类型、嵌套 DTO、一维数组，不允许 object、反射多态或用户转换器。顶层 T 可为上述非空标量、数组或 DTO。字段名默认保持原名，显式重命名只接受 JsonPropertyName，配合 Validation 时须有相同 FieldName。名称为 1..48 个有效 UTF-16 单元，无控制字符。不依赖受运行时选项影响的命名规则。
 3. 直接生成 Utf8JsonReader 属性分支、构造器调用和 Utf8JsonWriter 代码，不反射，不依赖另一轮 JsonSerializable 扫描。每个属性单次取值，按线名 ordinal 输出。跨语言使用十进制字符串表示 Int64 与 decimal，long 最短有符号十进制，decimal 非指数、无多余尾零、小数点固定为点，零统一为 "0"。读取必须能无损转回并按同规则重写得到原串。int 用 JSON 整数，double 仅接受有限数。保持 null 与缺失语义，所有声明属性必须出现，可空属性允许显式 null。缺字段、重名、尾随字符、非法 UTF-8、孤立代理项、注释、溢出、非法标量形状一律拒绝 `rpc.payload`，未知附加字段在校验深度与重名后跳过，除非 GET 查询。默认最大深度 16、数组 1024、字符串 65536 UTF-16 单元，字节总量受更小的传输上限约束。整数测试比较精确文本与类型，不经 double。
-4. 生成服务器构造参数为 `KxRoot root, KxSlot<TService> slot, IClock clock, Func<string,object,KxContext,Task> validate`。此重载限无请求依赖。HTTP 与 Hub 另发末参为 `Func<string,object,KxScope,KxContext,Task> validate` 的重载，按 [VAL09](validation.md) 有请求级检查时只发此构造器。绑定后传固定 operation、DTO 引用、当前 scope 与 scope.Context，组合根按 operation 静态转型、从该 scope 取得链，禁止动态解析类型。无校验操作也须有显式空分支，未知操作拒绝。失败抛 validation.invalid 或 validation.unavailable，结构化错误通过调用级输出适配器提供，禁止静态共享。HTTP server 暴露 `HttpRoute[] Routes()`，SignalR server 暴露 `HubMethod[] Methods()`。传输入口先授权，生成层开 scope、绑定和验证、调用 scope.Get(slot)。验证时未触发服务构造。对流保持 scope 到最后一次 DisposeAsync。Aop 已有同名入口绑定时只执行一次。HTTP 通过 RpcSse 把原始序列和关闭 scope 的回调交给 SseWriter。Hub 由生成 handler 调用 RpcHubStreams.WriteAsync，后者枚举一次 Guard 并逐项 await YieldAsync，清理成功后才正常返回给 HubSession。显式保存首个调用、写入或取消错误，依次等待枚举器（含内部链接）、scope 关闭，再由入口释放调用 lease。每步均须尝试，有主错时清理错误单独诊断；仅清理失败时不得报告成功，已提交的输出遵守传输边界。
+4. 生成服务器构造参数为 `KxRoot root, KxSlot<TService> slot, IClock clock, Func<string,object,KxContext,Task> validate`。此重载限无请求依赖。HTTP 与 Hub 另发末参为 `Func<string,object,KxScope,KxContext,Task> validate` 的重载，按 [VAL09](validation.md) 有请求级检查或 ValidateCall 时只发此构造器。绑定后传固定 operation、DTO 引用、当前 scope 与 scope.Context，组合根按 operation 静态转型、从该 scope 取得链，禁止动态解析类型。无校验操作也须有显式空分支，未知操作拒绝。失败抛 validation.invalid 或 validation.unavailable，结构化错误通过调用级输出适配器提供，禁止静态共享。HTTP server 暴露 `HttpRoute[] Routes()`，SignalR server 暴露 `HubMethod[] Methods()`。传输入口先授权，生成层开 scope、绑定和验证、调用 scope.Get(slot)。验证时未触发服务构造。对流保持 scope 到最后一次 DisposeAsync。Aop 已有同名入口绑定时只执行一次。HTTP 通过 RpcSse 把原始序列和关闭 scope 的回调交给 SseWriter。Hub 由生成 handler 调用 RpcHubStreams.WriteAsync，后者枚举一次 Guard 并逐项 await YieldAsync，清理成功后才正常返回给 HubSession。显式保存首个调用、写入或取消错误，依次等待枚举器（含内部链接）、scope 关闭，再由入口释放调用 lease。每步均须尝试，有主错时清理错误单独诊断；仅清理失败时不得报告成功，已提交的输出遵守传输边界。
 5. 服务器资源权限若依赖 DTO 字段，先检查大小和语法，用同一生成读取器提取规范 ID。HttpAdmission 在请求内接收可重读的有界字节副本，HubAdmission 接收 HubCall；最终方法复核资源和执行 DTO 一致性。跨租户入口禁止使用客户端提供的上下文或 TraceId 代替身份校验。重启订阅建立新入口，取消订阅不取消持久任务。
 
 ## 客户端与桥接
@@ -179,12 +182,25 @@ DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其�
 * 生成的静态 `<Interface>Contract` 除 `IReadOnlyList<RpcMethod> Methods` 还提供 `string OpenApiJson()` 和 `string TypeScript()`，只在消费程序集显式请求 HTTP 绑定时发射后两项。OpenAPI 3.1.0 固定 operationId、参数、body、媒体类型、上述响应与 JSON Schema，Int64/decimal 使用 string，流使用 text/event-stream 并提供事件值 schema 扩展 x-kx-event。TS 生成 DTO 类型与 fetch 方法签名，Hub 客户端使用官方 SDK。生成器只添加 C# 源，文档消费程序调用这两个方法导出 UTF-8 LF 文件，不在编译期间写任意文件。
 * 更名、改类型、增加必需字段、改变权限与动词、修改返回形状均需提升 major。新旧客户端在迁移期分别引用旧路径与旧 Hub target，双方都通过后才停旧入口。不修改 Core 来承载协议细节。
 
+**HTTP 错误读取的桥签名。** 仅在 Kx.Rpc.Http 公开下列类型，Errors 列表无项时返回空集合。签名按闭合参数、返回类型与可见性校验，缺失时 KXRPC005。
+
+```csharp
+public sealed record RpcProblem(string Code, IReadOnlyList<RpcValidationIssue> Errors);
+public static class RpcHttpProblem
+{
+    public static Task<RpcProblem> ReadAsync(RpcResponse response, IClock clock,
+        KxContext context);
+}
+```
+
+解析器只借 Body，按 16384 字节硬限读取一次，恰满须探测 EOF。每次读取前后检查停止，取消和截止原样传播。只认 application/problem+json（可附 UTF-8 charset），外层必需字段为数值整数 status 和字符串 code，按本页失败配对归一化（404 特例转 rpc.unknown）。非法响应统一返回 rpc.remote 与空表。errors 仅允许 400 validation.invalid，桥校验下述条目语法并交出独立只读副本。生成的 HttpClient 按 DTO 形状区分非法索引或越过标量（rpc.remote）与合法未知成员（保留原码、不通知），两个客户端重载共用一次解析。只有生成客户端 finally 释放响应体。
+
 ### R-Product 在订单表单中定位远程字段错误
 
 浏览器保存失败时需要精确标记 Note 输入框，不能依赖远端异常文字。保留所有服务接口和双参数调用。对 HTTP 的非流式方法，生成的具体 HttpClient 另发同名三参重载。前两个参数、返回值与原方法相同，末参为必需的 `Action<IReadOnlyList<RpcValidationIssue>> onInvalid`。示例为 `await client.SubmitAsync(order,context,issues => form.Show(issues))`。这里的 client 是 IOrderServiceHttpClient 的实例。原接口方法与重载共用一次请求实现，不改 Operation、OpenAPI 或 SignalR 方法表。明确传 null 在派发前抛 ArgumentNullException。回调只保存在本次调用中，禁止在共享 channel 或客户端实例中写入最后一次错误。
 
 1. HTTP 失败只读一次受限 problem，按原有 status/code 白名单分类。只有 400、application/problem+json、status=400、code=validation.invalid 且 errors 合法非空才通知。外层必需字段缺失或错配、超限、非法 JSON 或任意对象解码后重名一律 rpc.remote，不通知。缺 errors 合法，此时仍报 validation.invalid。未知合法顶层扩展完整消费并丢弃，禁止转交 title、detail、原值或 traceId。
-2. errors 若存在必须是 1..32 个仅含字符串 path 和 code 的对象，按 本页的 RPC 校验规则 与 RFC 6901 逐一复核。生成器以请求 DTO 的最终线名检查路径。根允许空，数组索引只收 0 或无前导零的十进制数 1..1023，禁止越过标量继续。句法非法或形状错误整份 rpc.remote。句法正确但路径不属本次声明时整份不通知，仍保留 validation.invalid，不暴露未识别的字段。错误条目按序复制到只读集合，不暗示服务端未截断。
+2. errors 若存在必须是 1..32 个仅含字符串 path 和 code 的对象，按下列规则逐一复核。RpcValidationException 构造和远端解析均要求 code 全串 ASCII `[a-z][a-z0-9_]{0,47}`，换行也不允许。Path 为不超过 2048 个 UTF-16 单元的 RFC 6901 字符串，空根或以 / 开头，~ 只许 ~0、~1，拒绝控制字符和孤立代理项。构造非法抛 ArgumentException，远端非法 rpc.remote、零通知，Rpc 不依赖 Validation。生成器以请求 DTO 的最终线名检查路径。根允许空，数组索引只收 0 或无前导零的十进制数 1..1023，禁止越过标量继续。句法非法或形状错误整份 rpc.remote。句法正确但路径不属本次声明时整份不通知，仍保留 validation.invalid，不暴露未识别的字段。错误条目按序复制到只读集合，不暗示服务端未截断。
 3. 完成解码并在 finally 释放 Body 后复查停止。未停止则同步通知一次，再抛原 validation.invalid。释放失败仅记受控诊断并保留已确定的失败，回调异常只记受控诊断，不能改写失败、再通知或重发。并发提交互相隔离。Hub 错误 Completion 只能给错误码，不能合成字段列表。
 
 ## 参考与取舍 · 2026-12-23
@@ -216,7 +232,7 @@ HTTP 普通成功正文上限 1048576 UTF-8 字节，problem 上限 16384，SSE 
 **资源和校验。** 示例为 `[RpcOperation("find","GET", ResourceMember="Id")]`。值是顶层**线名**，只允许不可空类型 string、int、long，数值转规范十进制文本。无绑定返回 null。生成的两种 server 分别提供 `public static Task<string?> ResourceAsync(string operation,HttpCall call,KxContext context)` 和 `public static string? Resource(string operation,HubCall call)`，组合根据此注册 [Security](security.md) 选择表。读取器先按下文匹配固定路径和方法，或检查 target 与 operation 一致，再从规范查询、一次 JSON 视图或唯一 Hub 实参中抽取。错误形状或重复 ID 为 rpc.payload。只做语法与资源抽取，授权后才构造 DTO，实际执行从相同不可变输入解析，ID 必须与选择器一致。不可空性、字段名或类型不符报 KXRPC006。
 
 * 生成及手写清单都在 RpcMethod.ResourceMember 写入最终线名，无绑定为 null，保留五参数构造。发布分两步。第一步由组合根按 Operation 配对唯一的 RpcMethod 和规则，要求 `rule.ResourceRequired == (method.ResourceMember != null)`。规则缺失、歧义或该条件不成立时抛 InvalidOperationException，不进入第二步。
-* 第二步核对实际分发表。组合根对同一闭合业务方法只登记一条规则，资源描述符由声明方静态导出，固定 Operation、最终线名和规范化规则。HTTP 的 ResourceAsync 与 Hub 的 Resource 是这份描述符的两个读端，各自只绑定本传输。Security 按选中的绑定逐一核对方法、Operation、描述符引用及读端归属。遗漏、重复、错绑或换成同值的另一描述符均抛 ArgumentException。无资源时描述符与读端均不登记。全程禁止试调读端或工厂。任一步失败都不发布候选路由或 target，更新时保留原版。
+* 第二步核对实际分发表。根在声明方 IOrderServiceAccessRules.Export() 中按方法取唯一的 AccessDeclaration，Method 为程序集简单名、斜线及 Roslyn 原方法 GetDocumentationCommentId()。expected 由选定声明和绑定独立投影。两种 server 各提供实例方法 `internal (string Method, Delegate? Reader) Describe(HttpRoute route)` 或 `internal (string Method, Delegate? Reader) Describe(HubMethod method)`，只认本实例构建的分发项，核对引用、Operation 和完整绑定形状，未知或错配抛 ArgumentException。建表时由根按实际 HttpRoute 或 HubMethod 引用关联 Describe 返回的原方法常量与实际静态读端，按最终表的 Operation、路径与方法或 target 核对，生成实际的 AccessBinding。http 读端为 `(Func<string,HttpCall,KxContext,Task<string?>>)IOrderServiceHttpServer.ResourceAsync`，hub 为 `(Func<string,HubCall,string?>)IOrderServiceSignalRServer.Resource`，无资源用 null。AccessManifest.Check 通过才发布冻结表，准入直接使用已核对的 Reader。组合根对同一闭合业务方法只登记一条规则，资源描述符由声明方静态导出，固定 Operation、最终线名和规范化规则。HTTP 的 ResourceAsync 与 Hub 的 Resource 是这份描述符的两个读端，各自只绑定本传输。Security 按选中的绑定逐一核对方法、Operation、描述符引用及读端归属。遗漏、重复、错绑或换成同值的另一描述符均抛 ArgumentException。无资源时描述符与读端均不登记。全程禁止试调读端或工厂。任一步失败都不发布候选路由或 target，更新时保留原版。
 * HTTP 资源读取与执行绑定共用同一判定。先核对已选路由、路径与 operation，方法相同或**选中 GET Unary 且实际为 HEAD** 才接受。后者沿用 GET 的查询、准入和表示元信息，保留 HttpInput.Method=HEAD，由 Router 抑制全部正文（含 problem）。显式 HEAD 优先，POST 无此回退。
 
 `Kx.Rpc` 增加 `public sealed record RpcValidationIssue(string Path,string Code)` 和 `public sealed class RpcValidationException : Exception`，构造 `RpcValidationException(IReadOnlyList<RpcValidationIssue> errors,bool truncated)`，同名首字母大写只读属性，按 [Validation](validation.md) 复核路径与规则码并复制 1..32 项，truncated 为真要求 32 项，非法输入抛 ArgumentException。validate 回调投影后抛此异常，HTTP server 按原序映射为 HttpValidationException，Hub server 仅将 validation.invalid 交给 Completion。无共享状态，其他故障不得伪装成字段错误。

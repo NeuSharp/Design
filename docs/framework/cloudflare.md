@@ -36,11 +36,18 @@ internal static partial class App
 }
 ```
 
-代码省略 using。模板提供 `internal static class WorkerEntry`，其 `static Task<long?> SizeAsync(KxApplicationHost host,RequestResources resources,string orderId,KxContext verified)` 在已认证且允许读该订单后执行以下调用。订单号只收 ASCII 字母、数字、下划线、连字符共 1..64 字符，入口校验一次并把同一值交给准入和调用。返回 null 表示该租户未找到对象，零表示找到了空对象。选用 [HTTP 控制器](http.md) 时直接注入 OrderReceipts，将相同的开域委托交给 DispatchAsync，不能再调用会新开作用域的 WorkerEntry.SizeAsync。
+代码省略 using。App、OrderReceipts、RequestResources 与下列 WorkerEntry 均在 src/Shop/Business/ 的 Kx.Generated 命名空间。Shop 默认编译它们，Shop.Worker 使用 `<Compile Include="../Shop/Business/**/*.cs" Link="Business/%(RecursiveDir)%(Filename)%(Extension)" />`，不引用 Shop 或复制生成物。两个编译均直接引用 Kx.Core、Boot、Providers、Providers.Cloudflare、Cloudflare.Runtime 和私有 Generators，Shop.Worker 另含 SharpFlare.Sdk/0.2.1 和 Cloudflare.Runtime.SharpFlare。两个项目分别生成 App，Worker.cs 直接调用本程序集 internal 入口，不依赖切片友元。订单号只收 ASCII 字母、数字、下划线、连字符共 1..64 字符，入口校验一次并把同一值交给准入和调用。返回 null 表示该租户未找到对象，零表示找到了空对象。选用 [HTTP 控制器](http.md) 时直接注入 OrderReceipts，将相同的开域委托交给 DispatchAsync，不能再调用会新开作用域的 WorkerEntry.SizeAsync。
 
 ```csharp
-await using var scope = host.OpenScope(verified, App.RequestSlot, resources);
-return await App.Receipts(scope).SizeAsync(orderId);
+internal static class WorkerEntry
+{
+    internal static async Task<long?> SizeAsync(KxApplicationHost host,
+        RequestResources resources, string orderId, KxContext verified)
+    {
+        await using var scope = host.OpenScope(verified, App.RequestSlot, resources);
+        return await App.Receipts(scope).SizeAsync(orderId);
+    }
+}
 ```
 
 ### 从绑定名到业务对象
@@ -50,6 +57,32 @@ return await App.Receipts(scope).SizeAsync(orderId);
 3. 事件持有人调用 `bindings.R2(bucket)`。按部署目录为每个批准的租户建立 `new R2Store(port,tenantId,prefix,clock)`，作为 `(tenantId,"receipts")` 对应值交给 `ProviderMap<IObjectStore>`。创建 RequestResources 不触发远程 I/O。认证失败不建业务 scope。授权成功后，以 verified 打开唯一 scope 并按身份解析。测试事件只在专用切片里注入内存端口。若还选用 [Data](data.md)，把 DataRequest 和配置快照作为同一不可释放记录的额外成员，物理数据库句柄仍由事件持有人管理。相同对象的跨事件复用在第一次访问前拒绝。
 4. 普通调用退出先关业务 scope。流式调用持续到枚举器、流、写出及待定任务全部结算。依次清理未移交的预开资源、RuntimeBindings 和事件自有 SDK 对象。宿主借入的 env 与 storage 不销毁。主错优先，清理失败单列。不同事件不可共享工厂闭包、请求体、分页游标或活动写入。队列消费按批次借用 Delivery，每项独立准入和开域，逐项 Ack 或 Retry。alarm 与 socket 事件分别重建资源，不从内存延续权限。
 5. 默认模板只启用 fetch 对应的查询。所选能力不齐拒绝发布，运行时丢失绑定按 cloudflare.unsupported / NotSubmitted 处理，旧代访问报 cloudflare.expired。跨槽或明确拒绝的操作报 cloudflare.denied，未提供该操作或资格已失效报 cloudflare.unsupported。不因宿主不可达而启用测试替身。需要其他实现时在新部署显式替换资源映射和操作表，保留原业务构造器和切片断言。
+
+### 让 web 订单服务读取本次事件的配置
+
+在独立 web 扩展中保留 CF16 的业务源和启动方式，两个编译追加 Http 与 Configuration 及业务选用的 Security、Validation 和 RPC 包，宿主另装 Cloudflare.Http、Cloudflare.Configuration。为此次部署静态登记 env 槽的 env.variable 和请求正文槽的 body.read，允许变量仅 KX__SHOP__LIMIT。在 Business 中定义 `[ConfigRoot("shop")] public sealed record ShopSettings([SettingKey("limit")] int Limit);`。把 RequestResources 扩展为 `(IProviderMap<IObjectStore> Stores, ConfigSnapshot<ShopSettings> Settings)`，在 App 追加下列工厂，不对这个根使用 UseSettings 或单例预热。
+
+```csharp
+[KxProvide("requestSettings", KxLife.Scoped)]
+internal static ConfigSnapshot<ShopSettings> Settings(RequestResources request)
+    => request.Settings;
+```
+
+每次 fetch 先在匿名上下文准备。revision 来自本次已批准的部署，baseline 不含环境层，check 为批准的同一同步检查器。配置失败时不准入，未移交的请求体由宿主关闭。成功后只传不可变快照，不把 env、Store 或 Source 注入根。
+
+```csharp
+var input = new ConfigInput(revision, [new Setting("shop.limit","2")], [], []);
+var sources = WorkerSources.Create(bindings.Environment(env), input,
+    ["KX__SHOP__LIMIT"], [], host.Clock);
+var store = new ConfigStore<ShopSettings>(sources.Config, new ShopSettingsBinder(),
+    host.Clock, check);
+var settings = await store.RefreshAsync(anonymous);
+var resources = new RequestResources(stores, settings);
+await CfHttpBridge.DispatchAsync(router, method, target, headers, body, output, anonymous,
+    ctx => host.OpenScope(ctx, App.RequestSlot, resources), errorWriteContext);
+```
+
+Router 完成准入后才开一次 scope，Settings、验证器与业务共用该次快照。绑定只被本次事件借用到响应和全部回调结算。切换版本按 [CFG10](configuration.md) 发布更高 Revision，回退也须新 Revision。
 
 ### 可替换的实现
 
@@ -75,7 +108,23 @@ var size = await WorkerEntry.SizeAsync(host, new RequestResources(stores), "o1",
 
 实现包 `sealed class RuntimeBindings : IAsyncDisposable` 的构造函数接收 `(string invocationId, IReadOnlyList<string> variables, IReadOnlyList<string> secrets, IReadOnlyList<string> models, IReadOnlyList<string> gateways, IReadOnlyList<(object Binding, string Slot)> bindings, IRuntimePolicy policy)`。invocationId 由宿主入口分配，须在当前 Worker 实例内唯一。前四份清单只含允许的名称，逐项复制并拒绝空名、重复项以及变量与秘密交集。每次 fetch、queue、alarm、socket 事件各新建一个实例，所有响应流关闭且待定调用结束后释放。所有绑定均借用，入口在 RuntimeBindings.DisposeAsync 完成之后再释放原生对象。
 
-宿主适配包增加 `public enum BindingDecision { Unsupported, Denied, Granted }` 与 `public interface IRuntimePolicy { BindingDecision Check(string slot, string operation, int version); }`。模板在 Worker 入口用本次部署已审核的只读操作表构造局部 policy，捕获目标、清单代号和已选择的槽，只有实时资格可单向撤回。六参数构造器保留给空清单探针，等价于全部 Unsupported，禁止根据 SDK 对象推断权限。七参数的 policy 不可为 null。业务代码和可移植接口都不接触此类型。
+宿主适配包的策略契约如下。
+
+```csharp
+public enum BindingDecision { Unsupported, Denied, Granted }
+public interface IRuntimePolicy
+{
+    string? CurrentInvocationId { get; }
+    BindingDecision Check(string slot, string operation, int version);
+    BindingDecision CheckWorkflow(string slot, string binding, string operation, int version);
+}
+```
+
+CurrentInvocationId 只读宿主当前正在执行的调用，不能回传包装的所有者。事件调度器在每次入口及异步续体恢复前按原调用标记进入，退出时在 finally 恢复前一标记，禁止以最后一次 fetch、租户或共享可变静态值代替。N 不假定 AsyncLocal 可用。并发实现必须能随调度恢复标记，否则按事件隔离实例，不能证明隔离时拒绝启用。七参构造、工厂、派发、读取派生句柄和消费者主动终止前先将当前值与 invocationId 按 Ordinal 比较，空、读取失败、不同或已关闭报 cloudflare.expired / NotSubmitted，Supports 为 false，不动原调用的状态。内部结算和最终清理由所有者调度，不能因另一事件在运行而丢失。六参空清单探针无可用包装，直接 unsupported。
+
+CheckWorkflow 按部署中审核的 (Env 槽、Workflow 精确名、操作、版本) 查询。工厂先以 operation 为 `"workflow.bind"`、版本 1 调用，仅作名称与类型校验，不新增可派发能力。未登记、错类别或大小写不符返回 Denied。工厂固定名称，后续每次按真实 workflow.* 操作同时核对 Check 和 CheckWorkflow，均 Granted 方可使用。未开放桥或撤回资格仍按 Unsupported，异常与未知值同 Check。
+
+模板在 Worker 入口用本次部署已审核的只读操作表构造局部 policy，捕获目标、清单代号和已选择的槽，只有实时资格可单向撤回。六参数构造器保留给空清单探针，等价于全部 Unsupported，禁止根据 SDK 对象推断权限。七参数的 policy 不可为 null。业务代码和可移植接口都不接触此类型。
 
 每次派发前，先在登记表查精确槽与调用代，再用该槽、下表固定操作、版本 1 同步调用 Check，不访问网络。未列入清单、版本或资产不符、资格撤回、未知返回值和检查器异常按 Unsupported 处理。显式越权为 Denied。两者分别抛 cloudflare.unsupported、cloudflare.denied，观察均为 NotSubmitted。只有 Granted 可继续入参校验和派发。派生操作逐项核对必要能力，查询 Supports 时任一缺失仅返回 false。已派发调用的结算、取消和清理不因资格失效被跳过。新授权只对下一次创建的 RuntimeBindings 生效，旧包装不能获得更大权限。
 
@@ -190,7 +239,7 @@ public sealed class CfPortException(string code, Submission submission) : Except
 
 **对象端口。** 上述声明只在 Runtime 定义，云模块实现桥，[Providers](providers.md) 消费。Supports 按 Ordinal 精确识别 `range`、`section`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，其他值为 false，查询不派发。创建另需 ICfR2Create 和 put、abort_before_commit。Head/Get 的 null 只表示缺失，条件不符返回 CfRead(全长元数据,null)，命中交出调用方独占释放的非空 body。仅在同一次 Get 已排除缺失与条件失败并确证请求区间与对象无交集时抛 `CfPortException("cloudflare.range", Submission.NotSubmitted)`。不得 HEAD 探测或解析错误文本，桥不能区分时关闭 range。尾部可截短，Size 始终是全长。List 只在 Truncated 为真时给出非空原生 Cursor。
 
-BeginAsync 的 ifMatch=null 为无条件，非空要求 etagMatches，BeginCreateAsync 要求同一次 put 的 If-None-Match: *。上传交给调用方串行写入并释放。每次写入非空且至多 65536 字节，累计不能超过声明长度。首个非尾片启动 put 并等待写入背压，**保留恰好达到声明长度的整片副本**，仅在 Complete 时送尾、关闭并等待该 put。单片与零长度的 put 也推迟至 Complete。长度不符拒绝完成。Open 退出用 Abort 丢尾、中止并等待已有 put，Dispose 兜底且不重复中止。成功返回对象元数据。
+GetAsync 和 BeginAsync 的 ifMatch=null 为无条件，非空严格采用 CF17 的无引号标签语法，星号、空串等非法值在派发前报 cloudflare.invalid / NotSubmitted，通过后原样传 etagMatches，BeginCreateAsync 要求同一次 put 的 If-None-Match: *。上传交给调用方串行写入并释放。每次写入非空且至多 65536 字节，累计不能超过声明长度。首个非尾片启动 put 并等待写入背压，**保留恰好达到声明长度的整片副本**，仅在 Complete 时送尾、关闭并等待该 put。单片与零长度的 put 也推迟至 Complete。长度不符拒绝完成。Open 退出用 Abort 丢尾、中止并等待已有 put，Dispose 兜底且不重复中止。成功返回对象元数据。
 
 **失败通道。** 运行时错误码固定为 `cloudflare.unsupported`、`cloudflare.invalid`、`cloudflare.expired`、`cloudflare.overlap`、`cloudflare.denied`、`cloudflare.malformed`、`cloudflare.transport`、`cloudflare.precondition_failed`、`cloudflare.range`、`cloudflare.rate_limited`。按缺能力、参数错误、租约过期、重叠、权限、返回结构、传输、已确认的 R2 写入条件拒绝、范围无交集、已确认的 AI 限流分类。调用前取消抛原 token 的 OperationCanceledException。写入已发出则等待真实 settlement。明确拒绝且确认未执行归 NotSubmitted，成功响应归 Accepted，失联或不明归 SubmittedUnknown。返回 Submission 的 API 对已发送且结论不明直接返回该值，其他方法抛 CfPortException。未获得成功响应不能宣称操作完成。数据库仍使用六态 [CloudflareObservation](../sqlite/runtime/cloudflare.md#failure-evidence)。
 
@@ -219,7 +268,7 @@ public interface ICfR2Section : ICfR2
 }
 ```
 
-* RuntimeBindings.R2 仍返回 ICfR2。`Supports("section")` 为真要求目标实现 ICfR2Section，槽已通过 `r2.get`、`r2.conditional_read` 和 `r2.section` 三项资格。依现有顺序校验租约和权限。expected 为同一槽刚取得的受信元数据，Key 含完整前缀，Size、offset、length 是精确 JS 安全整数，`0 <= offset < Size` 且 `1 <= length <= Size - offset`。仅接受不含引号的原始 ETag，1..256 个可见 ASCII 字符，禁空格、双引号、星号与反斜线。参数越界报 cloudflare.invalid，NotSubmitted，不进入 SDK。
+* RuntimeBindings.R2 仍返回 ICfR2。`Supports("section")` 为真要求目标实现 ICfR2Section，槽已通过 `r2.get`、`r2.conditional_read`、`r2.section` 和同槽 `body.read` 四项资格。依现有顺序校验租约和权限。expected 为同一槽刚取得的受信元数据，Key 含完整前缀，Size、offset、length 是精确 JS 安全整数，`0 <= offset < Size` 且 `1 <= length <= Size - offset`。仅接受不含引号的原始 ETag，1..256 个可见 ASCII 字符，禁空格、双引号、星号与反斜线。参数越界报 cloudflare.invalid，NotSubmitted，不进入 SDK。
 * 在同一个 [R2 get](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/) 中同时传 `{onlyIf:{etagMatches:expected.ETag},range:{offset,length}}`。SDK 不暴露原始选项或响应区间时由宿主薄桥在本次调用内完成。缺对象返回 null。已返回元数据且无 body 表示条件不成立，须核准键和有效元数据、确认标签已变，否则报 cloudflare.malformed。命中先逐项比对原始键、全长、标签和响应区间的 offset、length，再交给消费者唯一的 body。即使字节数正确也不能接受起点错误。错位、缺区间、缺元数据、同标签不同大小一律先关 body 再报 cloudflare.malformed。
 * 通用 `range` 依然要求能分辨任意合法请求的不相交结果。`section` 只接版本内的有效区间，两项不相互推导。未能取得结构化状态的已发异常按 cloudflare.transport / SubmittedUnknown 处理。禁止按文案将异常映射成越界、标签变化或缺失，禁止补 Head、改成整件下载或重发。资格失效只关闭依赖该操作的入口，基础回执元数据查询照常工作。
 
@@ -229,10 +278,12 @@ public interface ICfR2Section : ICfR2
 
 | 平面 | operation 命名和入口 | 必须独立证明的边界 |
 |---|---|---|
-| runtime | `env.variable`、`env.secret`、`kv.get/put/delete`、`service.fetch`、`body.read` | 斜线分隔同组不同方法，如 kv.get 与 kv.put。只读 KV 不产生写权限。body 的读和释放归同一资格 |
+| runtime | `env.variable`、`env.secret`、`kv.get/put/delete`、`service.fetch`、`body.read` | 斜线分隔同组不同方法，如 kv.get 与 kv.put。只读 KV 不产生写权限。body.read 控制读取，不阻断清理 |
 | runtime | `queue.send/send_batch/deliver/ack/retry`、`cron.tick`、`alarm.get/set/delete`、`workflow.start/status/terminate/event` | 投递和消费分别验收。整批发送是一项 Submission，不能拆成逐条提交证据。消费入口必须同时具备 deliver、ack、retry |
 | runtime | `socket.send/close/save/load`、`ai.run/gateway/query` | 休眠另需 save 与 load 及真实唤醒证据。Gateway 同时需要 run 与 gateway。query 只证明 Vectorize |
 | runtime | `r2.head/get/put/delete/list`，外加上述对象端口每个 Supports 键前缀 `r2.` | `r2.create_only` 另需 ICfR2Create、put 和 abort_before_commit。条件读、条件写和仅创建逐项独立。数据库沿用原能力矩阵 |
+
+生成入口清单时，对 r2.get（含区间及条件读取）、service.fetch、ai.run、ai.query 分别追加**父槽** body.read，独立请求流则使用其自身登记槽。预检校验全部声明，发起父操作前再验，因而缺项不会先取得未授权的正文。Supports 中依赖读取的 range、conditional_read、section 也受同槽约束。派生正文每次读重验原操作和 body.read。中途撤权拒绝后续读，已取得资源仍应关闭一次。只取 Head 或仅写入不要求正文权限。
 
 入口先校验调用代和取消，再以可信上下文选取已授权资源槽，检查操作、精确版本、实际资产与当前环境的资格，最后验证入参。替身只能由测试组合根显式注入。真实环境首次资格试验只在单独的受控测试部署中直连被测操作，不给业务入口预先开放权限。缺资格、版本、桥或绑定在派发前报 cloudflare.unsupported，权限或别名越界为 cloudflare.denied。运行时用 CfPortException 和 NotSubmitted，不重试。仅在所有必要操作合格时注册组合入口。资格下降即停止新调用，已提交操作独立收尾。
 

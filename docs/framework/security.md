@@ -16,6 +16,13 @@ public enum Decision { Deny = 0, Permit = 1, Abstain = 2 }
 public enum Match { All = 0, Any = 1 }
 public sealed record AccessRule(string Operation, bool Public, bool TenantRequired,
     bool ResourceRequired, Match Match, IReadOnlyList<string> Permissions);
+public enum ResourceKind { String, Int32, Int64 }
+public sealed record AccessResource(string Member, ResourceKind Kind);
+public sealed record AccessDeclaration(string Method, AccessRule Rule, AccessResource? Resource);
+public sealed record AccessBinding(AccessDeclaration Declaration, string Transport, Delegate? Reader);
+public static class AccessManifest {
+    public static void Check(IReadOnlyList<AccessBinding> expected, IReadOnlyList<AccessBinding> actual);
+}
 public interface IIdentityVerifier {
     Task<VerifiedIdentity?> VerifyAsync(CredentialRef credential, KxContext context);
 }
@@ -27,6 +34,10 @@ public interface ISecurityGate {
     Task<KxContext> EnterAsync(AccessRequest request, KxContext context);
 }
 ```
+
+- 声明库 A 的 Security/AccessRules 单元在声明命名空间一次生成 `public static class <Type>AccessRules`（非公开根用 internal），保留 `public static IReadOnlyList<AccessRule> Create()`，同单元发 `public static IReadOnlyList<AccessDeclaration> Export()`。按 Operation 的 Ordinal 顺序各保留一份只读表，Create 是 Export 的规则投影。Method 取声明程序集简单名、斜线和 Roslyn 原方法 GetDocumentationCommentId()，例如 `Shop.Contracts/M:Shop.IDocuments.Read(Shop.DocumentQuery,Kx.Core.KxContext)`，使用编译期常量，无法唯一识别报 KXSECURITY001。每个有资源的操作持有唯一不可变 AccessResource，Member 为最终线名，字符串保持原文，整数按对应位宽严格转换并输出 invariant 十进制。RPC 即使仅在 RpcOperation 给出 ResourceMember，也据此生成。无资源为 null。若保留无 ResourceMember 的手选资源声明，改发 `Export(IReadOnlyDictionary<string,AccessResource> resources)`，仅为手选 Operation 一一补全，缺失、多余或无效项报 ArgumentException，调用方一次冻结并在整个候选清单复用。Create 保持无参。
+- 宿主 B 按编译时选中的每个方法、绑定及协议指定的静态读端，从 A.Export 取唯一条目生成 expected，一端一项。实际建路由或 target 时将原方法常量、实际 Operation 对应的规则、实际资源对象和实际读端随分发项一并登记，冻结后按真实表遍历得到 actual。禁止从其中一张表复制另一张。绑定键为 (Method,Transport)，Transport 取固定标识 `http`、`hub`，其他手装绑定按入口显式登记唯一技术 ID，均 Ordinal。Reader 是绑定的**实际单播静态委托**，有资源时不可空，要求相同委托类型且 Delegate.Equals，不能另包 lambda 或试调。无资源时 Resource 和 Reader 均为 null。
+- Check 对两表独立拒绝空项、重复键、同一方法多条不一致规则、跨方法复用 Operation、非法规则与资源形状。再比键集合、逐字段规则（权限逐项有序）、同一操作所有读端的 Resource 引用相等及各端 Reader 相等。即使两个 AccessResource 的记录值相等也须用 ReferenceEquals。失败抛 ArgumentException，不调用候选工厂或读端。核对后只发布被核对的不可变表。RPC 在此之前先执行本页的规则配对检查。Security 只处理这些公开记录和委托，不引用传输包。
 
 - 公开密封 `SecurityGate(IReadOnlyList<AccessRule> rules, IIdentityVerifier verifier, IPermissionEvaluator evaluator, IClock clock) : ISecurityGate`。按 ordinal 复制静态清单成只读索引。无隐式兜底、角色前缀、动态脚本或字符串通配。查找复杂度均摊 O(1)，每次最多调用一次 verifier 和 16 次 evaluator，串行短路，不缓存调用结果。
 - `CredentialRef` 使用对象引用相等，ToString 恒为 `[redacted]`，不携带原文或身份字段。每次入口由调用方的请求级 verifier 生成新对象，**仅在该 verifier 持有的当前调用映射中**与宿主提供的凭据或受控会话关联。用完在 finally 删除关联并释放宿主资源。新建空引用、跨请求引用及反序列化对象均无法命中。禁止序列化引用、完整 AccessRequest 或 VerifiedIdentity。不得把映射、身份、I/O 句柄、令牌装入 singleton、缓存键、DO 附件或任务状态。
@@ -54,7 +65,7 @@ public sealed class CredentialBinding : IIdentityVerifier, IAsyncDisposable {
 
 在可远程访问的接口方法或静态 HTTP 入口方法上标注二选一的 public sealed 特性。`PublicAccessAttribute(string operation)` 仅有只读 Operation。`RequireAccessAttribute(string operation, params string[] permissions)` 有只读 Operation 和 Permissions，另有可命名赋值的 `bool TenantRequired`、`bool ResourceRequired`（均默认 false）与 `Match Match`（默认 All）。操作由静态分发表确定，资源由该分发表指定的已解码参数提取，租户来自可信路由期望值或显式请求。ResourceRequired 的绑定来自声明方同名的静态资源选择表，逐 Operation 登记一份不可变资源描述符。它指定唯一资源字段及规范化规则，由各入口的静态读取器从规范路由、Hub 参数或任务引用中取得同一 ID。在启动时拒绝缺失的手写绑定。RPC 若从 DTO 取资源，必须用 [RpcOperation.ResourceMember](rpc.md) 明确同一成员，授权与执行使用同一字段描述符，字段名不符按 KXRPC006 拒绝。ResourceRequired 场景的 evaluator 必须按**最终实际资源**与已验证租户的关联判定，授权和后续操作共用同一规范资源 ID，不能再用请求体替换。
 
-组合根需要静态策略清单时，以无参的 `Kx.Security.AccessSurfaceAttribute` 标记顶层非泛型接口或静态入口类，标记为 public sealed，不继承、不重复。该类型的所有公开普通方法均为入口。Kx.Generators 的 Security 特性按此显式声明在声明方命名空间生成 `internal static <DeclaringType>AccessRules.Create()` 返回 `IReadOnlyList<AccessRule>`，角色 AccessRules。组合根合并并校验所有已公开入口。没有采用特性时手写索引和入口清单执行相同检查。Operation 是区分大小写的稳定技术 ID，匹配 `[A-Za-z][A-Za-z0-9_.-]{0,127}`，permission 按同一规则，列表内不重复。公开入口要求 Permissions 为空、Match=All 且两个 Required 均为 false。受保护入口要求 1..16 个 permission，Match 指定为 All 或 Any。
+组合根需要静态策略清单时，以无参的 `Kx.Security.AccessSurfaceAttribute` 标记顶层非泛型接口或静态入口类，标记为 public sealed，不继承、不重复。该类型的所有公开普通方法均为入口。Kx.Generators 的 Security 特性在声明方命名空间按公开契约生成 `<DeclaringType>AccessRules` 的 Create 和 Export，角色 AccessRules。组合根合并并校验所有已公开入口。没有采用特性时手写索引和入口清单执行相同检查。Operation 是区分大小写的稳定技术 ID，匹配 `[A-Za-z][A-Za-z0-9_.-]{0,127}`，permission 按同一规则，列表内不重复。公开入口要求 Permissions 为空、Match=All 且两个 Required 均为 false。受保护入口要求 1..16 个 permission，Match 指定为 All 或 Any。
 
 | 编译期错误 | 触发 | 手工装配 |
 | --- | --- | --- |
@@ -63,7 +74,7 @@ public sealed class CredentialBinding : IIdentityVerifier, IAsyncDisposable {
 | KXSECURITY003 | 无效 Match、公开入口带保护参数、声明类型形状错误 | 启动前拒绝 |
 | KXSECURITY004 | 线契约出现内置禁传类型或 SecuritySensitive 标记 | 静态契约测试失败，禁止打包 |
 
-生成器只检查本次编译的显式声明，独立库没有宿主分发表也能生成。跨程序集由声明方提供静态导出函数，在库内调用生成的 Create，并以相同的方法描述符导出对应规则。组合根在首次启动与每次发布前将手写或导出的声明与实际分发表按闭合入口方法（含所属程序集、类型和参数签名）、Operation、资源选择器逐项双向比对。同一业务方法暴露多个传输时只登记一条规则。按声明的每种绑定分别核对入口及读取器归属，资源描述符须与声明方导出的是同一引用，无资源时双方均须为空。不同绑定的读取器签名可以不同。RPC 先按 [RPC 装配规则](rpc.md#组合根接线与真实客户端) 核对规则与资源成员的形状，该步失败抛 InvalidOperationException，停止装配。其后 Security 对实际分发表的比对发现缺项、重复、错绑均抛 ArgumentException，不调用候选工厂，首次启动不开放入口，更新失败保留原版。不得执行宿主工厂来推测编译期输入。
+生成器只检查本次编译的显式声明，独立库没有宿主分发表也能生成。跨程序集从已编译 A 读取公开 Export 签名，缺失报 KXGEN002；手写声明提供同形静态表。组合根在首次启动与每次发布前将手写或导出的声明与实际分发表按闭合入口方法（含所属程序集、类型和参数签名）、Operation、资源选择器逐项双向比对。同一业务方法暴露多个传输时只登记一条规则。按声明的每种绑定分别核对入口及读取器归属，资源描述符须与声明方导出的是同一引用，无资源时双方均须为空。不同绑定的读取器签名可以不同。RPC 先按 [RPC 装配规则](rpc.md#组合根接线与真实客户端) 核对规则与资源成员的形状，该步失败抛 InvalidOperationException，停止装配。其后 Security 对实际分发表的比对发现缺项、重复、错绑均抛 ArgumentException，不调用候选工厂，首次启动不开放入口，更新失败保留原版。不得执行宿主工厂来推测编译期输入。
 
 ## 执行状态与失败语义
 
@@ -77,7 +88,7 @@ public sealed class CredentialBinding : IIdentityVerifier, IAsyncDisposable {
 ## 策略更新与决策生效点
 
 1. 组合根以单调正 long 版本发布一份只读入口清单，包含路由到 Operation、资源描述符和各绑定的读取器、深复制的规则及各权限名数组、身份适配器工厂、权限服务工厂。无匹配项或同一 Operation 对应不同资源描述符即在发布前失败。版本只存在于部署和进程控制面，不进入 KxContext、请求载荷或五字段日志。每次入场读取整份清单引用，先用该版本提取一次资源，再用同一版本求值。禁止在同一链混用两代策略。发布新版本只原子替换整个引用，旧版本不可原地修改。回滚同样递增版本。
-2. 最后一次 evaluator 返回时，以及释放凭据后调用处理器之前，都复查父停止条件、身份到期和清单引用。清单检查由组合根包裹末次权限回调及入场结果完成，Gate 本身只见该次借用的规则副本。授权后若只掌握已收紧的截止，先检查父停止，再检查子截止，子截止单独到达即身份已过期。版本变化即以 security.unavailable 终止本次调用，不自动重放。跨进程即时撤权必须由当前权限服务及提交端共同保证。写入以同一规范 Resource、已验证主体和租户复查当前授权及资源版本，使用同一次条件写入，条件失败不写。无法满足此语义的敏感写入口不注册。长流项、排队任务、工具及嵌套业务按新的清单重新入场；同时保持既有身份一致性及较早截止，不复用历史 Gate 结果。
+2. 最后一次 evaluator 返回时复查父停止条件、身份到期和清单引用。Gate 已退出且有主错时锁定原异常，等待释放期间的新取消、到期、切版或释放故障均不能替换它。仅 Gate 成功才在释放后依次复查父取消、父截止、身份到期、清单引用，再处理单独的释放失败；任一失败均不开 scope。清单检查由组合根包裹末次权限回调及入场结果完成，Gate 本身只见该次借用的规则副本。授权后若只掌握已收紧的截止，先检查父停止，再检查子截止，子截止单独到达即身份已过期。版本变化即以 security.unavailable 终止本次调用，不自动重放。跨进程即时撤权必须由当前权限服务及提交端共同保证。写入以同一规范 Resource、已验证主体和租户复查当前授权及资源版本，使用同一次条件写入，条件失败不写。无法满足此语义的敏感写入口不注册。长流项、排队任务、工具及嵌套业务按新的清单重新入场；同时保持既有身份一致性及较早截止，不复用历史 Gate 结果。
 3. 请求结构错误与授权失败分开。缺 Operation、未注册项或有孤立代理项的资源归 forbidden。provider 抛错也先检查原父取消、父截止和已知身份到期，再判 unavailable，不能通过伪造的取消异常取消其他上下文。错误 Message 固定为对应完整 Code。已过验证的操作到期仍按 Core 的执行中截止处理。已提交的结果不因清单更换改判失败，后续操作重新入场。
 
 **受保护续接。** 组合根先查父停止条件和当前清单，按可信目录中该流或任务的既有受保护关联判断续接，不能只按连接是否已认证判断。续接若在入场前已经改为 Public，直接以 security.forbidden 终止，Gate 与 verifier 均不调用，旧流关闭，恢复步骤由控制面条件更新为 Paused。禁止以匿名身份续跑。仍受保护时须按新规则重查当前关联、主体、租户和权限。全新公开调用照常匿名。入场过程中才发生的版本变化仍归 security.unavailable。
@@ -94,7 +105,7 @@ namespace Kx.Security;
 public sealed class SecuritySensitiveAttribute : Attribute { }
 ```
 
-请求、响应与恢复载体命中禁传表或显式标记都拒绝生成。KXSECURITY004 检查显式安全入口能到达的线 DTO 图，检查构造器参数和公共实例属性，递归进入数组、可空底层类型及已闭合的泛型实参。以类型符号和所属程序集判等，访问集合防循环，定位到首次引入受禁类型的声明。入口末尾按值传入、未标记的基础设施 KxContext 不参与线 DTO 检查。仅对 [HTTP](http.md) 和 [Hub](signalr.md) 控制器，再豁免由传输从已准入上下文注入的唯一、按值、无标记末参 System.Threading.CancellationToken。两种末参互斥。DTO 成员、普通契约参数、返回值、上传元素和恢复载体中的令牌仍禁传。RPC 保持末参 KxContext。手写 codec 必须逐项列出输出字段并执行相同的负样本，禁用将整个上下文转成 object 的兜底序列化。安全事件投影只允许固定五个字段 `code`、`operation`、`outcome`、`traceId` 和 `elapsedMs`，其中 outcome 固定为 `permit`、`deny`、`unavailable`、`cancelled` 之一，code 为已登记的错误码或成功时的空串。未知 operation 记录固定值 `unknown`，不回显请求值。耗时使用非负 int 毫秒，超过上限饱和。日志记录与授权来源严格隔离。
+请求、响应与恢复载体命中禁传表或显式标记都拒绝生成。同一驱动内，同一声明节点已由 Security 报 KXSECURITY004 时，Serialization 和 RPC 在该节点的重复类型错误由驱动抑制，受影响单元仍无效。其他节点和独立错误照报。KXSECURITY004 检查显式安全入口能到达的线 DTO 图，检查构造器参数和公共实例属性，递归进入数组、可空底层类型及已闭合的泛型实参。以类型符号和所属程序集判等，访问集合防循环，定位到首次引入受禁类型的声明。入口末尾按值传入、未标记的基础设施 KxContext 不参与线 DTO 检查。仅对 [HTTP](http.md) 和 [Hub](signalr.md) 控制器，再豁免由传输从已准入上下文注入的唯一、按值、无标记末参 System.Threading.CancellationToken。两种末参互斥。DTO 成员、普通契约参数、返回值、上传元素和恢复载体中的令牌仍禁传。RPC 保持末参 KxContext。手写 codec 必须逐项列出输出字段并执行相同的负样本，禁用将整个上下文转成 object 的兜底序列化。安全事件投影只允许固定五个字段 `code`、`operation`、`outcome`、`traceId` 和 `elapsedMs`，其中 outcome 固定为 `permit`、`deny`、`unavailable`、`cancelled` 之一，code 为已登记的错误码或成功时的空串。未知 operation 记录固定值 `unknown`，不回显请求值。耗时使用非负 int 毫秒，超过上限饱和。日志记录与授权来源严格隔离。
 
 组合根在短租约结算并确定入场结果后仅投影一次事件。成功为 permit 与空串，拒绝为 deny 与实际拒绝码。父取消（包括与截止同时命中）保留携带原令牌的 OperationCanceledException，投影 cancelled 与 `security.cancelled`，此码仅供事件登记，不对外抛出。仅父截止则保留 Core 异常，投影 cancelled 与 core.deadline_exceeded。身份服务或清理不可用、入场中切版，以及预算和身份仍有效时提供方自行抛取消异常，均在主错为 security.unavailable 时投影 unavailable 与同码。
 
@@ -108,7 +119,7 @@ public sealed class SecuritySensitiveAttribute : Attribute { }
 
 ## SEC10 从方法声明到一次受控调用
 
-应用引用 Core、Security、Boot 和编译期 Generators。声明受保护接口，手工目标实现 IDocuments。示例的 `DocumentQuery` 为具有只读 string Id 的 sealed record，`Document` 为响应类型。
+声明项目只需 Core、Security 和编译期 Generators。应用根另加 Boot。声明受保护接口，手工目标实现 IDocuments。示例的 `DocumentQuery` 为具有只读 string Id 的 sealed record，`Document` 为响应类型。
 
 ```csharp
 [AccessSurface]
@@ -120,9 +131,9 @@ public interface IDocuments {
 ```
 
 1. RequireAccess 新增可命名的 `string? ResourceMember { get; set; }`，缺省 null 保留既有显式选择表。非空要求 ResourceRequired=true。接口或 Hub 读取唯一 DTO 的顶层线字段，HTTP 控制器读取唯一路由参数线名，只接非空 string、int、long，数字转 invariant 十进制。RPC 原有 ResourceMember 必填场景不变，两处都指定必须相同。冲突报 KXRPC006，其他无法静态绑定的声明报 KXSECURITY001。AccessSurface 也可标在同编译的显式 HttpController、HubController 实例类，仅其入口方法纳入；仍按操作逐个声明 PublicAccess 或 RequireAccess，无类级许可继承。控制器在授权后解析，不实例化来取资源。
-2. Boot 对已导出的 AccessSurface 及选中的传输入口读取原始声明，Requires 指向 Security 单元，复用 `IDocumentsAccessRules.Create()`，按上文双向比对。生成的入口在同一次调用借用宿主身份适配器与权限服务，发布器在装配可远程访问的端点前校验每个受保护入口都具有这两种能力。缺失拒绝启动，不默认使用固定主体。公开方法不要求身份提供者。没有传输的本地调用也须显式通过下述入口；`App.Documents(scope)` 或 `App.DocumentsSlot` 只用于受信分发器已完成入场后的目标解析。禁止将其导出给未受信调用者，直接构造对象及 this 不产生授权。
+2. Boot 读取已导出的 AccessSurface 与选中入口的原始声明，Core/Composition 对直接调用的同编译 Security 单元登记 Requires，复用 `IDocumentsAccessRules.Export()` 和 Create，引用库核对公开签名，按上文双向比对。生成的入口在同一次调用借用宿主身份适配器与权限服务，发布器在装配可远程访问的端点前校验每个受保护入口都具有这两种能力。缺失拒绝启动，不默认使用固定主体。公开方法不要求身份提供者。没有传输的本地调用也须显式通过下述入口；`App.Documents(scope)` 或 `App.DocumentsSlot` 只用于受信分发器已完成入场后的目标解析。禁止将其导出给未受信调用者，直接构造对象及 this 不产生授权。
 3. 为避免每个入口重复编写凭据清理代码，Security 提供 `public sealed class AccessEntry(IReadOnlyList<AccessRule> rules, IPermissionEvaluator evaluator, IClock clock, Func<bool> isCurrent)`，公开 `Task<KxContext> EnterAsync(string operation, string? resource, string? tenant, CredentialBinding? binding, KxContext parent)`。规则复制校验同 Gate，isCurrent 由发布器捕获清单引用，固定不可替换的切片可传 `static () => true`。方法接管本次短租约，构造 AccessRequest，以 binding 或无凭据 verifier 执行一次 SecurityGate，按上文在末次评估、释放后复核版本与到期，所有退出路径等待释放，主错优先。之后立即由分发器检查仍在同版再开 scope。已执行此入口的 HTTP、Hub、RPC 不再叠加 Security advice。同一服务的嵌套受保护操作重新入场。
-4. Boot 为同程序集 AccessSurface 的上述单 DTO 方法在既有 AccessRules 类型内增加 `internal static Task<KxContext> EnterReadAsync(AccessEntry entry, DocumentQuery input, string? tenant, CredentialBinding? binding, KxContext parent)`。方法名取 Enter + 源方法名 + Async，重名按 KXGEN003 处理。静态提取失败也要释放传入租约。只为已有规范输入且声明 ResourceMember 的接口提供此便捷入口，手写路径可直接调用 AccessEntry。跨程序集用声明方公开门面。传输仍须在构造 DTO 前用本协议的资源读取器。调用者只传同一个不可变输入，禁止在两次调用间修改资源。
+4. Security 为声明方 AccessSurface 的上述单 DTO 方法随 Create、Export 一次生成 `internal static Task<KxContext> EnterReadAsync(AccessEntry entry, DocumentQuery input, string? tenant, CredentialBinding? binding, KxContext parent)`。方法名取 Enter + 源方法名 + Async，重名按 KXGEN003 处理。静态提取失败也要释放传入租约。只为已有规范输入且声明 ResourceMember 的接口提供此便捷入口，手写路径可直接调用 AccessEntry。该方法为库内快捷入口，独立库无需 Boot。Boot 只消费该单元，不能给它补成员。跨程序集调用本地快捷入口用声明方公开门面，传输直接取 Export 描述符。传输仍须在构造 DTO 前用本协议的资源读取器。调用者只传同一个不可变输入，禁止在两次调用间修改资源。
 
 ```csharp
 var verified = await IDocumentsAccessRules.EnterReadAsync(

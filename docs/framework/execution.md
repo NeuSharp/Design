@@ -26,9 +26,9 @@ public sealed class Verify {
 - `Job(string definition,int version)` 标具体类，`Step(int ordinal,string stepId)` 标公开或 internal 的非泛型实例方法 `Task<StepResult> Run(StepInput input,KxContext context)`，Schema 默认 1，Compensation 可引用反向步骤。生成按定义名和数值版本排序的 Find、Ordinal 顺序的 StepBinding、私有调用适配器。手写注册同样核验。定时声明归 [Scheduler](scheduler.md)，分块声明归 [Batch](batch.md)。持久组合贡献到同一 JobTable，普通作业不解析可选属性或依赖可选符号。
 - jobs 只合成一份 Scoped JobRuntime，显式存储、准入与时钟优先。缺强读、时间窗、授权或唤醒能力不启用持久任务。构造器末参可换为 `Func<KxContext,KxScope> openScope`，Root 重载转发 root.OpenScope。每次恢复重新授权开域。相同步号或调度 ID 报 KXEXECUTION001，反向环报 002，非法签名报 003。禁止从配置动态加载类型。语义或布局变化须另发版本并保留旧项。
 
-在有 KxApplication 的应用里，Execution 按 [组合输入](generators.md) 交给 App 的是原始声明、无键默认绑定和内部解析请求。由 Core 在 App 的槽工厂内调用 `Kx.Generated.JobTable.Create(…)`，返回 IJobDefinitions。参数按 Job 声明类、步骤类、定时方法所属类、分块组件及补偿类的具体闭合类型合并去重，按完整元数据名 Ordinal 排序，依次为 `Func<KxScope,T> resolve0` 等。没有显式绑定时为这些类型补 Scoped 槽。每个请求都作为内部入口保留对应槽，传入 `static scope => scope.Get(对应槽)`。JobTable 只在已重新授权的步骤域调用这些委托，禁止直接引用 App 私有槽、捕获 resolver、在建表时解析实例。如此可选示例 Health 的 IJobStore 取自步骤域，不与构建定义表形成构造环。Core 直接调用 JobTable 时声明对 Execution/@assembly 的 Requires，JobTable 只引用运行库与用户类型。无 App 时也可以显式传入相同委托。
+在有 KxApplication 的应用里，Execution 按 [组合输入](generators.md) 交给 App 的是原始声明、无键默认绑定和内部解析请求。由 Core 在 App 的槽工厂内调用 `Kx.Generated.JobTable.Create(…)`，返回 IJobDefinitions。参数按 Job 声明类、步骤类、定时方法所属类、分块组件及补偿类的具体闭合类型合并去重，按完整元数据名 Ordinal 排序，依次为 `Func<KxScope,T> resolve0` 等。没有显式绑定时为这些类型补 Scoped 槽。仅当存在 Chunk 时，在全部具体类型之后按固定顺序追加 `Func<KxScope,IAtomicStore> store, Func<KxScope,IClock> clock`，各一次，作为内部解析请求。构造 ChunkStep 时以同一步骤域解析组件、store 和 clock，存储归属必须与运行时同租户同持久资源，无需额外 KxExport。每个请求都作为内部入口保留对应槽，传入 `static scope => scope.Get(对应槽)`。JobTable 只在已重新授权的步骤域调用这些委托，禁止直接引用 App 私有槽、捕获 resolver、在建表时解析实例。如此可选示例 Health 的 IJobStore 取自步骤域，不与构建定义表形成构造环。Core 直接调用 JobTable 时声明对 Execution/@assembly 的 Requires，JobTable 只引用运行库与用户类型。无 App 时也可以显式传入相同委托。
 
-模板显式绑定同分区 IAtomicStore、IRelay、IJobAccess、IResiliencePipeline、IIdSource 和 `Func<KxContext,KxScope>`。后者由 [Boot 请求门面](boot.md) 的 Scoped 工厂取得，本事件持有者以 host 和本分区资源创建，重新核验后为每次调用打开独立域并注入对应门面。JobRuntime 用此委托重载，由生成工厂显式构造。IJobScheduler、IJobWorker、IJobStore 均以 Scoped 工厂返回本域的 JobRuntime。持久调度桥提供 IScheduleControl（含 IScheduleReader），批次桥提供 IBatchProgress。组合模式由 JobTable 生成单个 Scoped JobServices 门面，按已选模块实现相应接口并转发到同一 JobRuntime、同一 ScheduleStore 与同一 ProgressStore。五个原导出仍引用同一个对象，新增 Schedules 与 IScheduleReader 也同一对象，不创建第二个运行器。部署、扫描与中继分别导出 Jobs、Worker、Relay，后两项声明为 `[KxExport("Worker",typeof(IJobWorker))]` 和 `[KxExport("Relay",typeof(IRelay))]`。以下首行仅启用持久调度时存在，三行分别属于三个已授权的事件，事件结束前必须等所有借用者退出。
+模板显式绑定同分区 IAtomicStore、IRelay、IJobAccess、IResiliencePipeline、IIdSource 和 `Func<KxContext,KxScope>`。后者由 [Boot 请求门面](boot.md) 的 Scoped 工厂取得，本事件持有者以 host 和本分区资源创建，重新核验后为每次调用打开独立域并注入对应门面。JobRuntime 用此委托重载，由生成工厂显式构造。IJobScheduler、IJobWorker、IJobStore 均以 Scoped 工厂返回本域的 JobRuntime。持久调度桥提供 IScheduleControl（含 IScheduleReader），批次桥提供 IBatchProgress。组合模式由 JobTable 生成单个 Scoped JobServices 门面，按已选模块实现相应接口并转发到同一 JobRuntime、同一 ScheduleStore 与同一 ProgressStore。Jobs、Worker、IJobStore 和已选的 Schedules、IScheduleReader、Progress 均引用该门面，不创建第二个运行器。Relay 是独立 IRelay，由发送事件另开授权域。部署、扫描与中继分别导出 Jobs、Worker、Relay，后两项声明为 `[KxExport("Worker",typeof(IJobWorker))]` 和 `[KxExport("Relay",typeof(IRelay))]`。以下首行仅启用持久调度时存在，三行分别属于三个已授权的事件，事件结束前必须等所有借用者退出。
 
 ```csharp
 await JobTable.InstallAsync(App.Schedules(install), effectiveUnixMs, install.Context);
@@ -48,6 +48,7 @@ public sealed record StepInput(string JobId, string StepId, int Attempt,
     long Fence, Checkpoint? Prior, byte[] Payload, JobLease? Lease);
 public sealed class JobLease {
     internal JobLease(); // 仅由运行时从已确认的抢占构造
+    public long JobRevision { get; }
     public long UntilUnixMs { get; }
     public void Require(IAtomicWriter writer, long? fromInclusiveUnixMs, KxContext context);
 }
@@ -71,13 +72,16 @@ public interface IJobScheduler {
     Task<JobView> ReconcileAsync(string jobId, string effectKey, KxContext context);
     Task<JobView> SignalAsync(string jobId, string effectKey, byte[] payload, KxContext context);
 }
+public sealed record JobStatus(JobView View,bool CancelPending);
 public interface IJobStore {
+    Task<JobStatus?> ReadStatusAsync(string jobId,KxContext context);
     Task<JobView?> GetAsync(string jobId, KxContext context);
     Task<Checkpoint?> ReadCheckpointAsync(string jobId, KxContext context);
     Task<IReadOnlyList<JobEvent>> ReadEventsAsync(string jobId, long after,
         int limit, KxContext context);
 }
 public interface IJobWorker {
+    Task<long?> NextDueAsync(KxContext context);
     Task<int> TickAsync(int limit, KxContext context);
 }
 public interface IJobAccess {
@@ -100,6 +104,7 @@ public interface IJobAccess {
 public static class JobWire {
     public static byte[] EncodeRequest(JobRequest request);
     public static JobRequest DecodeRequest(ReadOnlyMemory<byte> bytes);
+    public static byte[] EncodeView(JobView view);
     public static JobView DecodeView(ReadOnlyMemory<byte> bytes);
 }
 public sealed record JobPut(RecordKey Key,long ExpectedVersion,byte[] Data,long? DueUnixMs);
@@ -117,7 +122,7 @@ public interface IStagedStep : IJobStep {
 }
 ```
 
-1. JobWire 仅暴露下文类别 01 与 09，严格校验并复制。Tick 在拉取普通候选前只对已绑定的 source 调一次 PollAsync(this,launcher,8,context)。launcher 仅本轮、同分区、同一受权上下文可用，不作为公共服务导出。检查 cursor 只指 execution.schedule、期望版本为正、previous 为受权前任、launch 为本定义的保留实例键。JobRuntime 核对键前缀 `s.<cursor.Key.Id>.`、尾部规范 UTC 数值等于 launch.DueUnixMs，类别 07 内容由桥核验。无法访问前任或身份不符禁止提交。无源时不读周期行，保留 s. 前缀禁外部 Start。
+1. JobWire 仅暴露下文类别 01 与 09，严格校验并复制。EncodeView 与运行时响应共用同一编码，含 01 09 头，JobState 按声明从零递增，Revision 为正、Fence 非负且均不越过 9007199254740991，非法参数抛 ArgumentException。Tick 在拉取普通候选前只对已绑定的 source 调一次 PollAsync(this,launcher,8,context)。launcher 仅本轮、同分区、同一受权上下文可用，不作为公共服务导出。检查 cursor 只指 execution.schedule、期望版本为正、previous 为受权前任、launch 为本定义的保留实例键。JobRuntime 核对键前缀 `s.<cursor.Key.Id>.`、尾部规范 UTC 数值等于 launch.DueUnixMs，类别 07 内容由桥核验。无法访问前任或身份不符禁止提交。无源时不读周期行，保留 s. 前缀禁外部 Start。
 2. AdvanceAsync 复制值后一次 execution.transition 事务，Put 游标，有前任时 RequireVersion 核对原 Job。无 launch 只提交上述检查及游标，响应为新版本。附带 launch 时重验 start 授权与定义，禁止前任非终态，原子插入类别 06、0b 和首事件，响应为 09。仅 Committed 或同操作 Duplicate 通过，Unknown 和 PendingParent 核对原操作，未决不得再创建。Conflict 报 execution.stale 交 source 重读，不得另起一次 StartAsync。周期 Retry 提交前由 source 重读当前 07 并验证 activeJobId，返回同键同内容同 Due 的 JobPut，与原 Retry 写集一并 CAS。未绑定 source 时该命令报 execution.incompatible。其余命令和普通 Retry 不调用 source。
 3. StepBinding 末尾增加可选 `WritePermit? Writes=null`。仅受信组合根按冻结定义（定义名、版本、步号和 OutputArea）授予，升级时核对同版许可清单。未授权实现 IStagedStep 或授予许可却返回普通步均拒绝。只许正向首步、非补偿、持有有效租约且返回 Repeat 或 Advance 时，在步骤域内调用一次 TakeWrites 并深拷贝，域释放成功后才能提交。Progress 只准 execution.partition 区，键为当前 JobId 与 0..255 分区号的长度前缀拼接，Data 与 State.Data 逐字节一致。Output 只准许可的业务区，禁止 kx.、execution.、integration. 和其他已登记的技术区。两者 Due 必须为空。重复取值、违规写集或预算超限均按 invalid_result 拒绝，不写入页或输出。
 4. 所有附写使用原步骤结果事务的同一 writer、Job/Slot 版本和唯一租约时间条件。提交后核对与普通步相同。不得将 writer 暴露给用户步骤，不得另开事务。主包保留 07/08 类型号、键和旧版对照，按需桥拥有对应记录内容的编解码、恢复与升级。普通步骤从不解释这些字节。
@@ -125,7 +130,7 @@ public interface IStagedStep : IJobStep {
 
 ### 持久桥公开约定
 
-- 持久步骤的 Lease 由运行时封装同一租户、原子域、JobId、Job Revision、槽号、槽版本、Fence 与共同截止。瞬时执行为 null。仅原步骤调用内供可信适配器使用，不可持久化。调用者须使用运行时的同一 store。Require 校验分区、作用域与存活期，向本次 writer 添加 execution.job、execution.slot 的两项 RequireVersion 及唯一的 RequireWindow(fromInclusiveUnixMs,UntilUnixMs)。过期或空区间报 execution.stale。两行任一所有权或 Fence 改变均须升版本。独立写入者仍需自身的业务 CAS 和去重，任务恢复不会撤销已提交的外部记录。
+- 持久步骤的 Lease 由运行时封装同一租户、原子域、JobId、Job Revision、槽号、槽版本、Fence 与共同截止。JobRevision 只读且等于抢占提交后的 execution.job Cell.Version，不能用 Fence、进入步骤后的读值或槽版本替代，不表明仍有写权。瞬时执行为 null。仅原步骤调用内供可信适配器使用，不可持久化。调用者须使用运行时的同一 store。Require 校验分区、作用域与存活期，向本次 writer 添加 execution.job、execution.slot 的两项 RequireVersion 及唯一的 RequireWindow(fromInclusiveUnixMs,UntilUnixMs)。过期或空区间报 execution.stale。两行任一所有权或 Fence 改变均须升版本。独立写入者仍需自身的业务 CAS 和去重，任务恢复不会撤销已提交的外部记录。
 - FindReply 的 version=null 取当前合同，显式版本只查原版。组合根冻结每个 Destination 的唯一当前版本与历史表，版本 1..65535，Source 用 Messaging 逻辑名代表已验证的来源策略。同版不可改变来源或空回复语义。缺合同的新 Wait 作为 invalid_result，旧记录缺绑定时报 execution.incompatible 并暂停。等待键永不换绑。先 AuthorizeAsync(jobId,"signal",context)，读取当前租户的持久关联，对照 JobId、键与原合同，再 AuthorizeReplyAsync 核实原主体授权、传输来源与该键的回复权限。未匹配或无权统一拒绝 execution.forbidden，查重前完成，禁止从正文读取来源。内置轮询也走该校验，由宿主为对应目标的 Relay 核对者提供受限来源，外部调用者不能自称 Relay。
 - Response=null 表示只接单。零字节只在 AllowEmpty=true 时可作为业务回复。未许可的空回复报 execution.empty_reply，若仍在等此键则 CAS 转 NeedsReview，保留键、快照与核对时间，不重发。已结算键仍按原始信号字节判重。
 - ReconcileAsync 按 reconcile 授权，强读当前等待关联和 Relay，Tick 复用同一判定。仅因该键的 reliability.needs_review 而处于 NeedsReview 时，若 Relay 已为 Accepted/null 且未取消，则 CAS 改回 Waiting、清该错误，Due=now+30000，追加 job.progress。原本暂停仅恢复 pausedFrom，cancelPending 保持原状。保留 waitKey 和快照，不发 Signal、不执行步骤。已是 Waiting 或尚无证据时显式核对只读返回，其他错误不清除。键不符报 execution.stale。竞争时重读后按现态判断。
@@ -134,6 +139,8 @@ public interface IStagedStep : IJobStep {
 外层审批等只读版本条件可在同一原子域使用 `writer.RequireVersion(new RecordKey("execution.job",jobId),view.Revision)`，先用 IJobStore 强读并验证状态。仅核对版本，禁止外部自行改写作业。
 
 ### 检查点读取与上层恢复
+
+`ReadStatusAsync` 与 GetAsync 共用 read 授权、缺行返回 null，在同一次 06 强读投影 View 与 cancelPending，不从 09 查重响应或 State 猜测。取消未决为 true，已结算进入 Cancelled 后为 false。
 
 `ReadCheckpointAsync` 由 IJobAccess 每次按 read 重新核验主体和当前租户，强读最后一个已提交的 StepResult.State，返回包含独立 Data 副本的 Checkpoint。没有快照时返回 null，权限失败不能当作空快照。Wait、Complete、Fail 与其他步骤结果都在同一原子操作内保存检查点，Advance 后单独保留最后已提交步号供读取，下一步 Prior 仍为空。抢占、唤醒、过期、仅有暂存写集及 Unknown 结果均不得自行发布检查点。调用方用独立的新读确认。此接口供 [Harness](harness.md) 恢复已提交的 AgentEvent 快照，JobEvent 只表示调度元数据。
 
@@ -145,7 +152,11 @@ public interface IStagedStep : IJobStep {
 - 每条是独立读取时的 Revision，不承诺跨键同一时点。查询不得 Tick、收回租约、续期、重启或恢复作业。运维操作必须另走 ChangeAsync，使用选中行的 Revision 并重新授权，版本竞争后刷新列表，禁止按新版本自动重复原命令。恢复窗口内保留原 JobId，终态能重新查询。
 - [同版批次查询](batch.md) 由 Batch.Execution 的 BatchMonitor 实现 InspectBatchAsync，原 EX28 的进度校验与混合修订负例不变。JobMonitor 只返回 JobView。
 
-参照 [SimpleJobExplorer.findRunningJobExecutions](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/SimpleJobExplorer.java#L205-L216) 及 [testFindRunningJobExecutions](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/test/java/org/springframework/batch/core/repository/JobRepositoryIntegrationTests.java#L41-L52)。保留 Spring Batch 查询与控制分离，限制为本分区给定的一批作业。
+没有作业号时可在受信维护域显式构造 `JobCatalog(IAtomicStore store,IJobAccess access,IClock clock)`。store 必须同时实现 ICellKeys，缺能力构造报 execution.incompatible，不能把空目录当通过。主包公开 `sealed record JobPage(IReadOnlyList<JobView> Items,string? NextId)` 与实例方法 `Task<JobPage> ListActiveAsync(string definition,int version,string? afterId,int limit,KxContext context)`。定义及版本同 JobRequest，afterId 为 null 或合法 JobId，limit=1..32。逐页先以 `AuthorizeAsync(definition,"job.list",context)` 授予本分区该定义的列举权，检查停止，调用一次 `KeysAfterAsync("execution.job",afterId,limit+1,context)`。仅处理前 limit 个键，按原顺序逐个以 read 核准后强读 06 和定义快照 0b，返回定义及版本均相符且非 Completed、Cancelled、Failed 的只读视图，含 Paused 与 NeedsReview。多读到一键才以最后检查的键作 NextId，即使本页零匹配也要继续。拒权、损坏、读失败丢弃全页。不得 Tick、写账、披露输入或读取检查点。游标与租户、资源、定义和版本同存，跨页非快照，变更后从头扫。
+
+回退前停止新启动、管理 Retry 与变更，禁用未来调度，等在途提交核清。按部署保留的历史定义版本清单逐页核验未终止实例所需的定义和 Schema，目录在强读时核对 06 与 0b 的 JobId、定义和版本，由同一 JobCatalog 提供 `Task<bool> MatchesAsync(string jobId,long revision,IJobDefinitions candidate,KxContext context)`。按 read 重新核权，强读 06、0b、06，两次 Job 版本均须等于选中修订，缺行或版本变化报 execution.stale。对照 0b 的步骤名和顺序、Schema、补偿关系及对应 Schema 与 candidate.Find 的冻结定义，缺定义或任一不符返回 false，不解析用户步骤。装配方另核对仍允许 Retry 的 Failed，未覆盖的版本保留。缺失、扫描不完整或分区变更禁止切换。应用侧按受控清单为版本登记静态探针（如 `jobs.load.v1`），用检查完成后的同代结论返回 Up、缺失 Down、未核清 Unknown。由有权限的运维调用 [InspectReadyAsync](diagnostics.md)，仅在内部报告定位失败版本。不将数据库全扫放入健康请求，Execution 不引用探针包。
+
+参照 [SimpleJobExplorer.findRunningJobExecutions](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/SimpleJobExplorer.java#L205-L216) 及 [testFindRunningJobExecutions](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/test/java/org/springframework/batch/core/repository/JobRepositoryIntegrationTests.java#L41-L52)。保留 Spring Batch 查询与控制分离，限已授权分区的给定键或按定义分页发现。
 
 ## 持久执行算法
 
@@ -160,6 +171,8 @@ public interface IStagedStep : IJobStep {
 
 ### 适配与成本
 
+- `IJobWorker.NextDueAsync` 是本分区受信唤醒端口。先检查停止和 `AuthorizeAsync("execution","job.scan",context)`，强读 `DueAsync("execution.job",253402300799999,1,context)`，有 source 才另读同条件的 execution.schedule。取最小 Cell.Due，均无则 null。绝不 Tick、解码 07、读 08 或借机续期。JobServices 原样转发。
+- 云叶包 `Kx.Execution.Cloudflare.JobAlarm(IJobWorker worker,ICfAlarm alarm,IClock clock)` 为 sealed，每次对象事件用同分区 Worker 与该 DO 的闹钟新建。公开 `Task RefreshAsync(KxContext context)`、`Task<int> AlarmAsync(int limit,KxContext context)` 和 `Task<int> CronAsync(CronTick tick,int limit,KxContext context)`。启动、改期、唤醒或调度安装提交确认后宿主 await RefreshAsync。AlarmAsync 与经可信 Cron 分发到本对象的 CronAsync 各调用一次 TickAsync(limit,context)，随后 await RefreshAsync，返回领取数；不以 tick.ScheduledUnixMs 替代当前钟。刷新前后检查停止，每轮取 NextDueAsync 与 ICfAlarm.GetAsync，不同时按非空 SetAsync、空 DeleteAsync，随后重读两侧。仍不等最多再做两轮，失败或未收敛报告唤醒故障，保留原提交并由下一次 Cron 补扫，禁止重提原操作。单个对象只交一个调度者管理闹钟，跨分区 Cron 只访问部署清单，不转发请求句柄。
 - Cloudflare 以 DO 为可发现的静态分区，`ICfAlarm` 每对象只维护最早到期时刻，完成扫描后重读最小值并设置或删除，发现并发更早任务立即重算。`CronTick` 每分钟轮巡已登记分区，补偿提交后设闹钟前崩溃、遗漏唤醒和重试耗尽。队列只是加速唤醒。`ICfWorkflow` 为独立选配唤醒后端，StartAsync 以稳定实例 ID 请求，未知结果先 GetStatusAsync，再按已核实状态 SendEventAsync 或 TerminateAsync；不转移 Job 确认权，不把外部 step 重试叠加为内部副作用重发。缺能力显式拒绝。常规 .NET 由宿主周期调用 Tick，无后台线程要求。
 - `Kx.Execution.Streaming.IJobFeed.SubscribeAsync(string jobId,string? cursor,KxContext context)` 返回 `IAsyncEnumerable<StreamEvent<JobEvent>>`。ReadEventsAsync 的 after 独占、limit 1..64、按 Number 升序。每次订阅 Sequence 从 1 开始，持久编号用 JobEvent.Number，Cursor 是存储中与主体、租户、任务、过滤版本和编号绑定的稳定不透明 ID。按 [Streaming](streaming.md) 校验归属和过期。每次至多读 16 项，读到当前高水位正常结束，客户端持游标重新订阅。断连只停止读取，不能取消 Job。最小 Worker 不引入 Streaming 或任何云适配。
 

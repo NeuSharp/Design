@@ -26,7 +26,7 @@ public sealed class OrdersController(IOrders orders)
 }
 ```
 
-模板在 `Kx.Generated.App` 的 [组合声明](generators.md) 放置 `[KxBind("orders",typeof(OrdersController),typeof(OrdersController),KxLife.Scoped)]` 与 `[KxExport("Orders",typeof(OrdersController))]`。以 `[KxBind("orders.service",typeof(IOrders),typeof(Orders),KxLife.Scoped)]` 绑定业务实现，移除 minimal 的旧 orders 绑定和 Lookup 导出。宿主启动后执行 `var routes = HttpRoutes.Create(host.Root, host.Clock, App.OrdersSlot);`，将 `OrdersControllerAccessRules.Create()`、资源读端及实际路由一次配对，成功才 `new HttpRouter(routes, admit, host.Clock)`。手写应用可传自己的 root、槽与准入表。声明 PublicAccess 也要过表。控制器无需接触 Body、写出器、服务定位器或宿主 SDK。
+模板在 `Kx.Generated.App` 的 [组合声明](generators.md) 放置 `[KxBind("orders",typeof(OrdersController),typeof(OrdersController),KxLife.Scoped)]` 与 `[KxExport("Orders",typeof(OrdersController))]`。以 `[KxBind("orders.service",typeof(IOrders),typeof(Orders),KxLife.Scoped)]` 绑定业务实现，移除 minimal 的旧 orders 绑定和 Lookup 导出。宿主启动后执行 `var routes = App.CreateHttpRoutes(host, App.OrdersSlot);`，将 `OrdersControllerAccessRules.Export()`、资源读端及实际路由一次配对，成功才 `new HttpRouter(routes, admit, host.Clock)`。手写应用可传自己的 root、槽与准入表。声明 PublicAccess 也要过表。控制器无需接触 Body、写出器、服务定位器或宿主 SDK。
 
 ### 声明如何落入一张表
 
@@ -34,23 +34,19 @@ public sealed class OrdersController(IOrders orders)
 * 生成器将原静态方法和每个实例方法的适配函数一起放入 `(Http,@assembly)` 单元的 Routes，按现有键统一排序、判冲突。仅含静态方法时保留 `Create()`。含控制器时只发 `Create(KxRoot root,IClock clock,KxSlot<C1> slot1,…)`，每类一槽，按完整类型名 Ordinal 顺序，拒绝非 Scoped 槽。返回完整 HttpRoute[]，不能以无参入口漏挂部分方法。与 RPC、手写条目合并后由同一个 Router 再检查，任何冲突都不发布。手写静态 HttpHandler 签名和 KXHTTP003 不变。
 * 同一生成类提供 `static string? Resource(string operation,HttpCall call)`，针对有资源的实例方法，仅从已选 Route 提取同名必需 string、int、long，整数规范化后交给准入。无绑定返回 null，未知 operation 拒绝。绑定与授权使用同一转换，禁止从查询或 DTO 替换路径 ID。入口开放前核对 [Security](security.md) 的资源描述符。未配 Security 的独立包仍需手写 HttpAdmission，禁用无条件默认放行。
 * 先识别可选末位 KxContext 或 CancellationToken，最多一个，从准入上下文注入。剩余形参显式特性优先，否则与模板名精确相同取路径，非路径标量或 string[] 取查询，唯一非空记录取正文。只允许 POST、PUT、PATCH 有记录正文。每个占位符恰好绑定一次，同源同名不得绑定两次，Header 按 ASCII 忽略大小写。头名为 HTTP token，禁止绑定 Authorization、Cookie、Host、Content-Length、Transfer-Encoding。额外查询键拒绝，其他头忽略。string[] 仅用于重复查询，保序、缺省为空数组、不拆逗号。标量 string、bool、int、long，后两者按规范十进制，拒绝加号、负零、前导零、溢出。bool 仅 true/false。缺省依次取显式同类型常量默认值、可空的 null，否则 400。路径不允许默认值或 null。空字符串与缺失分开处理，标量重复或转换失败均为 400 http.bad_request。
-* 正文推导 application/json，其他请求 Consumes=null。输入读取采用 [Serialization](serialization.md) 的闭合 DTO 规则。未标记时在 Routes 内由共用值模型发私有静态读写方法，标记时强类型调用 DTO.JsonCodec。声明 [ValidateObject] 时自动调用同编译的 `<DTO>Validator(clock).Validate(input, context)`，错误按原顺序抛 HttpValidationException。跨程序集的内部验证器由应用通过下述委托转接。显式覆盖用 HttpRoutes.Create 重载，末尾仅为需验证的记录按 operation 排序追加委托，整体替换默认分支。无请求依赖可用原 `Func<T,KxContext,Task>`。另一重载统一接收 `Func<T,KxScope,KxContext,Task>`，在绑定后、解析控制器前传 input、当前 scope 和 scope.Context。按 [VAL09](validation.md) 有请求级检查时只发带 scope 的验证重载；无可见验证器时不发省略委托的重载。无验证参数时只发一个 Create。同编译直接调用的 codec 和验证器登记 Requires，禁读取生成树。同操作验证和 Gate 由入口独占，禁止 Aop 再登记。裸包不引用 Validation、Serialization、Security。
+* 正文推导 application/json，其他请求 Consumes=null。输入读取采用 [Serialization](serialization.md) 的闭合 DTO 规则。未标记时在 Routes 内由共用值模型发私有静态读写方法，标记时强类型调用 DTO.JsonCodec。声明 [ValidateObject] 时自动调用同编译的 `<DTO>Validator(clock).Validate(input, context)`，错误按原顺序抛 HttpValidationException。跨程序集的内部验证器由声明方公开门面转接。显式覆盖用 HttpRoutes.Create 重载，末尾仅为需验证的记录按 operation 排序追加委托，整体替换默认分支。无请求依赖可用原 `Func<T,KxContext,Task>`。另一重载统一接收 `Func<T,KxScope,KxContext,Task>`，在绑定后、解析控制器前传 input、当前 scope 和 scope.Context。按 [VAL09](validation.md) 有请求级检查时只发带 scope 的验证重载；无可见验证器时不发省略委托的重载。无验证参数时只发一个 Create。同编译直接调用的 codec 和验证器登记 Requires，禁读取生成树。同操作验证和 Gate 由入口独占，禁止 Aop 再登记。裸包不引用 Validation、Serialization、Security。
 * 请求体必需且非 null，外部格式失败 400，构造器、getter 和结果编码失败 500。T、Task&lt;T&gt;、ValueTask&lt;T&gt; 返回非空闭合记录或标量，默认 200 JSON，字符串显式指定 text/plain 才写严格 UTF-8 原文。Task、ValueTask 无结果返回 204、零正文。需选状态时用 Kx.Http 的 `public sealed record HttpResult<T>(int Status,T Value,string? Location = null)`，仅允许 200、201、202 和非空值，Location 只许 201 的同源绝对路径，拒绝双斜杠开头、反斜杠、控制字符及非法段。其他状态走已有 problem 映射，非法结果视为 500。输出先受限编码至 1 MiB，再结束作用域，复查停止后 Start 和 Write。实现条件写、原始上传、批次或自定义媒体继续用静态 handler。
 * 流可直接返回 `IAsyncEnumerable<T>`、`IAsyncEnumerable<StreamEvent<T>>` 或 `IRecoverableStream<T>`，仅 GET。三者分别调用 [StreamPump.Events](streaming.md)、原样转交、校验唯一 Last-Event-ID 后 ReadAfter。由 SseWriter 六参重载唯一守护并在 beforeEnd 关闭作用域。HEAD 回退仍不调方法。流默认 text/event-stream，按命名参数是否实际出现区分推导和显式覆盖。媒体与形状不符报 KXHTTP005，缺失 Http.Sse 或 Streaming 报 KXGEN002 并阻断生成，禁止退成 JSON 数组。
 * 源码定位到形参的 KXHTTP004 表示来源冲突、占位符或缺省错误，KXHTTP005 定位结果、媒体或 DTO 形状，KXHTTP006 定位重复 operation 或验证线名不一致，AccessSurface 的资源声明错误归 KXSECURITY001。类型和方法不合法沿用 003。缺少目标签名遵循 KXGEN002。生成 `HttpRoutes.OpenApiJson() → string`，只含强类型操作，按 [RPC 的导出规则](rpc.md) 写出路径、操作名、真实参数位置、必需位、默认值、数组重复键、请求、各允许成功状态、problem 和流扩展。无结果不得声称有 JSON 正文。静态原始端点由应用另给文档，合并前拒绝路径方法或 operationId 冲突，不能从 handler 猜 schema。
 
-给 orders.submit 加请求级校验时，在 App 追加 `[KxExport("SubmitChecks",typeof(ValidationChain<OrderDraft>),Key="orders.submit")]`。将上述建表调用改为下列代码。检查器和 Orders 使用同一次调用的请求门面，拒绝时不解析控制器。
+**Boot 接线。** 选择该入口时由根 Core/Composition 生成 `internal static HttpRoute[] CreateHttpRoutes(KxApplicationHost host,KxSlot<OrdersController> slot1)`。多控制器按 Create 的槽序展开，只有静态时只收 host。根 Requires 本编译的 Routes、实际使用的验证及安全单元。web 切片从所选实例槽、按 Operation 的检查链、准入及显式请求输入展开，包含 Orders 的 IOrders，不激活其他业务。工厂在编译时按 [VAL09](validation.md) 的 (Operation,业务形参原序号,DTO) 选择 App.ValidateHttp_N 并按 Create 所需顺序传入带 scope 的重载。普通用户无需导出检查链或手填同型委托。声明库的内部验证器由该库公开 IValidator 门面，在应用以 Operation 为键绑定，缺失 KXDI001。手装重载保留。
 
-```csharp
-var routes = HttpRoutes.Create(host.Root, host.Clock, App.OrdersSlot,
-    static async (input, scope, context) =>
-    {
-        var result = await App.SubmitChecks(scope).ValidateAsync(input, context);
-        if (!result.IsValid)
-            throw new HttpValidationException(result.Errors
-                .Select(x => new HttpValidationIssue(x.Path, x.Code)).ToArray(), result.Truncated);
-    });
-```
+启用 [SEC10](security.md) 时根按所选声明和 AccessRules.Export() 构建 expected。实际生成的路由同时登记原方法常量和实际读端。在 Routes 角色生成 `internal static (string Method, Delegate? Reader) Describe(HttpRoute route)`，对照本表已冻结的 (Method,Template,Operation) 和适配器身份逐项识别，返回 SEC10 的原方法标识及静态委托，未知或错配抛 ArgumentException。只读声明元数据，不在静态表持有路由、租户或调用状态。根用路由引用配对旁表，按发布的路由逐项以实际 Operation 查同一导出，生成 AccessBinding，Transport 为 http。有资源的 Reader 为 `(Func<string,HttpCall,string?>)HttpRoutes.Resource`，无资源给 null。用 AccessManifest.Check 核对后固定路由与旁表，准入直接调用已核对的读端。替换路由、漏登记或克隆资源描述符均须失败，保留旧表。独立 Http 无 Security 引用，业务检查后才解析控制器。
+
+**无标记正文。** 顶层 public sealed record class 的单一公开构造器参数与 public get/init 属性同名同类型。只允许 string、bool、int、long、decimal、double、可空类型、嵌套闭合记录及一维数组，拒绝循环、直接数组套数组、字典、object、异常和自定义转换器。线名默认为属性原名，仅 JsonPropertyName 可改，启用验证时改名须同值 FieldName。线名 1..48 个 UTF-16 单元，无控制字符，解转义后按 Ordinal 判重并排序。每项必需，含有默认值的项，仅可空项收 null。按构造器顺序一次构造，输出各属性只取一次。
+
+* int 只收范围内 JSON 十进制整数，bool 只收 true/false。long 与 decimal 为带引号的最短不变十进制，禁止正号、前导零、指数、负零和小数尾零。decimal 小数位 0..28，系数至多 79228162514264337593543950335，必须无损重写原串。double 只收有限 JSON 数，禁止非零下溢为零，正负零写 0。
+* 严格 UTF-8 单值，无 BOM、注释、尾逗号、孤立代理项和尾随值。根深度 1，最大 16，每数组 1024 项、每对象 256 个键、每字符串 65536 个 UTF-16 单元，总量 1048576 字节。未知字段仍检查内部重名、结构与限额才跳过。紧凑 Utf8JsonWriter 默认转义，无末尾 LF。
 
 ### 调用过滤、业务错误和事件输入
 
@@ -96,6 +92,8 @@ public sealed class HttpRouter
     public HttpRouter(IReadOnlyList<HttpRoute> routes, HttpAdmission admit, IClock clock);
     public Task DispatchAsync(HttpInput input, IHttpOutput output, KxContext context,
         KxContext? errorWriteContext = null);
+    public Task DispatchAsync(HttpInput input, IHttpOutput output, KxContext context,
+        Func<KxContext,KxScope> openScope, KxContext? errorWriteContext);
 }
 public sealed class HttpEndpointAttribute : Attribute
 {
@@ -130,7 +128,7 @@ public static Task SendAsync(HttpCall call, IHttpOutput output, long size, strin
 
 * 仅用于已准入的 GET 和 HEAD。size 取 0..9007199254740991，etag 为强验证器内部值，1..256 个可见 ASCII，禁空格、引号、星号、反斜线。应用须保证字节改变时标签改变，不满足时不得注册。写头添加一对双引号。先按 [RFC 9110 §13.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2) 处理 If-Match 强比较和 If-None-Match 弱比较，支持星号及逗号列表。按引号内外解析分隔符，重复字段按原序合并，星号混列表或标签畸形为 400。前者未命中 412，后者命中 304。没有修改时间，日期条件忽略。HEAD 忽略 Range。以上均不开正文。
 * 仅剩余 GET 参与区间选择。If-Range 存在时，只有单个、强标签且与当前标签精确相等才解析 Range。弱标签、日期、重复或旧值都忽略 Range，返回完整的当前版本。没有 If-Range 也可请求单区间。只处理单个 `bytes=a-b`、`bytes=a-`、`bytes=-n`，单位按 ASCII 忽略大小写，允许字段外围空格。其他单位、多段、重复 Range、畸形值、负号以外的符号、b 小于 a、整数超出 Int64 均忽略并取全件。不做多段拼接。合法请求若 size 为 0、a 不小于 size 或后缀 n 为 0，返回 416 和 `Content-Range: bytes */{size}`，零正文。其余自 a 至 min(b,size−1) 或最后 min(n,size) 个字节返回 206，`Content-Range: bytes {start}-{end}/{size}`。完整响应为 200，零长完整响应不打开源。
-* 200、206、304 都发 ETag、Vary: Accept、Cache-Control: private, max-age=0, must-revalidate。200、206 发 Accept-Ranges: bytes、Content-Type 和准确 Content-Length，HEAD 只发相应头。禁止压缩变换。416 取 no-store。需要字节时，先以 (offset,length,context) 打开一次**同版本**的 body，返回 null 表示版本已失效，提交前抛 http.conflict 映射 409。不得在流中换版本。使用单个 8192 字节缓冲，先成功取得第一片再 Start，写完一片才读下一片。末片保留到额外一字节探针确认 EOF，短读或多读为失败。每次读写前后复查停止。finally 关闭 body 一次，原异常优先。Router 独占 Finish、Abort 和错误响应。提交后遇错只 Abort。
+* 200、206、304 都发 ETag、Vary: Accept、Cache-Control: private, max-age=0, must-revalidate。200、206 发 Accept-Ranges: bytes、Content-Type 和准确 Content-Length，HEAD 只发相应头。禁止压缩变换。416 取 no-store。需要字节时，先以 (offset,length,context) 打开一次**同版本**的 body，返回 null 表示版本已失效，提交前抛 http.conflict。Router 仅发一次 409 application/problem+json（title=Conflict，code=http.conflict，no-store），零文件字节，不得带旧 ETag、Content-Range 或文件长度。不得在流中换版本。使用单个 8192 字节缓冲，先成功取得第一片再 Start，写完一片才读下一片。末片保留到额外一字节探针确认 EOF，短读或多读为失败。每次读写前后复查停止。finally 关闭 body 一次，原异常优先。Router 独占 Finish、Abort 和错误响应。提交后遇错只 Abort。
 
 ## 响应状态与错误
 
@@ -189,4 +187,4 @@ Spring Framework 稳定 [v7.1.1](https://github.com/spring-projects/spring-frame
 * JSON 只在入口读取宿主一次。每次 admit 用同一不可变输入的新只读视图，退出即关闭视图。上传入口授权只使用可信路由参数，禁止读取上传字节。实际执行 SSE 的请求在入口准入后由 Router 包装输出，首次 Start 前、每次 Write 前独立重验，包括尾帧。使用同一身份与累计最早截止，交给底层写入前再次检查停止。凭据来自宿主，不能从上次已绑定身份推导。任一次身份变化或拒绝即停止。SseWriter 负责 Start、Write、释放枚举器和等待尾帧前的回调，失败抛给 Router。全程只能由 Router 启动一次终结流程，Finish 本身失败且宿主未确认完成时尽力 Abort 一次，禁止补响应。请求体释放失败不覆盖最初异常，不改已完成响应。
 * 宿主在链接业务取消前独立构造 `new KxContext(context.TraceId, disconnectToken, writeDeadlineUnixMs)`。仅在同 TraceId、匿名、Cancellation.CanBeCanceled 且写截止非空时接受为 errorWriteContext，缺失或不合条件视为不可用。该参数只用于未尝试提交且已确认业务超时的固定 503 core.deadline_exceeded，绝不传给 admit、handler 或源。断线或业务显式取消优先，只 Abort。按业务上下文 ThrowIfStopped 得到 core.deadline_exceeded 才确认超时。宿主定时中断 I/O 时保留独立的超时来源，在适配边界核实到期并转换为该错误，不能由合并 token 推断原因。只得到来源不明的取消时 Abort。用独立上下文在 Start、Write（HEAD 省略）、Finish 各自之前 ThrowIfStopped，任何一步失效或失败只 Abort 一次，无重试。
 * 批处理由显式 handler 在外层获准后先解析全数组，逐项预检资源权限，任意拒绝整批无副作用。执行前逐项复验以处理撤权，已开始执行后的单项拒绝或验证失败仅生成该项的 status 和 error（值为公开错误码），继续下一项。成功项包含 status 与 value，空结果为 null。断线、全局预算耗尽或未知提交结果终止整批，不自动继续。
-* 普通 HTTP 验证器由应用映射为 `public sealed record HttpValidationIssue(string Path,string Code)` 和 `public sealed class HttpValidationException : Exception`，后者构造 `HttpValidationException(IReadOnlyList<HttpValidationIssue> errors,bool truncated)`，同名首字母大写只读属性，复制 1..32 项，truncated 为真要求 32 项。路径与码按 [Validation](validation.md) 的 RFC 6901、2048 单元和 48 字符规则复核，非法构造抛 ArgumentException。Router 仅对该异常投影 400 validation.invalid 与 errors。完整 problem 编码上限 16384 字节，超出从末尾移除完整错误至符合限制，记录截断，不返回原值。普通 validation.invalid 无明细，validation.fault 统一 500 http.internal。Bearer 语法错误在入 Gate 前报 400，缺凭据与凭据失效均为 401，只有后者附 invalid_token。
+* 普通 HTTP 验证器由应用映射为 `public sealed record HttpValidationIssue(string Path,string Code)` 和 `public sealed class HttpValidationException : Exception`，后者构造 `HttpValidationException(IReadOnlyList<HttpValidationIssue> errors,bool truncated)`，同名首字母大写只读属性，复制 1..32 项，truncated 为真要求 32 项。路径与码按 [Validation](validation.md) 的 RFC 6901、2048 单元和 ASCII 全串 `[a-z][a-z0-9_]{0,47}` 规则复核，非法构造抛 ArgumentException。Router 仅对该异常投影 400 validation.invalid 与 errors。完整 problem 编码上限 16384 字节，超出从末尾移除完整错误至符合限制，记录截断，不返回原值。普通 validation.invalid 无明细，validation.fault 统一 500 http.internal。Bearer 语法错误在入 Gate 前报 400，缺凭据与凭据失效均为 401，只有后者附 invalid_token。

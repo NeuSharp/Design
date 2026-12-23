@@ -36,7 +36,7 @@ try {
 }
 ```
 
-主包静态 `Observe.RunAsync<T>(IObservation observation, string operation, Parent? parent, KxContext context, Func<ISpan,Task<T>> action)` 返回 Task<T>。Start 一次，每次只执行一次 action。正常返回结束为 Ok。原上下文取消且抛取消异常记 Cancelled，core.deadline_exceeded 记 Expired，其他异常记 Failed。仅提取已登记的 KxError.Code。先 End 再 Dispose，保持原结果或异常，Flush 只在最外层。使用装饰器时只在一个边界登记操作，避免双计。流的整个 await foreach 和释放放在 action 内，禁止只包创建枚举器。未采样时两项指标仍产生，禁用则不消耗 ID。核读 [Micrometer 的生命周期](https://github.com/micrometer-metrics/micrometer/blob/7febb8c35d04f729f22a222a84af172e6aa3bf0d/micrometer-observation/src/main/java/io/micrometer/observation/SimpleObservation.java#L149-L189) 与 [无处理器和谓词测试](https://github.com/micrometer-metrics/micrometer/blob/7febb8c35d04f729f22a222a84af172e6aa3bf0d/micrometer-observation/src/test/java/io/micrometer/observation/ObservationTests.java#L54-L84)，DG-08 验证嵌套顺序、禁用、采样和失败隔离。
+主包静态 `Observe.RunAsync<T>(IObservation observation, string operation, Parent? parent, KxContext context, Func<ISpan,Task<T>> action)` 返回 Task<T>。Start 一次，每次只执行一次 action。正常返回结束为 Ok。原上下文取消且抛取消异常记 Cancelled，core.deadline_exceeded 记 Expired，其他异常记 Failed。RunAsync 只把捕获的 KxException.Error.Code 传给 End，其他异常传 null，不读消息或派生属性。它不持有错误目录。先 End 再 Dispose，保持原结果或异常，Flush 只在最外层。使用装饰器时只在一个边界登记操作，避免双计。流的整个 await foreach 和释放放在 action 内，禁止只包创建枚举器。未采样时两项指标仍产生，禁用则不消耗 ID。核读 [Micrometer 的生命周期](https://github.com/micrometer-metrics/micrometer/blob/7febb8c35d04f729f22a222a84af172e6aa3bf0d/micrometer-observation/src/main/java/io/micrometer/observation/SimpleObservation.java#L149-L189) 与 [无处理器和谓词测试](https://github.com/micrometer-metrics/micrometer/blob/7febb8c35d04f729f22a222a84af172e6aa3bf0d/micrometer-observation/src/test/java/io/micrometer/observation/ObservationTests.java#L54-L84)，DG-08 验证嵌套顺序、禁用、采样和失败隔离。
 
 ### DG-11 · 选择探针、观测和导出器
 
@@ -115,7 +115,7 @@ public static class Propagation {
 
 * [W3C traceparent](https://www.w3.org/TR/trace-context/) v00 子集。仅接收唯一、未拼接的 55 字符头，四段长度 2/32/16/2，全小写十六进制，trace、span 禁全零。读 flags 低位，写 00 或 01。空或非法返回 null，由入口重建 trace。Format 参数非法抛 ArgumentException。只在受信边界传入上游 Parent，不传播 baggage、tracestate、租户和身份。Header 不能决定授权或绕过采样上限。
 * TraceId 始终取 context。parent.TraceId 不同或 parent 非法视为无父。受信父级未采样时不升采样。其余按 TraceId 最后 4 位十六进制值与 `floor(65536*samplePermille/1000)` 比较，小于阈值保留，samplePermille 取 0..1000。SpanId 来自独立注入的 16 位非零小写十六进制 ID 源，非法值或会话内重复值关闭该 span 的传播并计丢弃，不能替换业务结果。未采样仍传播 Sampled=false 且记录指标。父上下文只用来传播关联，TraceId 不可用于鉴权。
-* 日志仅接收已登记的事件名、Severity、已登记错误码、关联 ID 和时刻。Level 为 Error 时 Outcome=Failed，其他 Ok。未知事件丢弃，未知错误码替换为 `diagnostics.redacted`，未知操作固定为 `other`。**绝不**接收 Error.Message、Exception.ToString、SQL、URL、请求体、工具参数、凭证、用户名或租户标识。标签仅允许静态 operation 与 Outcome，不得把 TraceId、SpanId 或错误文本做标签。
+* ISpan.End 和 Log 负责在保存前按本会话冻结的错误目录做 ordinal 查找，null 保留为空，命中取目录内字符串，其他一律替换为 diagnostics.redacted。内部收尾用的 diagnostics.unfinished 由会话自己写入。任何未登记的传入值都不得暂存或进队。日志仅接收已登记的事件名、Severity、过滤后的错误码、关联 ID 和时刻。Level 为 Error 时 Outcome=Failed，其他 Ok。未知事件丢弃，未知错误码替换为 `diagnostics.redacted`，未知操作固定为 `other`。**绝不**接收 Error.Message、Exception.ToString、SQL、URL、请求体、工具参数、凭证、用户名或租户标识。标签仅允许静态 operation 与 Outcome，不得把 TraceId、SpanId 或错误文本做标签。
 * Start 记录 IClock UTC 毫秒，End 记录墙钟延迟，负值或减法溢出钳为 0，EndUnixMs 同时调整到起点。墙钟延迟不代表 CPU。End 仅第一次有效，未显式 End 的 Dispose 以 Failed、`diagnostics.unfinished` 收尾。流式调用到枚举终止或 Dispose 后才 End。异常时保留业务原异常，取消优先于截止时间，不从异常文本提取字段。
 
 ## 容量、并发与失败
@@ -123,7 +123,7 @@ public static class Propagation {
 1. 每个会话累计最多 64 个有效 span 句柄，超过返回空句柄并增加 Dropped。若采样，每次 End 写 Span，每次 Log 写 Log。采样无关的指标每次 End 产生 Count=1 和 Duration=经过毫秒，Name 均为受控 operation。先按 (Name,Outcome) 分配最多 31 个标签组合，超额组合归入独立 `overflow` 桶、Outcome=Ok 占位、Overflow=true，导出只带溢出标签。重复旧组合仍用原桶，两个指标总和均不重复计入。指标 Entry 的关联字段和 Level 为空。
 2. 事件队列最大 256 项，按完成顺序先入先出，超限丢新项并计 Dropped。采样命中的 Span 优先于它的两个指标入队。容量内只持有静态清单引用及已验证 ID、数值，不缓存输入对象。计数器在 int 最大值饱和。计数含义为未接纳的操作数或 Entry 数，未采样的正常省略不计。
 3. 状态 Open → Sealed → Done。短临界区内完成 Start、Log、End 和首次 Flush 截止点的线性化，不跨 await 持锁。首次 Flush 自动结束未关闭句柄，按创建顺序记 unfinished，取一次快照。相同会话的其他 Flush 共享同一结果，禁止后续写入，后续 End、Log 无操作。导出器不得回调自身 Flush，使用独立的无埋点传输。
-4. 每批最多 32 条，串行调用。每批前检查停止，取消/超时则剩余项记 Dropped 并返回对应状态。发送中异常含当前批全部记 Unknown，后面未发批记 Dropped。只统计 exporter 完整成功的批为 Sent。失败不重试，不递归发日志，不影响业务成功或异常。协作式导出器必须遵守截止预算和取消，由宿主负责中断进行中的 I/O，禁止通过悬空 Task 忽略导出。导出器由组合根拥有。
+4. 每批最多 32 条，同一 Observation 最多一批在途，等待其全部子请求结束再发下一批。不同会话可以并发，同一 IExporter 实例不得以跨会话锁等待其他会话的 I/O。组合根共享的导出器、端点及传输须支持并发，缓冲、令牌和结果按调用隔离。每批前检查停止，取消/超时则剩余项记 Dropped 并返回对应状态。发送中异常含当前批全部记 Unknown，后面未发批记 Dropped。只统计 exporter 完整成功的批为 Sent。失败不重试，不递归发日志，不影响业务成功或异常。协作式导出器必须遵守截止预算和取消，由宿主负责中断进行中的 I/O，禁止通过悬空 Task 忽略导出。导出器由组合根拥有。
 
 ### 逐项填充与结算规则
 

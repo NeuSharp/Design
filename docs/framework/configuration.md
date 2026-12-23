@@ -146,10 +146,14 @@ namespace Kx.Generated;
 
 [ConfigRoot("shop")]
 public sealed record Shop([SettingKey("limit")] int Limit = 2);
+internal sealed class ShopCheck : IConfigCheck<Shop> {
+    public bool Accept(Shop value, KxContext context) => value.Limit is >= 1 and <= 65535;
+}
 
 [Kx.Boot.KxApplication, KxComposition("default")]
 [Kx.Boot.UseStarter(typeof(Kx.Boot.StandardStarter))]
 [UseSettings(typeof(Shop))]
+[KxBind("shop.check", typeof(IConfigCheck<Shop>), typeof(ShopCheck), KxLife.Singleton)]
 [KxExport("Settings", typeof(ConfigSnapshot<Shop>))]
 internal static partial class App {
     [KxProvide("inputs", KxLife.Singleton, Key = "shop")]
@@ -165,24 +169,23 @@ int limit = App.Settings(scope).Value.Limit;
 ```
 
 - Configuration 提供根类上可重复的 `public sealed UseSettingsAttribute(Type root)`，只读 Root。另有 `public sealed record ConfigProfile(string Name, IReadOnlyList<Setting> Values)` 与 `public sealed class ConfigProfiles`，公开构造器 `ConfigProfiles(long revision, IReadOnlyList<Setting> defaults, IReadOnlyList<ConfigProfile> profiles, IReadOnlyList<Setting> environment)` 和 `IConfigSource Select(string profile)`。复制、校验所有清单，名称采用 KxComposition 的语法和比较方式，重复、非法名抛 ArgumentException。Select 只取精确的一组，未列出的 default 代表空覆盖，其他未列名为 configuration.input。以 Defaults、选中组、Environment 构造 FixedConfigSource。显式 prod 不叠加 default 组。只在选中组检查键和转换，所有可部署组分别做预发布试绑。
-- 根只选同编译中的 ConfigRoot。按前缀 Name 作为 Key，用户显式的单例 IConfigSource 优先，其次是同键单例 ConfigProfiles.Select(编译根 profile)。两者皆无时，仅 default 可合成 Revision=1 的空三层输入，必需参数照常报 missing。非 default 缺输入报 KXDI001，同级歧义报 KXDI002。不同配置类型各用自己的输入，禁止过滤共享文件来吞掉 unknown。环境层是部署提供的白名单键值，如 `KX__SHOP__LIMIT=5`。不得在请求中改变 profile、猜测本机环境或把值写进生成物。换环境在独立构建中更改 KxComposition 的 profile 并重新发布，每程序集仍只有一个 App，跨部署版本仍须前进。
-- 启用后由组合根根据原始符号直连 Binder、IClock 和 ConfigStore，要求其 Configuration 生成单元有效。若根同时标有 ValidateObject，再要求 Validation 单元，按 F03 生成同步检查；显式无键 `IConfigCheck<Shop>` 作为后置附加检查，先失败就停止。拒绝重复前缀、跨程序集类型、占用自动快照槽及缺少 ConfigRoot，定位 UseSettings 报 KXBOOT006。生成单例 `IConfigStore<Shop>` 和无键 Scoped `ConfigSnapshot<Shop>`，按精确类型注入。首次解析由同一个 scope 的 Context 调 Capture 一次，入口在按配置分支前先解析，后续请求内共享引用。若需要手工 Binder，撤下对应 UseSettings，按上文注册整条链。
-- 生成的单例 IKxLifecycle 在匿名启动期 await RefreshAsync，通过后才开放业务；同步 DI 工厂不等待 I/O。启动失败清理候选 host，刷新失败保留已发布引用。控制面可显式导出 Store，使用新的匿名上下文刷新，不能从业务入口接受刷新指令。Worker 的借用绑定只走上文 WorkerSources.Create，在每次入口匿名预备并捕获，将快照放入 Boot 的 RequestResources，授权后通过 `host.OpenScope(verified, App.RequestSlot, resources)` 注入，禁止把该 source 交给单例预热。配置包只依赖 Core，Boot 接线代码编进消费者。
+- 根只选同编译中的 ConfigRoot。按前缀 Name 作为 Key，用户显式的单例 IConfigSource 优先，其次是同键单例 ConfigProfiles.Select(编译根 profile)。两者皆无时，仅 default 可合成 Revision=1 的空三层输入，必需参数照常报 missing。非 default 缺输入报 KXDI001，同级候选超过一个即报 KXDI002（来源与检查器各自独占，在普通 Primary 选择前查重），被覆盖的低级来源不解析。不同配置类型各用自己的输入，禁止过滤共享文件来吞掉 unknown。环境层是部署提供的白名单键值。要复现 CFG11 的 5，把 Inputs 最后一个空数组改为 `[new("KX__SHOP__LIMIT","5")]`。不得在请求中改变 profile、猜测本机环境或把值写进生成物。换环境在独立构建中更改 KxComposition 的 profile 并重新发布，每程序集仍只有一个 App，跨部署版本仍须前进。
+- 启用后由组合根根据原始符号直连 Binder、IClock 和 ConfigStore，要求其 Configuration 生成单元有效。若根同时标有 ValidateObject，再要求 Validation 单元，按 F03 生成同步检查。若另有显式无键单例 `IConfigCheck<Shop>`，随后调用它，前一项失败就停止。Shop 未标 ValidateObject，仅用所示 ShopCheck。拒绝重复前缀、跨程序集类型、占用自动快照槽及缺少 ConfigRoot，定位 UseSettings 报 KXBOOT006。生成单例 `IConfigStore<Shop>` 和无键 Scoped `ConfigSnapshot<Shop>`，按精确类型注入。首次解析由同一个 scope 的 Context 调 Capture 一次，入口在按配置分支前先解析，后续请求内共享引用。若需要手工 Binder，撤下对应 UseSettings，按上文注册整条链。
+- 生成的单例 IKxLifecycle 在匿名启动期 await RefreshAsync，通过后才开放业务；同步 DI 工厂不等待 I/O。启动失败清理候选 host，刷新失败保留已发布引用。控制面可显式导出 Store，使用新的匿名上下文刷新，不能从业务入口接受刷新指令。Worker 的借用绑定只走上文 WorkerSources.Create，在每次入口匿名预备并捕获，将快照放入 Boot 的 RequestResources，授权后通过 `host.OpenScope(verified, App.RequestSlot, resources)` 注入，禁止把该 source 交给单例预热。沿用同一配置类型时从 Worker 根撤下对应 UseSettings，由 Scoped 工厂从本次 RequestResources 提供已捕获的快照，按 [Cloudflare 的 CF16](cloudflare.md) 隔离请求。配置包只依赖 Core，Boot 接线代码编进消费者。
 
 ## CFG11 在发布前回答配置来自哪里
 
 应用维护者需要解释生产的上限为何是 5、哪一层提供了坏值，以及删除覆盖项会恢复哪个默认值。[Spring Boot 配置诊断](https://docs.spring.io/spring-boot/reference/features/external-config.html)和 [Origin 查找](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/main/java/org/springframework/boot/context/properties/source/ConfigurationPropertySourcesPropertySource.java#L43)提供参照。Kx 将检查限定在受信部署侧，只对调用方显式提供的候选输入运行，不新增 HTTP 路由。
 
-沿用 CFG10 的 Shop 和 prod。发布器用单独的匿名上下文读取一次候选，再对同一份不可变输入检查。对照编译期 `dotnet kx explain` 时，后者只回答绑定了哪个工厂，禁止用它读取真实环境变量。
+沿用 CFG10 的 Shop，在独立生产构建把 KxComposition 字面量改为 "prod"。发布器用单独的匿名上下文读取一次候选，再对同一份不可变输入检查。对照编译期 `dotnet kx explain` 时，后者只回答绑定了哪个工厂，禁止用它读取真实环境变量。
 
 ```csharp
-var profiles = App.Inputs();
-ConfigInput candidate = await profiles.Select("prod").ReadAsync(start);
-ConfigInspection report = new ShopBinder().Inspect(candidate, clock, start);
+ConfigInspection report = await App.InspectSettings_0Async(start);
 ```
 
-* 主包公开 `enum SettingLayer { Declared, Defaults, Profile, Environment, Absent }`、`sealed record SettingOrigin(string Path, SettingLayer Layer)` 和 `sealed record ConfigInspection(long Revision, IReadOnlyList<SettingOrigin> Origins, string? ErrorCode, string? ErrorPath, SettingLayer? ErrorLayer)`。返回时复制成只读集合，结果只作解释。原 Binder 生成单元增加 `public ConfigInspection Inspect(ConfigInput input, IClock clock, KxContext context, IConfigCheck<Shop>? check = null)`，根类型随声明替换。不变更 IConfigBinder 或 IConfigStore。手写绑定仍可用原 Store 试绑，不能从未知代码推测键来源。
-* 跨程序集调用固定为主包公开静态 `ConfigInspector.Run<T>(ConfigInput input, IClock clock, KxContext context, IReadOnlyDictionary<string,SettingLayer> fallback, Func<IReadOnlyDictionary<string,string>,Action<string?>,T> bind, IConfigCheck<T>? check)`，返回 ConfigInspection。生成 Inspect 按普通叶路径构造静态只读 fallback，缺省声明与空列表为 Declared，缺失可空参数和必需项为 Absent，不登记 SecretName。Runner 复用包内 ConfigInputMerger 并只在检查模式保留层，列表按前缀登记。成功表按合并后的层和 fallback 补齐每个普通叶路径，空表合法。生成的 bind 与普通 Bind 共用转换代码，仅在进入一次叶转换前通知路径、成功后清空，转换失败时在 Runner 捕获前保留路径。通知 null 清空，未登记路径一律忽略，其他错误按下文隐藏位置。禁止通过检查端口截留字典，部署方只能执行本次构建生成的静态回调。
+* 对每个选中 UseSettings 的根，由 Core/Composition 在 App 内生成 `internal static Task<ConfigInspection> InspectSettings_0Async(KxContext start)`，数字按配置前缀 Ordinal 从 0 递增，占名报 KXDI006。与预热共用同一编译期选择和生成槽，禁止另传 profile 或直调候选工厂。拒绝带身份的 start。用独立 `await using var root = new KxRoot()` 和 `await using var scope = root.OpenScope(start)`，只从该 scope 取实际选中的时钟、来源和完整单例检查链。按 Store 规则查停止和源错误，ReadAsync 一次，调用 `new ShopBinder().Inspect(candidate, clock, start, check)`。无候选输入的来源失败按 Store 抛静态异常，禁止伪造 Revision。先释放 scope 再释放 root，不调 StartAsync、hook、RefreshAsync 或业务工厂。预检与正式部署使用不同 root 实例，在各自根内来源、检查链各构造一次，正式刷新重读。切片沿用生产 profile，只应用获准的显式替换。Worker 借用绑定仍限本次调用，用相同 Binder.Inspect 显式传本次候选与检查器。
+* 主包公开 `enum SettingLayer { Declared, Defaults, Profile, Environment, Absent }`、`sealed record SettingLeaf(SettingLayer Fallback, bool IsList)`、`sealed record SettingOrigin(string Path, SettingLayer Layer)` 和 `sealed record ConfigInspection(long Revision, IReadOnlyList<SettingOrigin> Origins, string? ErrorCode, string? ErrorPath, SettingLayer? ErrorLayer)`。返回时复制成只读集合，结果只作解释。原 Binder 生成单元增加 `public ConfigInspection Inspect(ConfigInput input, IClock clock, KxContext context, IConfigCheck<Shop>? check = null)`，根类型随声明替换。不变更 IConfigBinder 或 IConfigStore。手写绑定仍可用原 Store 试绑，不能从未知代码推测键来源。
+* 跨程序集调用固定为主包公开静态 `ConfigInspector.Run<T>(ConfigInput input, IClock clock, KxContext context, IReadOnlyDictionary<string,SettingLeaf> leaves, Func<IReadOnlyDictionary<string,string>,Action<string?>,T> bind, IConfigCheck<T>? check)`，返回 ConfigInspection。生成 Inspect 按普通叶路径构造静态只读 Ordinal 表 leaves，带默认值的标量为 (Declared,false)，列表恒为 (Declared,true)，其他标量为 (Absent,false)，不登记 SecretName。拒绝其他组合。合并阶段 index 仅在首错索引前缀精确命中 IsList=true 时给出规范路径及该层，标量和未知路径一律不定位，三者均不调用 bind。Runner 复用包内 ConfigInputMerger 并只在检查模式保留层，列表按前缀登记。成功表按合并后的层和 Fallback 补齐每个普通叶路径，空表合法。生成的 bind 与普通 Bind 共用转换代码，仅在进入一次叶转换前通知路径、成功后清空，转换失败时在 Runner 捕获前保留路径。通知 null 清空，未登记路径一律忽略，其他错误按下文隐藏位置。禁止通过检查端口截留字典，部署方只能执行本次构建生成的静态回调。
 * 成功时每个声明的普通标量和完整列表各一项，按规范路径 Ordinal 排序。缺省参数、隐式空列表记 Declared，缺失可空参数记 Absent。输入覆盖用最高层，整表替换只记列表路径一次。SecretName 参数始终不入表。三错误字段均空。不输出任何值、秘密名称、未识别键、环境原名、原始异常或输入摘要。仅在检查时建立来源表，Capture 和实际绑定热路径不增加追踪。
 * Run 先检查与 Store 相同的匿名身份和时钟。复用 Store 的输入复制、完整合并、生成绑定、可选 check 和停止检查顺序，检查只接收绑定完成的同一强类型对象，其中 SecretRef 仅含声明名，不读秘密。校验组合与部署时一致，由发布器传入同一个同步校验链，不能用省略校验的记录放行要求校验的根。失败仅返回第一个固定码，Origins 为空。已知路径的 format 标最高胜出层，missing 标 Absent，已知列表的 index 标首次出错层，错误路径仅取声明中的规范字段或列表名。其他错误路径和层均空。传入非匿名上下文抛 configuration.scope，真实取消与截止原样传播，这三类均无报告。其他失败报告保留候选 Revision。完成正式校验次序后 Revision 非正报 configuration.stale，已发布版本的比较留给正式发布。
 * 预检不能改变线上版本、启动应用或代替正式刷新。失败先按 ErrorPath 和 ErrorLayer 修正对应声明或候选，重新检查所有可部署 profile。正式刷新仍按版本和输入规则重新核验。

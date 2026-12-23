@@ -10,7 +10,7 @@
 | --- | --- |
 | `src/Shop/Business/` | 只放业务、RequestResources、WorkerEntry 和 Kx.Generated.App 的用户声明。静态组装、启动与作用域规则和线上一致。按显式相对路径把相同源文件链接进两个消费项目，在各自编译中生成装配，不引用桌面 exe 或复制其生成树 |
 | `src/Shop/Shop.csproj` | Boot 主工程，Program.cs 是托管入口。无绑定的生产构建只能做本地装配检查，不伪造工作成功。tests/worker/Slice.csproj 按 KxSlice=worker 使用同一工程，只有测试分支能注入替身 |
-| `src/Shop.Worker/Shop.Worker.csproj` | N 的独立入口，SharpFlare.Sdk/0.2.1、net10.0-netwasm，显式引用随目标匹配的运行库和适配器，生成器为 PrivateAssets=all。Worker.cs 为普通用户源，直接声明 SharpFlare 识别的 FetchAsync，调用 CF16 的启动、句柄登记、准入、开域及释放。不让另一个生成器去发现刚生成的入口 |
+| `src/Shop.Worker/Shop.Worker.csproj` | N 的独立入口，SharpFlare.Sdk/0.2.1、net10.0-netwasm，与 Shop 同样直接引用 Core、Boot、Providers、Providers.Cloudflare、Cloudflare.Runtime，另引 Cloudflare.Runtime.SharpFlare。生成器为 PrivateAssets=all。按 CF16 的显式 Compile 链接 Business 下同一集合。不引用 Shop，不需要生产友元。Worker.cs 为普通用户源，直接声明 SharpFlare 识别的 FetchAsync，调用 CF16 的启动、句柄登记、准入、开域及释放。不让另一个生成器去发现刚生成的入口 |
 | `src/Shop.Worker/wrangler.jsonc` | main 指向 `build/worker/shim.mjs`，固定 compatibility_date=2026-12-01，本例仅一个名为 OBJECTS 的 R2 槽。工具版本写入宿主独立锁文件。示例本地桶名 orders-local。生产资源映射由部署系统提供，禁止从开发环境自动继承 |
 
 **本地路径。** 进入模板根，先做 `dotnet kx test-slice worker`。再在宿主目录用锁定的 SDK 和本地 CLI。首次独立还原生成并审核锁文件，复验用以下命令。无云凭据时只允许本地模拟。
@@ -52,9 +52,19 @@ npm ci
 
 ## W9 · 按入口比较实际构建资产
 
-`Cloudflare.Runtime` 和 `Cloudflare.Runtime.SharpFlare` 独立支持 CF16。前者无 Kx 项目依赖，后者只依赖前者及指定的上游实现。回执 Worker 不加载数据库 ABI。只有 D1 或 SQLite DO 消费者才显式安装 SQL 端口和 SQL 桥。一个入口同时需要两种能力时分别适配同一次调用的绑定，关闭后两侧都失效。禁止用一个同名端口模拟另一份 ABI。SQL 路径仍须 S3、S6、CF4、F10 和 F26 全部证明。
+`Cloudflare.Runtime` 和 `Cloudflare.Runtime.SharpFlare` 独立支持 CF16。前者无 Kx 项目依赖，后者只依赖前者及指定的上游实现。回执 Worker 不加载数据库 ABI。只有 D1 或 SQLite DO 消费者才显式安装 SQL 端口和 SQL 桥。一个入口同时需要两种能力时分别适配同一次调用的绑定，关闭后两侧都失效。禁止用一个同名端口模拟另一份 ABI。各独立根按下表验收。SQL 组合资格还要按适用后端取得 S3、S6 和 CF4 的真实证据，F10 与 F26 各自判定。
 
 每个入口的审核分开比较直接引用、还原的传递项目、实际编译与发布文件、生成绑定和宿主导入。恢复到工具缓存的 CLI、编译器服务及 SDK 文件不计为应用资源。产物中不允许有测试替身、管理客户端、迁移工具、通用编译器或 MCP 客户端。以审核通过的入口声明选择依赖，未授权能力即使未调用也阻断部署。升级只重建相应的适配器与宿主证据，对外契约保持版本化。
+
+| 根 | W5 按能力重放及独有断言 |
+| --- | --- |
+| 回执 R2 | W7 读取 3 / null、旧包装拒绝。无 SQL、无正文，不跑 S3、S6、CF4、CF9 |
+| D1 | S6 D1 原始序号读取、旧 statement 拒绝。无 DO，不跑 S3、CF4、CF9 |
+| SQLite DO | 本根 S3、S6 DO、CF4 的 SQL 部分（旧 Exec 与同步子事务回滚）。不引 Runtime，不跑 CF9 |
+| R2 与 SQLite DO | 本根 W7、S3、S6 DO、完整 CF4，双路旧包装拒绝。只查 Head，不跑 CF9 |
+| F26 专用组合 | D1 和 DO 两组 S6、S3、完整 CF4、CF9 独立请求正文与 Streaming LifecycleTests。四个独立根的资产及执行证据分别保留，组合运行不代签 |
+
+每根独立执行 W2、W3、W6、W8。W3 使用该根已有异步边界或宿主测试的延迟响应，不为仅同步 SQL 的根引入其他业务绑定。W1、W4 公共标量探针独立运行，SQL 部分只在 SQL 根执行。
 
 ## 证据归属与不可测场景
 
@@ -76,4 +86,48 @@ npm ci
 纯工具、分析器及设计期生成器在构建机运行，设备侧验收的是最终消费程序集。没有适用 ABI 的工具不得通过伪造空 Worker 取得资格。若编译器完全消去了某个待测调用，则该正向路径无有效覆盖，须换成宿主提供运行期输入，校验可见输出与实际调度次数。删除导入的反例必须修改已证明可达的调用，不能只删除未用符号。
 
 
-W6 对实测可达的每个必需导入先核对模块、名称、种类和函数类型索引，再比对有序参数与有序结果的数量及每个类型，最后验证实际配套脚本摘要。负例每次只变更宿主一项，guest 仍为原始合法模块，独立记录变更后清单与父清单的差异。仅报摘要不同或 guest 无效不能证明签名拒绝正确。校验在实例化并执行测试写入之前完成。
+**W6 的宿主输入。** 由宿主维护者先在 `tests/wasm/fixtures/host-abi/` 为目标与脚本版本独立冻结全量表。头部为 target、SharpFlare、NetWasm、适配版本和所有相对脚本路径及 SHA-256，行按 (module,name) Ordinal 唯一，含 kind、有序参数与结果数组（无结果为空）、来源文件和声明位置、实际提供脚本、所属入口及能力。按入口独立列出必需集合。全表与摘要同工具锁审核，不能由待测 guest、interop.json、JS 函数 length 或自报类型填入。未知、同名冲突、缺行或多余导入均拒绝，非函数导入本版拒绝。宿主基线含 SDK 内置、组件低层函数与运行库，另按 CF-Assets 合入已选薄桥。
+
+宿主维护者从 [内建签名](https://github.com/zion-sati/NetWasm/blob/6bb456bed8b27139718147b1a163290faddedbbb/src/NetWasm.Compiler.Wasm/Emission/WasmRuntimeImports.cs#L12-L94)、[等待接口](https://github.com/zion-sati/NetWasm/blob/6bb456bed8b27139718147b1a163290faddedbbb/src/NetWasm.CoreLib/Runtime/InteropServices/Concurrency/WaitableSetImports.cs)、[流与文件接口](https://github.com/zion-sati/NetWasm/blob/6bb456bed8b27139718147b1a163290faddedbbb/src/NetWasm.CoreLib/Runtime/InteropServices/FileSystem/WasiFileSystemImports.cs) 和 [SharpFlare 导入声明](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/Interop/CfInterop.cs#L106-L133) 对照宿主实现逐项登记。wasm32 指针、句柄、状态码用 i32，long 为 i64。同步 status 调用末尾追加描述符地址，返回状态，逻辑结果写入描述符。以 resCreateText 为例，四个逻辑参数对应五个 i32，结果为单个 i32。异步另在描述符前加异步句柄，不能把 Promise 当返回值。
+
+本地 W1 原件的 33 个函数与独立表逐项相符。脚本集合摘要为 `aeb02645882b3e9a36ea941a777d7ed07367b9edbd7e0062f8efe542ccec7fc7`，按相对路径 Ordinal 连接每个 mjs 的路径、TAB、原字节 SHA-256 小写十六进制和 LF，以 UTF-8 求 SHA-256。另在隔离脚本副本计数，workerd 单次 fetch 调 resCreateText 一次。只改此项宿主声明的结果为 i64，静态核对在实例化前命中结果错型。此对照没有运行产品判定器，也不授予其他入口资格。
+
+下表是该 W1 样本独立冻结的宿主类型输入。每行按 ASCII 空格依次为模块、符号、参数、结果，全部是函数，I 表示 i32，L 表示 i64，短横为零项。SDK 低层名称保持原样。其他入口须按其宿主实现另行审核。
+
+```text
+$root [subtask-drop] I -
+$root [thread-yield] - I
+$root [waitable-join] II -
+$root [waitable-set-new] - I
+$root [waitable-set-wait] II I
+cm32p2|wasi:cli/environment@0.3 get-environment I -
+cm32p2|wasi:cli/stderr@0.3 write-via-stream I I
+cm32p2|wasi:clocks/monotonic-clock@0.3 now - L
+cm32p2|wasi:filesystem/preopens@0.3 get-directories I -
+cm32p2|wasi:filesystem/types@0.3 [method]descriptor.read-via-stream ILI -
+netwasm.host.v1 capture_managed_exception_v1 IIIII I
+netwasm.host.v1 error_offer_export I -
+netwasm.host.v1 error_pending_managed - L
+netwasm.host.v1 error_pending_message I I
+netwasm.host.v1 error_take - I
+netwasm.host.v1 interop_copy_string_utf16 II I
+netwasm.host.v1 interop_release_handle I -
+netwasm.host.v1 interop_string_length I I
+netwasm.host.v1 raise_terminal_exception - -
+netwasm.host.v1 report_terminal_exception_v2 IIIII -
+netwasm.host.v1 value_copy I I
+netwasm.host.v1 value_release I -
+sharpflare.host headersCreate I I
+sharpflare.host headersHas III I
+sharpflare.host headersSet IIII I
+sharpflare.host resCreateText IIIII I
+wasi:cli/stderr@0.3.2 [async-lower][stream-write-0]write-via-stream III I
+wasi:cli/stderr@0.3.2 [stream-new-0]write-via-stream - L
+wasi:filesystem/types@0.3.2 [async-lower][future-read-1][method]descriptor.read-via-stream II I
+wasi:filesystem/types@0.3.2 [async-lower][method]descriptor.open-at II I
+wasi:filesystem/types@0.3.2 [async-lower][stream-read-0][method]descriptor.read-via-stream III I
+wasi:filesystem/types@0.3.2 [future-drop-readable-1][method]descriptor.read-via-stream I -
+wasi:filesystem/types@0.3.2 [stream-drop-readable-0][method]descriptor.read-via-stream I -
+```
+
+W6 对每个 guest 导入先核对模块、名称、种类，按导入段的函数类型索引解析类型段（索引仅限该 guest，不跨文件比较），再比对有序参数与有序结果的数量及每个类型，最后验证实际配套脚本摘要。负例每次只变更宿主一项，guest 仍为原始合法模块，独立记录变更后清单与父清单的差异。仅报摘要不同或 guest 无效不能证明签名拒绝正确。校验在实例化并执行测试写入之前完成。

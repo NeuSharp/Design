@@ -37,7 +37,7 @@ public interface IResiliencePipeline {
 ### 顺序、取消和结果
 
 1. `ThrowIfStopped` 在入队、获准、每次调用及延迟后运行。每次逻辑调用保存最早单调截止 D，入口初始化为 `sat(m0 + TotalMs)`。每次成对采样 `(m=timer.ElapsedMs,u=clock.UtcNowUnixMs)`，若有父截止 p，先比较 p 与 u，令 `a = p <= u ? 0 : sat(p-u)`，更新 `D=min(D,sat(m+a))`。无父截止跳过更新。所有队列授权、证明复核、Arm、回调结算与退避决策都按 `remaining = D <= m ? 0 : sat(D-m)` 计算，sat 为 long 饱和运算。UTC 回拨不可放宽已收紧的 D。倒退的单调源报 `resilience.clock_invalid`。无可用计时器或链接能力在进入回调前拒绝。计时器来自宿主异步机制，禁止 Thread.Sleep、阻塞信号量或全局轮询线程。
-2. 顺序固定为总预算及重放证明 → 停收与熔断短路 → 同步取得准入槽和熔断许可 → 重试循环 → 每次预算 → 用户委托。将一次逻辑调用（含退避）作为一个并发槽和一个统计样本，半开探针永远只调用一次。退避期间不释放槽，减少持续故障时新增流量。跨服务组合先选一层所有者，Analyzer 对可见的 RunAsync 内再套多次策略报 `KXRESILIENCE001`，对声明为 Never 却对 Unknown 显式再次调用同一写操作的分支报 `KXRESILIENCE002`。纯可重试委托直接注入，无反射代理。
+2. 顺序固定为总预算及重放证明 → 停收与熔断短路 → 同步取得准入槽和熔断许可 → 重试循环 → 每次预算 → 用户委托。将一次逻辑调用（含退避）作为一个并发槽和一个统计样本，半开探针永远只调用一次。退避期间不释放槽，减少持续故障时新增流量。跨服务组合先选一层所有者，Analyzer 仅对可静态证明内外两层 MaxAttempts 都大于 1 的 RunAsync 嵌套在内层调用处报 `KXRESILIENCE001`，对声明为 Never 却对 Unknown 显式再次调用同一写操作的分支报 `KXRESILIENCE002`。纯可重试委托直接注入，无反射代理。
 3. 每次取 `span=min(AttemptMs,remaining)`，仅在 span>0 时通过 `timer.Arm(span)` 及 `context.Link(timerToken,sat(u+span))` 传入子上下文，计时器只负责取消。始终等待本次回调真正结束，逆序释放 Link 和计时器后才可能再次进入。不承诺硬中断忽略取消的 I/O。超时后迟到的已确认结果保留 Confirmed 与原值，记录超时，不再重试。未确认的超时返回 `resilience.timeout`、Unknown。父取消优先于超时，抛带父 token 的 OperationCanceledException；已确认写入必须在供应商适配层独立记录，取消不能证明未写。没有证据的外部调用按 Unknown 核对。用户抛出的未分类异常保持原异常，不自动重试。
 4. 成功要求 Error=null 且 Confirmed。确认的终态错误不重试。其余仅当 Error.Retryable=true、未到尝试上限、未取消且符合下表时再试。失败 Attempt 不得携带有所有权的 Value，适配器先释放失败响应。RetryAfterMs 负数报 `resilience.invalid_result`。
 
@@ -57,7 +57,7 @@ Closed 保留最近 Window 个完成样本，成功记 0，暂时故障、超时
 
 ### 在线替换
 
-宿主校验新实例后停止向旧实例路由，调用旧实例的幂等 StopAccepting。该方法在准入锁内永久关闭新准入，摘除尚在等待的项，清空等待桶。抢先取得槽的调用按原预算运行至结算，不能取消已提交操作。出队、取消、超时与停收按同一等待项的首次终态转换判胜。锁外撤销等待计时和注册，唤醒被摘除者，统一返回 resilience.busy、Retryable=true、NotSubmitted，既不计样本也不转移到新队列。后到旧实例的有效请求在判熔断前返回同一拒绝。StopAccepting 不阻塞等待活跃调用，宿主须等待所有旧 RunAsync（含被拒等待者）结算再释放依赖。进程崩溃时没有清队回调，重启只重建实例，未决写另由持久层核对。
+宿主校验新实例后停止向旧实例路由，调用旧实例的幂等 StopAccepting。该方法在准入锁内永久关闭新准入，摘除尚在等待的项，清空等待桶。抢先取得槽的调用按原预算运行至结算，不能取消已提交操作。出队、取消、超时与停收按同一等待项的首次终态转换判胜。锁外撤销等待计时和注册，唤醒被摘除者，统一返回 `resilience.stopped`、Retryable=false、NotSubmitted，既不计样本也不转移到新队列。后到旧实例的有效请求在判熔断前返回同一拒绝。StopAccepting 不阻塞等待活跃调用，宿主须等待所有旧 RunAsync（含被拒等待者）结算再释放依赖。进程崩溃时没有清队回调，重启只重建实例，未决写另由持久层核对。
 
 ## RS16 · 只有一个重试所有者
 
@@ -81,12 +81,12 @@ Snapshot 只供当前实例观察。禁止序列化许可、等待者、取消�
 运行库声明 `[assembly: AssemblyMetadata("Kx.Generation", "1")]`。四参构造器默认禁用 ProviderKey。增加五参重载，末参为 `IReplayEvidence evidence`，唯一方法 `long? ValidUntilUnixMs(string key,KxContext context)`。它由固定上游绑定提供，同步查询已经核实的原始授权和去重范围，返回该租户、目标及原操作键的排他截止。无证明返回 null，禁止临时生成或续期。StableKey 只允许 ProviderKey 使用，1..128 个 ASCII 字符 `[A-Za-z0-9_.~-]`。前置验证要求有效截止严格大于 now+总剩余毫秒，失败报 `resilience.replay_unavailable` 且不入队。每次发送前按原始截止与现证明取较早值，并以单调时间限制初始剩余窗口。排队后首发条件不再满足返回同码 NotSubmitted。已有尝试则交回最后的累积证据。适配器须按原键发送完全相同请求，无法固定请求或保证期限内接纳时选择 Never。
 
 - 计次从 1 开始。未知枚举、无 Error 却未 Confirmed、失败带非默认 Value、成功带 RetryAfterMs 均报 `resilience.invalid_result`，不启动下一次。非法 jitter 值报 `resilience.invalid_jitter`。重试时任何一次 Unknown 持续有效，此后某一次 NotSubmitted 不能抵消它。仅同一操作已 Confirmed 才清除不确定性，否则返回最后错误与 Unknown，异常退出由持久调用方保留未决记录。
-- 入队到期取 QueueWaitMs 与总剩余较小者，等时先父取消、再总限、再队列限、最后发槽。总限在首发前耗尽返回 timeout 和 NotSubmitted，重试等待中耗尽则交回已累积结果。busy、queue_timeout、open 和 timeout 的 Error.Retryable=true，重试资格仍须另判。其余配置或协议错误抛 KxException，不采样。回调 OCE 只有父取消或子计时器实际到期才归因，否则保留原异常。
+- 入队到期取 QueueWaitMs 与总剩余较小者，等时先父取消、再总限、再队列限、最后发槽。总限在首发前耗尽返回 timeout 和 NotSubmitted，重试等待中耗尽则交回已累积结果。busy、queue_timeout、open 和 timeout 的 Error.Retryable=true，重试资格仍须另判。停收返回 stopped/false，不得映射为满载、兜底或重试。其余配置或协议错误抛 KxException，不采样。回调 OCE 只有父取消或子计时器实际到期才归因，否则保留原异常。
 - 每次逻辑调用只以最终结果计样。迟到 Confirmed 仍返回原值，但本次记超时失败。及时成功记成功，Retryable 故障或未分类异常记失败，及时非 Retryable 业务拒绝不采样。未到期 Open 与已有探针的 HalfOpen 在队列和并发额度判定前短路，不入等待队列。半开无样本时探针位释放，代数不变，下一调用仍可成为唯一探针。
 
 ## RS14 在上游接口选择具名策略
 
-在 [Boot](boot.md) 模板的 Kx.Generated 命名空间内替换示例根。业务项目引用 Core、Aop、Boot、Resilience 和编译期 Generators。由标准 Starter 提供 IClock，宿主绑定单例 IResilienceTimer 和 IJitter，计时能力须能服务并发调用且不保存请求句柄。以下 PricesClient 只执行一次传输尝试，将提交观察值转换为现有 Attempt。业务方用一次调用取得最终结果。
+在 [Boot](boot.md) 模板的 Kx.Generated 命名空间内替换示例根。此例由 F02 组合工程编译，应用引用 Core、Aop、Boot、Resilience 和 PrivateAssets=all 的 Generators。KxComposition、KxProvide、KxBind、KxExport、KxLife 取 [Generators](generators.md) 注入的 Kx.Generated 声明，KxProxy、KxReplaySafe 与 IKxAsyncAdvice 取 Kx.Aop，Options 与 Resilient 取 Kx.Resilience。由标准 Starter 提供 IClock，宿主绑定 IResilienceTimer 和 IJitter，三者均要求无键且唯一的单例。计时能力须能服务并发调用且不保存请求句柄。以下 PricesClient 只执行一次传输尝试，将提交观察值转换为现有 Attempt。业务方用一次调用取得最终结果。
 
 ```csharp
 [KxProxy("upstream")]
@@ -98,6 +98,8 @@ public interface IPricesClient {
 [Kx.Boot.KxApplication, KxComposition("default")]
 [Kx.Boot.UseStarter(typeof(Kx.Boot.StandardStarter))]
 [Kx.Boot.UseService(typeof(IPricesClient), typeof(PricesClient))]
+[KxBind("timer", typeof(IResilienceTimer), typeof(HostTimer), KxLife.Singleton)]
+[KxBind("jitter", typeof(IJitter), typeof(HostJitter), KxLife.Singleton)]
 [KxExport("Prices", typeof(IPricesClient))]
 internal static partial class App {
     [KxProvide("pricing", KxLife.Singleton, Key="pricing", Profile="default")]
@@ -114,14 +116,14 @@ return result.Value;
 - Resilience 声明 `public sealed ResilientAttribute(string name, ReplaySafety safety)`，只读 Name、Safety，方法上一次且不可继承。名称采用 DI Key 语法，类别必须显式选择。首版自动路径只收闭合 KxProxy 异步单值 `Task<Attempt<R>>`，一个输入和末位 KxContext。ReadOnly 需要 KxReplaySafe 且由声明者保证无副作用。Never 使用单次策略，不接受 KxReplaySafe。ProviderKey 需要逐调用原键与去重证明，使用前述五参构造器和显式 RunAsync；禁止直接用特性猜测这些信息。禁止将同一方法交给 Cacheable 或第二个重试所有者。
 - 生成由 Boot 与 Aop 读取原始方法声明完成，Resilience 仍无独立生成特性。未被同编译 UseService 选中、非法形状/名称/类别、安全声明冲突、显式 KxUse(Resilience,…) 重复均报 KXBOOT005。原有静态误用诊断保留。按 Name 选择同 Key 的唯一单例 Options，未提供时 ReadOnly 使用 `new Options()`，Never 使用 `new Options(MaxAttempts:1)`。同一个名称只对应一个目标操作和安全类别；重复归属报 KXBOOT005。显式 Options 整体替换默认值，按 KxComposition 筛选 Profile。需要动态配置时用手写生命周期在部署预热阶段复制已验证整数并安装管道，禁止把请求快照注入单例。缺所需宿主能力的注册报 KXDI001，歧义 KXDI002。
 - Boot 在启动生命周期校验 Options，构造每个名称的唯一 ResiliencePipeline，Never 若 MaxAttempts 不为 1 即 resilience.invalid_policy，整批不就绪。生成的槽在使用前已准备完成；关闭时按 Boot 排空顺序调用 StopAccepting，在线切换仍按上文先停止旧实例准入。不同 host 不共享计数。需要调用级计时器、外部持有的管道或不同策略替换协议时，撤下方法特性，以手工 KxUse 绑定完整闭合策略，不强制引入 Boot。
-- 代理内生成 internal sealed `Resilience_Fetch(IResiliencePipeline pipeline)`，实现 `IKxAsyncAdvice<long,Attempt<int>>`，阶段 Resilience、Order=0，按完整元数据名参与构造器排序。调用一次 `pipeline.RunAsync<int>(new CallSpec(ReplaySafety.ReadOnly,null), (i, child) => next(child.Cancellation, child.DeadlineUnixMs), call.Context)`。每次尝试只进入剩余步骤。已调用 next 的终态保留完整 Attempt；准入短路时 **没有** next，因 Aop 不允许本阶段正常短路，代理抛带原 Error 的 KxException，保证目标调用 0 次。要求取得首发前 NotSubmitted 结构时直接调用 RunAsync。业务错误、取消与未决写不做默认值降级，是否提供只读兜底由外层显式决定。
+- 代理内生成 internal sealed `Resilience_Fetch(IResiliencePipeline pipeline)`，实现 `IKxAsyncAdvice<long,Attempt<int>>`，阶段 Resilience、Order=0，按完整元数据名参与构造器排序。实现 [Aop](aop.md) 约定的 `public Task<Attempt<int>> InvokeAsync(KxCall<long> call,KxNextAsync<Attempt<int>> next)`，调用一次 `pipeline.RunAsync<int>(new CallSpec(ReplaySafety.ReadOnly,null), (i, child) => next(child.Cancellation, child.DeadlineUnixMs), call.Context)`。每次尝试只进入剩余步骤。已调用 next 的终态保留完整 Attempt；准入短路时 **没有** next，因 Aop 不允许本阶段正常短路，代理抛带原 Error 的 KxException，保证目标调用 0 次。要求取得首发前 NotSubmitted 结构时直接调用 RunAsync。业务错误、取消与未决写不做默认值降级，是否提供只读兜底由外层显式决定。
 
 ### RS15 · 明示只读兜底与失败来源
 
 报价页可以在上游繁忙时显示预先授权的参考价，同时保留失败原因。扣费和库存写入不能使用此入口。主包增加静态类 `ReadFallback`，方法 `Task<ReadResult<T>> RunAsync<T>(IResiliencePipeline pipeline,Func<int,KxContext,Task<Attempt<T>>> read,Func<T> local,IClock clock,KxContext context)`。返回 `sealed record ReadResult<T>(Attempt<T> Original,bool UsedFallback,T? Display)`，泛型均声明 `where T : notnull`，T 为不可变、无释放责任的业务值，local 返回 null 报 resilience.invalid_result。调用 `await ReadFallback.RunAsync<int>(pricing, fetchOnce, () => 90, clock, verified)`。fetchOnce 是单次只读传输，禁止传已带 Resilient 的代理或写操作。手工入口与 RS14 二选一，调用方声明每个委托只读，框架无法静态证明任意委托的外部行为。
 
 1. 仅调用一次 `pipeline.RunAsync(new CallSpec(ReplaySafety.ReadOnly,null),read,context)`。成功返回 Original、false、原 Value。仅当 Error.Code 为 resilience.open、resilience.busy 或 resilience.queue_timeout 且 Observation=NotSubmitted 时，在槽释放后再次 ThrowIfStopped，调用 local 一次，再检查停止条件。返回原 Attempt、true、local 的值。Original 保留原错误和 RetryAfterMs，不能用替代值填回或视为上游确认。
-2. local 只读取已按当前租户和权限核准的本地常量或快照，不做 I/O、不重入管道、不回填权威缓存。其他失败返回 Original、false、default，展示端先查 Error 与 UsedFallback，禁止把整数默认值当作合法报价。父取消、委托异常原样传播，local 抛错不重试。统计分别保留原管道样本与展示层采用替代值次数，不使用业务字段作标签。
+2. local 只读取已按当前租户和权限核准的本地常量或快照，不做 I/O、不重入管道、不回填权威缓存。其他失败返回 Original、false、default，展示端先查 Error 与 UsedFallback，禁止把整数默认值当作合法报价。因停收摘除的等待项和停收后到达的请求均保留 stopped，不读 local，不通过 Inspect 反推失败原因。父取消、委托异常原样传播，local 抛错不重试。统计分别保留原管道样本与展示层采用替代值次数，不使用业务字段作标签。
 
 参照 [Resilience4j Spring FallbackExecutor.execute](https://github.com/resilience4j/resilience4j/blob/f1c3be8e79d09c70d457b2f89c3f89d03f1b5720/resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/FallbackExecutor.java#L24-L40) 及 [testPrimaryMethodExecutionWithFallback](https://github.com/resilience4j/resilience4j/blob/f1c3be8e79d09c70d457b2f89c3f89d03f1b5720/resilience4j-spring6/src/test/java/io/github/resilience4j/spring6/fallback/FallbackExecutorTest.java#L26-L42)。保留显式选用兜底的体验，静态泛型委托取代按名反射，保留原管道回执。
 

@@ -59,7 +59,7 @@ public static class KxPipeline {
 
 接口只能声明普通抽象实例方法，名称唯一，末参必须为非空 KxContext，前面为零个或一个值参数。多个输入使用具名 DTO。无继承、默认实现、属性、事件、重载、泛型方法、引用参数、指针或 ref-like 类型。支持 `void/R/Task/Task<R>/ValueTask/ValueTask<R>/IAsyncEnumerable<R>`；不支持嵌套任务、Task 包流、async void 和自定义 awaitable。ValueTask 只消费一次，桥到 Task 管道再包装返回。可空普通返回值保留可空性。流中禁止 ReplaySafe、Idempotency、Cache、Resilience、Transaction。异步方法禁止 Transaction，单次 D1 batch 放在服务内部。同步 Transaction 槽必须实现精确闭合的 `IKxSyncTransaction<T,R>`。普通同步 advice 放在此槽时生成器在 typeof 报 KXAOP003。若方法为异步或流，先对禁止阶段报 KXAOP005，不再检查该项的策略类型。手写和生成路径每次同步 Invoke 在结构检查后、进入第一步前验证接口和 IsAvailable，缺接口或返回 false 抛 `aop.invalid_chain`，零进入、零写入。IsAvailable 只读当前宿主具备的同步事务能力，无 I/O。实际 Invoke 在每次尝试内取得真实事务，拿不到不得调用 next，目标失败必须回滚并保留原异常。禁止外部 I/O。静态检查无法证明任意目标内部的副作用，须用真实宿主回滚测试约束。
 
-生成同命名空间 `internal sealed <接口名>Proxy : <接口名>`，role 为 Proxy。公开构造参数顺序固定为接口目标、IClock、去重后的各策略具体类型。以 SymbolEqualityComparer.Default 对闭合符号去重，不折叠同一定义的不同实参。先比定义的完整元数据名（命名空间、嵌套 +、元数），再按从外到内、从左到右的实参位置递归比较相同键。数组排在命名类型之后，先比秩再比元素键。形状相同时按相同遍历次序比较每个定义的程序集完整标识，字符串均按 Ordinal。此序同时约束发射器和手写公开工厂，方法重排不改变参数。含流方法时另发一个构造器，前述参数之后追加 `Action<string,string,string> report`，转交每个流调用。原构造器和原 Stream 签名均转交静态空接收器。显式传 null 抛 ArgumentNullException。组合夹具及生产流工厂显式注入接收器。以下是无流示例。
+生成同命名空间 `internal sealed <接口名>Proxy : <接口名>`，role 为 Proxy。代理只有该直接接口，在类上生成 `[global::System.CodeDom.Compiler.GeneratedCode("Kx.Generators.Aop.Proxy", "1")]`。这是 BCL 特性，供 N03、N14 通过类型符号核验本接口代理，其他业务实现没有该标记。生成方法采用 public 隐式接口实现。公开构造参数顺序固定为接口目标、IClock、去重后的各策略具体类型。以 SymbolEqualityComparer.Default 对闭合符号去重，不折叠同一定义的不同实参。先比定义的完整元数据名（命名空间、嵌套 +、元数），再按从外到内、从左到右的实参位置递归比较相同键。数组排在命名类型之后，先比秩再比元素键。形状相同时按相同遍历次序比较每个定义的程序集完整标识，字符串均按 Ordinal。此序同时约束发射器和手写公开工厂，方法重排不改变参数。含流方法时另发一个构造器，前述参数之后追加 `Action<string,string,string> report`，转交每个流调用。原构造器和原 Stream 签名均转交静态空接收器。显式传 null 抛 ArgumentNullException。组合夹具及生产流工厂显式注入接收器。以下是无流示例。
 
 ```csharp
 [KxProxy("catalog")]
@@ -83,6 +83,12 @@ public interface ILookup {
 | KXAOP007 | Aop 前缀与合法 RPC 服务版本或已声明授权操作不一致，定位冲突的 KxProxy 或入口特性 |
 
 上述错误由生成器唯一报告，失败接口不发代理。只有合法的跨域输入才做 007 比对。已由 KXRPC 或 KXSECURITY 报告的非法输入不重复报 007。静态调用误用由 [Analyzers](analyzers.md) 单独报告。不得重复发同一条语义错误。
+
+**A08 联合声明的独立输入。** 引用夹具按程序集简单名匹配，命名空间同名，均带唯一 Kx.Generation=1。各 Attribute 为 public sealed，构造器公开，参数对应同名首字母大写只读属性，不继承。直接读 AttributeData，禁止调用另一特性的发射器或通过已生成表反推合法性。
+
+- Kx.Rpc 提供接口 `RpcServiceAttribute(string name,int major)`、方法 `RpcOperationAttribute(string name,string verb)`，均一次。后者另有可选 init 属性 string? ResourceMember、HttpPath。消费程序集按需重复标记 `RpcGenerateAttribute(Type contract,RpcBinding binding)`，可选 init 属性 bool ClientOnly 默认 false，枚举 Http=0、SignalR=1。服务和操作名分别为全串 ASCII `[a-z][a-z0-9_]{0,47}`，major 1..65535，verb 仅 GET、POST，大小写精确。顶层 public 非泛型接口、普通抽象唯一方法，一个不可空 DTO 和末位 KxContext，返回 Task、Task<R> 或协议流。A08 使用仅含必需 long Id 的公开密封记录和 Task 返回，GET 无复合字段。
+- Kx.Security 提供接口 `AccessSurfaceAttribute()`，方法 `PublicAccessAttribute(string operation)` 或 `RequireAccessAttribute(string operation,params string[] permissions)`，显式入口二选一。RequireAccess 的命名属性 bool TenantRequired、ResourceRequired 默认 false，Match Match 默认 All，可选 string? ResourceMember 默认 null。operation 和各权限用上文 Security 标识语法，受保护入口 1..16 个不重复权限，Match 只能 All 或 Any，显式指定资源成员必须要求资源。A08 只取无资源样本。无显式安全清单时只比较实际提供的声明，不推断手写表。
+- 使用驱动共享的纯声明投影，按方法保留 RPC 与安全各自的存在位、原始合法位及规范 operation。原始合法位来自各域对用户符号的局部声明检查（含重名、签名、字段和标记参数），不含操作间相等性比较。非法原始输入不进入 007 比较，独立 Aop 夹具按相同输入提交手写规范值，真实 RPC、Security 各自报告其结构错误。两域合法时先比 RPC 前缀，错则仅在 KxProxy 报 007，前缀正确才逐方法比授权 operation，错则在对应授权特性报 007；不存在 RPC 时按独立方法名拼接。不得当作第二个权限表冲突再报。源错误修复后重算该接口，不借用上轮结果。
 
 ## 调用、恢复和资源协议
 
@@ -111,7 +117,7 @@ public interface ILookup {
 
 代理传给每一步的 next 绑定当前输入和身份，仅能通过 Link 缩短预算和增加取消来源，内层结束后释放 lease。默认只能调用一次，只有 replaySafe 且位于 Resilience 的 next 可按 1、2、3…顺序重用，次数上界、退避和瞬态分类归 Resilience。每个异步调用跟踪实际进行中的内层 Task；并发重入、越界重放、外层已退出后延迟调用一律拒绝 `aop.invalid_next`。外层返回而内层仍运行时先禁止新调用，等待已启动任务清理，若另有主错保留主错，否则报 `aop.unjoined`。不得以不同线程或未 await 的 Task 脱离调用。捕获 continuations 的状态必须属于本次调用，不能缓存在策略单例内。同步重入和单线程 WASM 上的嵌套回调遵守相同检查。
 
-**流的结束点是枚举终态。** Stream 返回时不取目标，不开启策略。每个返回值仅允许一次枚举，重复报 `aop.consumed`。首次 Move 以枚举器 token 和 Context 建 lease，逐个 Enter，把已成功的非空 exit 压栈，然后才取得目标枚举器。Move 前后检查取消和预算，禁止并发 Move 或并发释放（`aop.busy`），每次最多拉一项，不缓冲。未开始就 Dispose 不触发 Enter。耗尽、失败、取消、主动 break 分别为 Completed、Failed、Canceled、Abandoned，预算耗尽为 Failed。取源、Current 或 Enter 抛错时也退出已经进入的栈。先释放源，再逆序 await 所有 ExitAsync，最后释放 lease。失败时保留第一主错，后续清理异常只交诊断适配器，单独清理失败则整次失败并向外层报告 Failed。完成后的 Dispose 幂等，关闭后再次 Move 返回 false，Current 在没有已交付项时抛 InvalidOperationException。scope 由入口在整个枚举结束后关闭。
+**流的结束点是枚举终态。** Stream 返回时不取目标，不开启策略。每个返回值仅允许一次枚举，重复报 `aop.consumed`。首次 Move 用 `context.Link(enumeratorToken,null)` 建内部 lease，以 lease.Context 停止检查并逐个 Enter，把已成功的非空 exit 压栈，最后执行 `target(input,lease.Context).GetAsyncEnumerator(lease.Context.Cancellation)`。源在 Move 内只等枚举令牌时，父取消和调用方取消都必须能唤醒它。只把原枚举令牌交给源会丢失父取消。Move 前后检查取消和预算，禁止并发 Move 或并发释放（`aop.busy`），每次最多拉一项，不缓冲。未开始就 Dispose 不触发 Enter。耗尽、失败、取消、主动 break 分别为 Completed、Failed、Canceled、Abandoned，预算耗尽为 Failed。取源、Current 或 Enter 抛错时也退出已经进入的栈。先释放源，再逆序 await 所有 ExitAsync，最后释放 lease。失败时保留第一主错，后续清理异常只交诊断适配器，单独清理失败则整次失败并向外层报告 Failed。完成后的 Dispose 幂等，关闭后再次 Move 返回 false，Current 在没有已交付项时抛 InvalidOperationException。scope 由入口在整个枚举结束后关闭。
 
 流清理依次尝试源 DisposeAsync、每层 ExitAsync 和内部 lease.Dispose。没有主错时首个失败成为主错，之后未退出的外层收到 Failed 和同一异常。已确定的取消保留其异常及 Canceled。每个被主错压住的清理异常在执行下一项前同步调用一次 `report(operation, context.TraceId, classification)`，按来源分别使用 `aop.source_dispose_failed`、`aop.exit_failed`、`aop.lease_dispose_failed`。不传异常、消息或输入，不对主错额外报告。接收器抛错就地忽略，禁止递归、重试或改变终态。重复 Dispose 不重复报告。外部 scope 的释放仍由入口处理。
 
@@ -123,8 +129,8 @@ public interface ILookup {
 
 - 外层返回时若内层仍在运行，先等到内层清理完成。外层已有异常则保留该对象，否则报 aop.unjoined，迟到的内层错误单独观测。外层直接返回 next 的 Task 属于正常汇合。若内层 Task 早已完成，管道无法从 Task 反推调用方是否实际 await。此时按完成处理，直接丢弃语法交给 KXANA005。使用屏障区分这两个断言，禁止按延时猜测。
 - Resilience 层和更外层见到 Attempt=1。只有其 next 第 k 次合法占位才让之后的步骤读到 Attempt=k。两次尝试都从本层原始 Context 派生，不能串联上次已取消的令牌或更短的局部截止。目标签名本身没有 Attempt 参数，计数由内层 User 步骤记录。同步事务测试用同步、确定次数的测试策略，不能把异步 RunAsync 阻塞在同步事务里。
-- 异步桥按操作静态绑定 CallSpec。无 ReplaySafe 时 MaxAttempts 必须为 1。只读操作的正常返回映射为 Confirmed，已登记的瞬态读取错误映射为 Unknown 和原 KxError，未分类异常原样抛出。写操作须由资源适配器提供派发证明，无证明时记 Unknown，禁止单凭 Retryable 判为 NotSubmitted。最终失败时若错误来自目标，保留最近一次对应的原异常。准入或熔断拒绝时没有 next，桥抛返回的 KxError 所对应的 KxException，不产生 aop.missing_next。
-- 流只在已链接令牌确已取消且收到对应取消时判 Canceled。无关 OperationCanceledException 判 Failed。取到 true 后在同一次 Move 内读取源 Current 一次再检查预算并发布快照，外部多次读取 Current 不重复调用源。源或某层清理第一次失败令尚未退出的所有外层收到 Failed 和该异常。成功退出的层不重入，已有主错或已确定的取消不会被清理异常覆盖。
+- 手写、返回普通业务值的异步桥按操作静态绑定 CallSpec。无 ReplaySafe 时 MaxAttempts 必须为 1。只读操作的正常返回映射为 Confirmed，已登记的瞬态读取错误映射为 Unknown 和原 KxError，未分类异常原样抛出。写操作须由资源适配器提供派发证明，无证明时记 Unknown，禁止单凭 Retryable 判为 NotSubmitted。最终失败时若错误来自目标，保留最近一次对应的原异常。准入或熔断拒绝时没有 next，桥抛返回的 KxError 所对应的 KxException，不产生 aop.missing_next。
+- 流只在已链接令牌确已取消且收到携带该令牌的取消时判 Canceled。无关 OperationCanceledException 判 Failed。取到 true 后在同一次 Move 内读取源 Current 一次再检查预算并发布快照，外部多次读取 Current 不重复调用源。源或某层清理第一次失败令尚未退出的所有外层收到 Failed 和该异常。成功退出的层不重入，已有主错或已确定的取消不会被清理异常覆盖。
 
 ## 从业务接口调用到静态入口
 
@@ -150,7 +156,13 @@ internal sealed class Find : IFind {
 
 使用 [Boot](boot.md) 可在 App 加 `[UseService(typeof(IFind),typeof(Find))]`、`[KxBind("positive",typeof(Positive),typeof(Positive),KxLife.Scoped)]` 和 `[KxExport("Find",typeof(IFind))]`，时钟取标准 Starter，调用 `App.Find(scope).Read(42, scope.Context)`。Boot 只接线。显式 KxUse 与同阶段同顺序的自动策略冲突须修正声明，不能执行两次。ValidateCall 已有入口所有者时代理不再生成校验。Security 在进入 scope 前执行。
 
-同编译 UseService 的策略形状由原始接口特性确定。Validate、Cache、Resilience 的隐式类按需在代理内各发一个 `internal sealed` 嵌套类型，依次取 `Validate_<方法名>(ValidationChain<T> chain)`、`Cache_<方法名>(ICache<V> cache)`、`Resilience_<方法名>(IResiliencePipeline pipeline)`，均为公开构造，order=0。V 为读取方法缓存的值类型，失效方法用同一缓存值类型。按代理元数据名、加号和嵌套名参与原有构造器排序。调用链和策略语义归领域，装配图显式连到上述输入服务。合成类不成为可查找的运行时服务。阶段不合法由 KXAOP005 优先，显式链本身冲突归 KXAOP004，自动策略和显式声明冲突归 KXBOOT005。
+同编译 UseService 的策略形状由原始接口特性确定。Validate、Cache、Resilience 的隐式类按需在代理内各发一个 `internal sealed` 嵌套类型，依次取 `Validate_<方法名>(ValidationChain<T> chain)`、`Cache_<方法名>(ICache<V> cache)`、`Resilience_<方法名>(IResiliencePipeline pipeline)`，均为公开构造，order=0。V 为读取方法缓存的值类型，失效方法复用该类型且构造器为 `Cache_<方法名>(ICache<V> cache, ICacheEvictionSink sink)`。按代理元数据名、加号和嵌套名参与原有构造器排序。调用链和策略语义归领域，装配图显式连到上述输入服务。合成类不成为可查找的运行时服务。阶段不合法由 KXAOP005 优先，显式链本身冲突归 KXAOP004，自动策略和显式声明冲突归 KXBOOT005。
+
+**A06 自动策略的 v1 调用面。** 三组都由同一驱动投影被 UseService 选中的原始声明，按实际触达的类型逐一核对 public 成员、参数顺序、返回值和可空性。各类型所在程序集和命名空间与下列包名相同，均须唯一 Kx.Generation=1。只有代理或组合根的生成代码引用下列符号，Aop 运行库无新增包依赖。特性均为 public sealed、不继承、单次。
+
+- Kx.Validation 的方法 ValidateCallAttribute() 优先于 DTO 上的 ValidateObjectAttribute()。自动代理只支持单 DTO 的 Task 或 Task<R>，无传输验证所有者时在 Validate 阶段调用 `Task<ValidationResult> ValidationChain<T>.ValidateAsync(T value,KxContext context)`，读取 `bool ValidationResult.IsValid`。无效抛 `new InputValidationException(result)`，有效才 await next()。链公开构造器 `ValidationChain(IValidator<T> local,IReadOnlyList<IAsyncValidator<T>> checks,IClock clock)` 由根调用，调用模式、默认 local 与 VAL09 的选择一致。
+- Kx.Cache 方法 CacheableAttribute(string region,int ttlSeconds) 的可选 Schema 默认 1、Scope 默认 CacheScope.Subject。CacheEvictAttribute(string region) 复用同 Region 唯一查询的键类型、值类型和范围。键类型带 CacheIdAttribute(params string[] members)。此处 V : notnull，查询 Task<V>，失效 Task。以 `new CacheKey<V>(region,schema,PriceKeyCacheId.Create(call.Input),scope)` 创建一次键，替换实际类型名，Proxy Requires 对应 CacheId 单元。不加载其他特性源码。若 `ICache<V>` 支持 `ILoadingCache<V>`，用 `Task<V> GetOrLoadAsync(CacheKey<V> key,int ttlSeconds,Func<KxContext,Task<V>> load,KxContext context)`，load 只调用本次 next。否则依次 `Task<CacheRead<V>> GetAsync(CacheKey<V> key,KxContext context)`、检查 bool Found（命中取 V? Value）、未命中 await next()，正常成功才 `Task PutAsync(CacheKey<V> key,V value,int ttlSeconds,KxContext context)`。失效时先等 next 成功，再 `Task RemoveAsync(CacheKey<V> key,KxContext context)`。删除失败依 CA11 只调用一次 `void ICacheEvictionSink.Record(string code)`，接收器失败仍保留原提交结果。
+- Kx.Resilience 的 ResilientAttribute(string name,ReplaySafety safety) 仅用于单输入、末位 KxContext、返回 Task<Attempt<R>>。ReadOnly 必有 KxReplaySafe，Never 不可标且限单次，ProviderKey 留给显式管道。闭合策略实现 IKxAsyncAdvice<T,Attempt<R>>。调用 `Task<Attempt<R>> IResiliencePipeline.RunAsync<R>(CallSpec spec,Func<int,KxContext,Task<Attempt<R>>> invoke,KxContext context)`，传 `new CallSpec(safety,null)`（第二参数 string? StableKey）、`(i,child) => next(child.Cancellation,child.DeadlineUnixMs)` 和 call.Context。已进入 next 时返回完整 Attempt<R>，保留原 Observation 和 KxError? Error，不套第二层 Attempt。零次进入时以返回的非空 Error 抛 KxException，禁止吞作成功或触发 missing_next。此分支与上文手写业务值桥分开。
 
 [ReflectiveMethodInvocation.proceed](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-aop/src/main/java/org/springframework/aop/framework/ReflectiveMethodInvocation.java#L144) 和 [oneAdvisedObjectCallsAnother](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/test/java/org/springframework/aop/framework/AbstractAopProxyTests.java#L236) 导出嵌套调用验证，A15 要求两个代理显式传递同一 Context，内层失败后外层保留本次操作号，不使用线程局部代理。
 

@@ -20,7 +20,7 @@ OrderDraft copy = OrderDraft.JsonCodec.Decode(body);
 
 输出为 `{"Amount":"1.23","Id":"9007199254740993","Note":"\u6708\u002B"}`。客户端可以发送相同值的未转义文本。传入 `"Note":" "` 能解码，入口验证才产生 /Note、blank。数字型 Id 在验证之前失败。业务方法直接收、返 OrderDraft。原始字节协议另行保留，不得重新编码后拿来验证原请求。
 
-1. 从显式参数、返回值、流元素及上传元素取闭合 T。编译期共享同一字段列表与数字策略，不依赖运行时全局 mapper。遇 KxJson 且本轮源声明时为实际调用它的 Http、SignalR、Rpc 单元添加直接 Requires，引用程序集则验证公开静态 JsonCodec 的类型与生成协议。声明非法绝不降级。入口预检对每个显式版本读取一次静态实例，核实引用和二元组。并发请求只共享无状态 codec，验证结果逐次产生。
+1. 从显式参数、返回值、流元素及上传元素取闭合 T。编译期共享同一字段列表与数字策略，不依赖运行时全局 mapper。遇 KxJson 且本轮源声明时为实际调用它的 Http、SignalR、Rpc 单元添加直接 Requires，引用程序集则验证公开静态 JsonCodec 的类型与生成协议。当前编译的 Requires 若指向完全未登记的单元，由驱动仅在直接请求者报 KXGEN002。若上游已登记且无效，保留源头诊断，按依赖闭包静默抑制所有受影响单元。引用库缺所需公开成员另按 KXGEN002。声明非法绝不降级。入口预检对每个显式版本读取一次静态实例，核实引用和二元组。并发请求只共享无状态 codec，验证结果逐次产生。
 2. Body 是本例的完整 JSON。Hub 选择 arguments 数组的一个范围或 StreamItem.value，SSE 选择 data.value，RPC GET 走规范查询转换，四者均不把外层对象交给 DTO 解码。外层负责媒体、帧上限、未授权时的受限字段提取和停止检查。DTO 构造只能发生在获准后的业务读取。过滤未知键仍需检查内部重复名，拒绝 Jackson 视图、按媒体改变同一 T 的命名策略和运行时 converter。需公开不同字段时声明不同响应记录并显式投影，避免意外返回只供写入的字段。
 3. 消费端用同一字段模型构造 schema。属性按最终线名排序且全部进入 required，nullable 使用 JSON Schema 允许 null 的联合类型。long 与 decimal 均为 string，附 `x-kx-number` 值 int64 或 decimal，int 为 integer/int32，double 为 number/double，数组保留元素可空性和 maxItems=1024。DTO 允许受限未知字段，协议外壳另定。标记根附 `x-kx-type` 和 `x-kx-version`，不向正文写这两个键。JsonPropertyName 覆盖原名，入口启用验证且改名时须有相同 FieldName。AOT 发布核查实际静态调用，不向 BCL 反射串行器兜底。
 4. 应用显式接第三方 JSON 时可在原始 handler 中注入独立手写 IJsonCodec，选定版本后冻结绑定。不可用它替换已标记根的静态成员。破坏兼容的变更另建 OrderDraftV2，先双读再切写。测试切片须从用户声明经真实生成到外部字节，单测 JsonCodec 不能证明协议接线正确。
@@ -31,7 +31,7 @@ OrderDraft copy = OrderDraft.JsonCodec.Decode(body);
 
 对未标记 DTO，消费端独立发射同规则的私有读写逻辑，公开运行包和应用均可没有 Serialization。标记 DTO 的声明程序集直接引用 Serialization，生成器保持私有。应用引用此 DTO 包后应还原 Serialization 以满足公开 JsonCodec 签名，仍不还原声明方的生成器或其他领域依赖。包间调用按真实引用元数据校验，缺失 codec 不生成第二份。信封、签名、授权、重试、压缩和分页均由各协议处理，禁止对协议外壳再套 DTO 生成。
 
-DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其派生类型，包含自定义的 KxException 子类。仅通过本模块的静态失败投影返回允许的字段，禁止序列化异常对象。由当前声明的编译单元报 KXSERIALIZATION004。
+DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其派生类型，包含自定义的 KxException 子类。仅通过本模块的静态失败投影返回允许的字段，禁止序列化异常对象。由当前声明的编译单元报 KXSERIALIZATION004。同一声明节点命中 Security 入口禁传检查且已由该单元报告 KXSECURITY004 时，按驱动的同节点诊断仲裁保留安全诊断，其余命中单元仍提交无效状态并停发。未启用 Security 时独立执行本域检查。
 
 ```csharp
 namespace Kx.Serialization;
@@ -121,6 +121,83 @@ public sealed partial record AuditReceipt(long Id, decimal Amount, string Note);
 * 读取按完整文档验证再构造，避免合法前缀触发用户逻辑。第一遍以固定类型分支验证并丢弃临时标量，不调用用户代码。确认根结束且无第二根后，用同样的输入第二遍从内至外各构造一次，未声明值只消费不构造。借用期间调用方冻结输入。数组按实际元素数增长，单个数组容量不得超过 1024，禁止按声明上限为每个节点预留。写入按 Ordinal 逐属性取值一次并立即验证写入，私有缓冲最终 Flush 成功后才公开结果。无预扫 getter。传递路径包含同一实例两次时按两处 JSON 值分别编码，解码不重建引用身份。
 * 绑定只存在于消费组合根。以 `(TypeId,Version)` 查找时键完全相同且 DTO 和 codec 引用均相同的重复声明折叠，其他重复绑定启动即拒绝。缓存把 Schema 显式对齐请求版本，消息把 Kind 和 Version 显式对齐，RPC 按声明绑定方法和 DTO。先逐项核对配置声明的外层键、DTO 类型、目标版本及 codec 实例。任一项缺失或不匹配，组合根拒绝启动，零接收、零 handler 调用。静态 codec 不跨版本补缺字段。
 * 运行中保留处理历史帧的外层入口。消息按可信来源与原始头的 Kind、Version 精确查表，已知 Kind 的未登记版本按 messaging.unsupported_version 隔离，零解码、零派发。由消息层按租户内 (source,receiptId) 去重保留完整原帧，隔离确认后才 Ack。恢复双绑定不会自动投递。授权重放同一隔离条目时按原帧和原生产者 ID 进入原版本读者，升级只产生内存对象。组合夹具用持久条目状态阻止完成后再次投递，业务去重由消费方按原键和原字节负责。不得由 codec 自行认领消息或承诺恰好一次。
+
+### F28 联合消费入口
+
+`tests/framework/F28/` 的同编译分支直接引用 Kx.Core、Kx.Serialization、Kx.Cache、Kx.Messaging、Kx.Rpc、Kx.Rpc.Http、Kx.Rpc.SignalR、Kx.Http、Kx.SignalR 与私有 Kx.Generators，启用隐式 using 和 nullable。下例与已标记的 Fixtures.V1.Change 分文件编译。仅用无流 Submit，服务使用显式授权清单。桥代码只在测试消费者，主包无协议依赖。
+
+```csharp
+using Kx.Cache;
+using Kx.Core;
+using Kx.Messaging;
+using Kx.Rpc;
+using Kx.Serialization;
+
+[assembly: RpcGenerate(typeof(Fixtures.V1.IChanges), RpcBinding.Http)]
+[assembly: RpcGenerate(typeof(Fixtures.V1.IChanges), RpcBinding.SignalR)]
+namespace Fixtures.V1;
+
+[RpcService("catalog", 1)]
+public interface IChanges {
+    [RpcOperation("submit", "POST")]
+    Task SubmitAsync(Change request, KxContext context);
+}
+
+internal sealed class Body<T> : ICacheCodec<T>, IMessageCodec<T>
+    where T : notnull {
+    private readonly IJsonCodec<T> json;
+    internal Body(IJsonCodec<T> codec, int version) {
+        if (codec.TypeId != "change" || codec.Version != version) throw new ArgumentException();
+        json = codec;
+    }
+    public string TypeId => json.TypeId;
+    public byte[] Encode(T value) => json.Encode(value);
+    public T Decode(byte[] bytes) => json.Decode(bytes);
+    public T Decode(ReadOnlyMemory<byte> bytes) {
+        try { return json.Decode(bytes); }
+        catch (CodecException ex) when (ex.Code != "serialization.construction") {
+            throw new FormatException();
+        }
+    }
+}
+
+internal static class Consumer {
+    internal static MessageTable Bind(Body<Change> codec,
+        Func<KxScope,IMessageHandler<Change>> resolve) =>
+        MessageTable.Create(b => {
+            b.Output("outbox", "change", 1, codec);
+            b.Input("inbox", "change", 1, codec, resolve);
+        });
+
+    internal static (Kx.Http.HttpRoute[], Kx.SignalR.HubMethod[]) Routes(
+        KxRoot root, KxSlot<IChanges> slot, IClock clock,
+        Func<string,object,KxScope,KxContext,Task> validate) =>
+        (new KxGenerated.IChangesHttpServer(root, slot, clock, validate).Routes(),
+         new KxGenerated.IChangesSignalRServer(root, slot, clock, validate).Methods());
+
+    internal static Task<Receipt> SendAsync(MessageTable table, IMessageTransport transport,
+        IClock clock, Change value, KxContext context) =>
+        new MessageBus(table, transport, clock).SendAsync("outbox",
+            new Envelope<Change>("A","change",1,null,null,0,value), context);
+
+    internal static byte[] CacheFrame(Body<Change> codec, Change value, IClock clock) {
+        var payload = CacheWire.Encode(value, codec);
+        return CacheWire.Frame(payload, clock.UtcNowUnixMs, 60, CacheConsistency.Instance);
+    }
+
+    internal static async Task<Settlement?> ReplayAsync(IMessageDispatch dispatch, string id,
+        int attempt, ReadOnlyMemory<byte> frame, KxContext ctx,
+        Func<string,string,ReadOnlyMemory<byte>,KxContext,Task<bool>> isDone) {
+        if (await isDone("inbox", id, frame, ctx)) return null;
+        return await dispatch.DispatchAsync("inbox", id, attempt, frame, ctx);
+    }
+}
+```
+
+1. 组合根先校验各绑定版本、唯一实例和完整读者集合。v1 固定 `var codec = new Body<Change>(Change.JsonCodec, 1);`。Consumer.Routes 传入已注册的 Scoped 服务槽和只允许 catalog.v1.submit 且值为 Change 的显式空验证分支。两种生成客户端用 IRpcHttpChannel 和 IRpcHubUnaryChannel 捕获正文与 arguments，再交真实 [HttpRouter](http.md) / [HubSession](signalr.md)。手写 [IRpcJson](rpc.md) 对照只负责 Read(string) 和 Write(Change)，以严格 UTF-8 接入同一 codec，不代替上述服务端。
+2. 固定时钟 1000，CacheFrame 返回 79 字节。以 `CacheWire.Decode(frame, codec, 1000, CacheConsistency.Instance)` 读回，另用 `CacheWire.Key(new CacheKey<Change>("changes",1,"A"), codec.TypeId, verified)` 比较 Schema=2 的独立键。双读时按旧键的 Schema 选择 codec。
+3. 用 Consumer.Bind 构表，Consumer.SendAsync 经真实 MessageBus 交给计数 IMessageTransport。GetLimits 返回 `new MessageLimits(120000,100,240000)`。SubmitAsync 复制唯一原帧，返回一项 `new Receipt("A",SubmissionState.Accepted)`。以 `new Kx.Messaging.MessageDispatch(table, root, quarantine, clock)` 调用 `DispatchAsync("inbox","r1",1,original,verified)`。验证 MessageTable.Inputs()/Outputs()、Receipt、Delivery.Original、Handler 次数和 Settlement，禁止另拼消息头替代发送。制造坏正文时单独修正帧长，须命中正文错误分支。
+4. J07 把另一 CLR 类型 Fixtures.V2.Change 和 v2 的 Body 同法注册，Input/Output 版本显式为 2，RPC 新建 major=2 的独立接口。撤掉 v1 读者但保留 v1 绑定必须在建表前拒绝。撤掉绑定模拟误部署仅在隔离演练强制执行，正常发布的 MessageRollout.MissingReaders 仍须阻止缺历史读者的候选。IQuarantine.StoreAsync 按已验证租户、来源、receiptId 持久保存原帧与原因，同键同字节返回 Accepted，不同内容拒绝覆盖。恢复后，受信控制器重验授权、重取原帧并按键串行调用 Consumer.ReplayAsync，attempt 递增。isDone 对照同租户、来源、receiptId、原帧，冲突拒绝。只有 handler 把效果与原键、原字节的完成记录一起提交才算完成，单有 Ack 不算。已完成返回 null，重启后再次查持久记录。该夹具不使 Messaging 或 Serialization 依赖具体存储。
 
 ## 版本、领域接入和成熟参照
 

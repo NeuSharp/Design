@@ -51,6 +51,10 @@
 
 `src/Kx.Generators/Pipeline/DtoShape.cs` 由生成器模块维护。按本页 Change DTO 的字段约定，将用户声明或已编译引用投影为含类型身份与有序字段的不可变值，每字段保留成员身份、字段名、类型、可空性、顺序和原始特性常量。位置另走诊断支路。Rpc、Http、SignalR、Serialization 分别调用这个公共读取器，独立校验各自协议，不跨领域目录调用，也不等待另一域发射。已声明 KxJson 的字节定义归 Serialization。共享读取器不生成 codec、不决定传输、不引用任何 Kx 运行库。
 
+驱动 M2 固定 internal `static DtoShape DtoShapeReader.Read(INamedTypeSymbol type, CancellationToken cancellation)`，独立阶段可手写等签名桩。返回 `DtoShape(string TypeKey, ImmutableArray<DtoField> Fields)`，成员为 `DtoField(string MemberKey,string WireName,string TypeKey,NullableAnnotation Nullability,int Ordinal,ImmutableArray<DtoAttribute> Attributes)`。TypeKey 用 Boot 的程序集简单名/完整元数据名与递归闭合参数，数组追加秩后缀，保留各层可空性。MemberKey 取类型键、点和属性元数据名。记录主构造参数顺序（从 0 起），其余公开实例属性按元数据名 Ordinal 续排，线名取显式 JsonPropertyName 或属性名。额外非法成员仍由各域在语义阶段直接检查，禁按 Fields 静默忽略。`DtoAttribute(string Target,string TypeKey,ImmutableArray<string> Arguments)` 的 Target 区分 parameter、property。各参数用带类型键的常量文本，位置参数在前，具名参数按名字排序，字符串按 JSON 转义、整数用不变十进制、数组递归保序。属性按 Target、TypeKey、参数序列 Ordinal 规范化。每个领域再投影自己的相关常量和排序，序列化的线序不可由形参序号推断。G09 的 catalog.change 与 J01 的示例在不同消费者。
+
+当一个有 AccessSurface 的公开入口和多份 DTO 消费声明同时引入同一 CredentialRef 时，按 F08 只在首次引入该禁止成员处报 KXSECURITY004。驱动在诊断支路按同一成员符号身份（位置记录的参数与对应属性合并到 MemberKey）汇总该入口实际命中的禁传违规，抑制同一违规引发的普通字段类型级联，保留各受影响单元 LocalValid=false 和其他独立错误。无命中的 Security 声明时按各领域自己的类型规则处理；不要求安装 Analyzers。
+
 ### G16 一个驱动，按用户声明选择输出
 
 应用直接引用一个 `Kx.Generators` 即获得上述 17 个特性的编译能力。保留单个 DLL 是为了让跨域名称、依赖失效与组合根只仲裁一次。程序集包含各特性编译逻辑，不能据此声称没有装入这些逻辑。按需指应用挑选运行库、输入和输出，禁止运行时传递或额外插件发现。每个领域维护自己目录内的声明读取、签名核对、值模型、输出和最小夹具。跨目录只通过驱动的不可变输入和输出约定交换数据。构建驱动本身不还原领域包，登记和空输入的成本也要测。
@@ -66,13 +70,13 @@
 领域在同一插件的 `Features/<PascalModule>/` 提供 internal static 类，实现 `void Register(IncrementalGeneratorInitializationContext context, KxOutputs outputs)`。命名追踪点为 `Kx.<Module>.Read`、`.Bind`、`.Emit`。驱动提供以下 internal 接口，不向应用导出。领域只注册管线，由驱动最后 Seal。
 
 - `outputs.AddUnits(IncrementalValuesProvider<UnitState> units)` 接收每个所有者唯一的 `UnitState(UnitKey Key, bool LocalValid, ImmutableArray<UnitKey> Requires)`。`UnitKey(string Module,string Owner)` 使用模块名和完整元数据名或 @assembly。无效单元也须提交。Requires 仅列直接调用的当前编译内生成单元，按键 Ordinal 排序去重，不读生成树，不能追踪用户方法体。
-- `outputs.Add(IncrementalValuesProvider<OutputClaim> claims)` 接收本地有效单元的各角色声明，包含键、角色、hint 和新增 C# 名称。`outputs.OnBound(Action<IncrementalValueProvider<BindingSet>> bind)` 登记消费管线。先按本键投影 `BindingSet.CanEmit(UnitKey key)` 和 `BindingSet.Reasons(UnitKey key)`（有序的本地冲突或缺失键），再比较内容。仅 CanEmit 为 true 的单元调用 AddSource。局部错误由读取方报告，依赖失败不另报。签名核对、位置更新与发射分支分开。
+- `outputs.Add(IncrementalValuesProvider<OutputClaim> claims)` 接收本地有效单元的各角色声明，内部构造签名 `OutputClaim(UnitKey Key,string Role,string Hint,ImmutableArray<OutputName> Names)`，`OutputName(string Container,string Name,string Kind,string Signature)`。Container 用命名空间或完整包含类型元数据名，Name 为未转义元数据名，Kind 为 type、method 或 member，Signature 在 method 时是按上文重载等价规范化的泛型元数和参数类型键序列，其他为空。Names 去重前先检查本地冲突。`outputs.OnBound(Action<IncrementalValueProvider<BindingSet>> bind)` 登记消费管线。先按本键投影 `BindingSet.CanEmit(UnitKey key)` 和 `BindingSet.Reasons(UnitKey key)`（有序的本地冲突或缺失键），再比较内容。仅 CanEmit 为 true 的单元调用 AddSource。局部错误由读取方报告。已登记但失败的依赖不另报，未登记必需提供者按 G12 由直接请求者报 KXGEN002。签名核对、位置更新与发射分支分开。
 
 ### v1 诊断清单
 
 以下是与 Analyzers 独立比对的生成器保留 ID。每项由 KX、所列前缀和从 001 到上限的连续三位十进制后缀拼成。驱动维护这份清单，领域新增先更新清单和金标，再登记实现。部分集成时仍保留完整号段，实际发出的描述符只对已登记项查全。
 
-`GEN 004, DI 006, BOOT 006, REPOSITORIES 008, AOP 007, CONFIGURATION 003, VALIDATION 005, SECURITY 004, CACHE 002, SERIALIZATION 005, HTTP 003, SIGNALR 002, RPC 006, MESSAGING 002, INTEGRATION 003, EXECUTION 003, AI 003, HARNESS 002`。另保留独立 SQLite 前缀 SG 001–009，不并入上述驱动。
+`GEN 004, DI 006, BOOT 006, REPOSITORIES 008, AOP 007, CONFIGURATION 003, VALIDATION 005, SECURITY 004, CACHE 002, SERIALIZATION 005, HTTP 006, SIGNALR 004, RPC 007, MESSAGING 002, INTEGRATION 003, EXECUTION 003, AI 003, HARNESS 002`。另保留独立 SQLite 前缀 SG 001–009，不并入上述驱动。
 
 ### 运行库版本
 
@@ -94,7 +98,8 @@ G14 首先用独立消费者的 Core 签名夹具，直接引用 `<PackageRefere
 
 1. 在 KxOutputs 增加 `void AddCompositionInputs(IncrementalValuesProvider<CompositionInput> inputs)` 和 `void OnCompositions(Action<IncrementalValuesProvider<CompositionPlan>> bind)`。Seal 先按根合并输入，一次构建 CompositionPlan，再接上已有 AddUnits、Add、OnBound 的注册，最后封存键集合。只有在 Initialize 期间、Seal 之前可调用两项新接口。OnCompositions 的委托在 Seal 内部合并计划后、封存键集合前执行一次，允许此时登记 AddUnits、Add 和 OnBound。不能在生成回调追加输入。未启用 Boot 时 Core 独立完成合并。
 2. CompositionInput 含程序集、根元数据名、profile、显式绑定、默认候选、装饰器、导出、内部请求、所需单元键和局部合法位。每个绑定保留来源、服务和键、寿命、构造参数与已规范化的构造方式。组合根扫描只认源中 KxComposition。Boot 按同一根读取导入，复用原始声明计算策略形状，Kx.Configuration.UseSettings 与代理上的验证、缓存、弹性信息也只读显式标记。共享投影函数，不建立首轮生成类型的 ISymbol。合成目标和策略由已知构造形状表示。
-3. CompositionPlan 在原有 DI 检查后输出选中项、退让记录、边、稳定槽编号、可达声明、错误归属及额外 Requires。Core/Composition 独占槽和导出，Boot/Application 独占启动方法和注释。两个 UnitKey 同 owner、模块不同。Boot 依赖 Core，原始 Boot 输入无效时合并计划本地失败，双方无输出。Core 直接生成代理构造、验证器调用或配置读取时 Requires 增加对应 Aop、Validation、Configuration 等提供者。按 [VAL09](validation.md) 将需要请求 scope 的操作及 DTO 键投影给各传输单元，以定出 Create 或服务器构造器重载。仅投影签名不产生反向 Requires。只有绑定调用方建立依赖，用户方法体内 new IOrdersImpl 不建立虚假 Requires。声明错误只由原模块报告，最终用户方法体另由 C# 编译器检查。生成器不通过文件相互驱动。
+3. CompositionPlan 在原有 DI 检查后输出选中项、退让记录、每个导出指向的注册 id、每个消费者按形参位置及集合展开顺序排列的依赖 id（保留重复）、稳定槽编号、可达声明、错误归属及额外 Requires。Core/Composition 独占槽和导出，Boot/Application 独占启动方法和注释。两个 UnitKey 同 owner、模块不同。Boot 依赖 Core，原始 Boot 输入无效时合并计划本地失败，双方无输出。Core 直接生成代理构造、验证器调用或配置读取时 Requires 增加对应 Aop、Validation、Configuration 等提供者。按 [VAL09](validation.md) 将需要请求 scope 的操作及 DTO 键投影给各传输单元，以定出 Create 或服务器构造器重载。仅投影签名不产生反向 Requires。只有绑定调用方建立依赖，用户方法体内 new IOrdersImpl 不建立虚假 Requires。声明错误只由原模块报告，最终用户方法体另由 C# 编译器检查。生成器不通过文件相互驱动。
+4. 选中 Boot 后，将 BT08 的测试属性、领域入口槽请求、应保留的 hook、CFG11 预检和 VAL09 的 (Operation,业务参数序号,DTO) 接线作为该根值输入。先建完整计划，再按切片投影启动与发射集合。Boot/Application 只读计划写两类注释，普通 Core 根不产生报告。Core/Composition 独占 App 内 InspectSettings_NAsync、验证委托和传输建表工厂。需调用本轮 Routes、HubMethods、RPC 服务或 AccessRules 时，只由该根 Requires 对应 (Http,@assembly)、(SignalR,@assembly)、(Rpc,接口元数据名)、(Security,入口元数据名)。已编译契约按公开 Export 等签名核对。传输只接受显式参数，不依赖 App，角色数仍为 17 个特性表所列。不得用反向依赖或新插件绕过缺失声明。
 4. 引用库中同名 Starter 仅凭直接 typeof 的已绑定符号读取。构造无效项时不得切换候选求可编译。已发布引用缺公开工厂时用 KXGEN002 处理生成调用，用户自己引用 internal 类型仍由 C# 诊断。单元失效不得保留上次报告。
 
 2026-12-23 在 SDK 11.0.101 的 Roslyn 5.12.0.0 上，两个自建增量生成器分别发 Early（PostInit）、Later（普通输出）及记录语义读取结果。交换注册顺序，两次读取均为 Early=true、Later=false，用户方法体 new Later() 最终编译错误数均为 0。此探针只验证驱动可见性。[BeanRegistrationsAotProcessor.processAheadOfTime](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-beans/src/main/java/org/springframework/beans/factory/aot/BeanRegistrationsAotProcessor.java#L30) 与 [注册与别名测试](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-beans/src/test/java/org/springframework/beans/factory/aot/BeanRegistrationsAotProcessorTests.java#L34-L58) 说明注册和别名可共享一次构图。G14 用同一导出对应同一槽验证。
@@ -185,7 +190,7 @@ internal static partial class Delivery { }
 
 1. KxBind 和 KxProvide 的 Primary 默认 false。把值纳入规范模型、相等性和增量输入。仅在本根过滤 Profile、执行 Starter 退让及显式声明冲突检查之后，按精确服务类型和 Key 分组。自动提供项和 Starter 无此标记。Primary 不使两个有效的默认项或两个 UseService 合法。
 2. 一组至多一个首选。若有多个，在按 id 排序的第二个首选的 Primary 名参上仅报一次 KXDI002，列出该组所有首选 id，该组不再报告派生的标量歧义。即使只有集合消费者也拒绝矛盾声明。无歧义时，单候选直接取用，多候选只有一项为首选时取它，否则每个请求单值的位置各报 KXDI002。此规则适用于构造参数、工厂参数、装饰器的普通参数、导出以及 Boot 的单一时钟，不跨 Key 兜底。缺项和可空规则不变。
-3. Comparison 的公开构造参数为 `IRate preferred, IReadOnlyList<IRate> all`。列表仍为 air、road，标量为 road。同一作用域内 Exports 和列表引用各自的同一最外层装饰槽，首选不会复制注册。列表仍执行全部生命周期与可达性检查。删掉比较出口后只使用标量时，air 不发槽。报告 v1 的 exports 和 dependencies 记录实际选择，不能把仍在列表中的 air 当作已退让默认项。
+3. Comparison 的公开构造参数为 `IRate preferred, IReadOnlyList<IRate> all`。列表仍为 air、road，标量为 road。同一作用域内 Exports 和列表引用各自的同一最外层装饰槽，首选不会复制注册。列表仍执行全部生命周期与可达性检查。保留首选且只删 Compare 导出时，compare 仍参与检查，但它和 air 都不发槽。此时撤回首选，Rate 导出与 preferred 形参各报一条 KXDI002。若连 compare 注册一并删去，则仅 Rate 报一条。Delivery 只产生 Composition。把相同绑定与导出放到标有 KxApplication 的 App 才有 Boot v1 报告，exports 和 dependencies 必须记录实际选择，不能把仍在列表中的 air 当作退让项。
 
 ## 解析、诊断、代码体积
 
@@ -203,6 +208,8 @@ internal static partial class Delivery { }
 | KXDI004 | Singleton 捕获 Scoped 或 KxContext，定位首条违规依赖，附全链 |
 | KXDI005 | 无唯一构造、不可见、不可赋值、未闭合泛型或非法工厂 |
 | KXDI006 | 根、导出名、列表出口、Key、Profile、id、枚举或装饰器顺序非法或重复 |
+
+参数定位优先用当前用户源树内声明。引用程序集构造参数无源时，按当前根的绑定实例回到引入实现的 KxBind 第三个实参或 KxDecorate 的装饰类型实参，定位 typeof 内的完整类型语法。来自外部 Starter 时回到本地 UseStarter 的类型，UseService 同理取目标类型。附完整构造签名及从 0 开始的参数序号，位置不得为 Location.None 或元数据位置。不同入口分别定位，移动或删除标记时按当前语法重取。
 
 按声明格式、解析、循环、寿命依次检查，根遇到错误停止下一阶段，根内同阶段错误按源文件逻辑名、源位置和诊断号排序。定位在用户源码，AdditionalFiles 错误定位在对应输入。结构错误只由 Generator 报告，行为误用归 [Analyzers](analyzers.md)。
 

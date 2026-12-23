@@ -22,10 +22,12 @@ public sealed class RouteDirectory
 
 | 调用 | 决策与失败 |
 |---|---|
-| 构造 | 非空输入。逐项复用 DataSources 对单条记录的格式校验，复制 Route 和 Compatible 并使内部集合不可变。按 Ordinal 建唯一 `(Database,Tenant,Resource)` 索引。相同库与租户的所有候选须同代，至多一条 Direct。相同资源槽复用时 Engine、Generation 和 Fingerprint 必须一致。无效配置抛 ArgumentException，空引用抛 ArgumentNullException。构造全败时仍沿用已核验的旧快照 |
+| 构造 | 非空输入。逐项复用 DataSources 对单条记录的格式校验，复制 Route 和 Compatible 并使内部集合不可变。按 Ordinal 建唯一 `(Database,Tenant,Resource)` 索引。相同库与租户的所有候选须同代，至多一条 Direct。同租户不同库不得复用同一个 Resource，否则即使引擎、指纹、代际相同也抛 ArgumentException。跨租户相同资源槽复用时 Engine、Generation 和 Fingerprint 必须一致。无效配置抛 ArgumentException，空引用抛 ArgumentNullException。构造全败时仍沿用已核验的旧快照 |
 | Resolve | 受信入口先验证身份与库权限。方法调用 `context.ThrowIfStopped(clock)`，核对 SubjectId 与 TenantId 均非空，再精确取 `(database,TenantId,Direct=true)`。即使只剩一条非 Direct 项也禁止推断。无默认库、通配租户或环境变量回退 |
 | ResolveTarget | 同一验证顺序，再精确取 `(database,TenantId,resource)`。只由已核验的分片表或受信部署逻辑调用，禁止直接接收请求、SQL 或模型传来的资源名。Direct 标记不影响精确槽匹配 |
 | 返回 | 每次只返回一个不可变路由描述，零数据库调用。过期与取消保留 Core 原异常。空身份抛 `KxDataException("data.identity",DataOutcome.NotDispatched)`，非法或无对应逻辑名或槽报 data.unbound，均不可重试。身份错误优先于查表。不得通过错误消息泄露任何候选项 |
+
+**发布校验。** Compatible 每项须是不同于当前指纹的唯一合法摘要。目录只检查格式与重复。部署者在发布前按租户、逻辑库、资源、代际、当前指纹及候选旧指纹查独立受信的双向读写审批表，缺一项即禁止发布，不能把配置本身视为审批。Resolve 和 ResolveTarget 只查当前实例的不可变快照，旧实例不会自动感知撤销。目标入口按现行权威登记复核，Data 在 Open、Check 和每次派发前检查 Active。
 
 **交给会话。** 应用入口先授权，再从同一部署快照 Resolve，向 `new DataSources(new[] { route }, clock).Bind(endpoints, committer)` 只交已选的一条。`endpoints` 的键取 `route.Resource`，值取宿主按同一登记核验的实例，未选端口打开次数为零。当前请求由 `DataRequest.Open("orders", verified)` 或 `OpenAsync` 取得唯一会话。再次取得用 `GetOpened`。会话必须持有同一上下文且 `Generation == route.Generation`。读写分离、书签与本地事务归 Data，路由目录不打开副本、不缓存事务。多逻辑库在同一个入口分别选择，收齐所有选择结果后一次 Bind，每库只允许一个结果。多库没有联合事务。
 

@@ -13,7 +13,7 @@ public IAsyncEnumerable<OrderDraft> Events(KxContext context)
     => orders.Follow(context);
 ```
 
-新增 `public static IAsyncEnumerable<StreamEvent<T>> StreamPump.Events<T>(IAsyncEnumerable<T> source,string kind = "item")`。该方法只投影，直连 consumer 用 `StreamPump.CopyAsync(StreamPump.Events(values),sink,clock,context)`。生成的 HTTP 入口把 Events 的结果直接交 SseWriter，Hub 入口直接枚举一次 Guard，RPC 仍由显式接口提供事件形状。已是 StreamEvent 的序列永远不再套 Events。入口未引用 Streaming 时仅针对用到事件的声明报错，普通 HTTP 不变。
+下文两个 Events 重载中，单参固定 kind 为 "item"，显式 kind 走相同检查。该方法只投影，直连 consumer 用 `StreamPump.CopyAsync(StreamPump.Events(values),sink,clock,context)`。生成的 HTTP 入口把 Events 的结果直接交 SseWriter，Hub 入口直接枚举一次 Guard，RPC 仍由显式接口提供事件形状。已是 StreamEvent 的序列永远不再套 Events。入口未引用 Streaming 时仅针对用到事件的声明报错，普通 HTTP 不变。
 
 * 调用时拒绝 null 源，按 Kind 规则检查常量，跨传输保留 kx.end。返回单次投影，二次领取报 streaming.consumed。投影先取得枚举 token，首次 Move 才调用 source.GetAsyncEnumerator(token)。每个 Move 只等待一次底层 Move，true 后只读一次 Current，序号从 1 递增，Kind 固定，Cursor=null。在 long.MaxValue 后仍允许最后一次读到 false，若为 true 则抛 streaming.sequence，不访问溢出项 Current。不缓存历史，不提前探测终点，不建第二份链接。失败、break、取消均由外层 Guard 驱动 Dispose，投影把 Dispose 转交源一次。
 * 只对直接返回 `IRecoverableStream<OrderDraft>` 的 HTTP 方法启用恢复。空 Last-Event-ID 等价 null，重名或非法值报 streaming.cursor。其他返回形状收到非空位置在取服务前报 streaming.unsupported。恢复源工厂按已经核准的租户、主体、资源和过滤器创建，执行 `ReadAfter(cursor,context)`，惰性读取见下文。Hub 与 RPC 通过请求记录的显式 Cursor 传位置，禁止从连接 ID 猜测。只拿到序号的旧版本客户端不能把序号当作恢复位置。
@@ -41,6 +41,10 @@ public interface IStreamSink<T>
 
 public static class StreamPump
 {
+    public static IAsyncEnumerable<StreamEvent<T>> Events<T>(IAsyncEnumerable<T> source);
+    public static IAsyncEnumerable<StreamEvent<T>> Events<T>(IAsyncEnumerable<T> source, string kind);
+    public static Task<byte[]> CollectBytesAsync(IAsyncEnumerable<ReadOnlyMemory<byte>> source,
+        int maxBytes, IClock clock, KxContext context);
     public static Task<long> CopyAsync<T>(IAsyncEnumerable<StreamEvent<T>> source,
         IStreamSink<T> sink, IClock clock, KxContext context);
     public static IAsyncEnumerable<StreamEvent<T>> Guard<T>(
@@ -50,8 +54,8 @@ public static class StreamPump
 
 * 每次调用 Guard 产生仅可枚举一次的序列，重复 GetAsyncEnumerator 抛 `streaming.consumed`。要再次订阅，重新调用源工厂和 Guard。每次订阅只取一次底层枚举器。不缓存或暗中重新枚举一次性源。空源合法。CopyAsync 在 Guard 之上串行写入，成功返回写入数，异常不返回部分成功数。调用者拥有 sink，Pump 拥有本次枚举器及 link。sink 在任务成功前须消费或复制缓冲引用。
 * Sequence 是**本次**订阅从 1 开始的连续正 Int64，与业务持久序号分离。先校验再传给消费者，出现跳号、倒退、重复或上限后还有值即 `streaming.sequence`。到达上限后仍能正常结束。Kind 按 ASCII `[a-z][a-z0-9_.-]{0,63}` 全串校验，错误为 `streaming.kind`。Value 使用 T 的可空性，调用者选择已知闭合类型。序号跨 JS 使用十进制字符串。
-* 无恢复能力的源全部 Cursor 为 null。支持恢复的源每项携带 `[A-Za-z0-9._~-]{1,512}` 不透明定位符。首项确定模式，混用、非法字符、超长或连续两项同一非空值为 `streaming.cursor`。通用层不比较字典序、不持有历史集合。恢复源须确保同一快照内定位符唯一、稳定。恢复请求经原操作重新鉴权，按已验证 tenant、subject、订阅资源、过滤条件、模式版本校验归属。非法或不属于当前订阅统一 `streaming.cursor`，已过保留期为 `streaming.expired`，不支持恢复却提供游标为 `streaming.unsupported`。不泄露其他订阅是否存在。
-* ReadAfter(null) 从现存最早可读事件开始，ReadAfter(c) 跳过 c 对应项。先在存储边界取得高水位 H 和订阅位置，用持久序号顺读至 H，再从 H 后读取。通知仅唤醒重读，不能作为唯一的新增事件来源。遇保留窗口越过尚未读出的持久位置则失败。外部提交游标必须晚于业务消费成功，断开后允许重复，业务侧按持久事件 ID 去重。无限实时流结束只说明订阅关闭，业务终态应有领域事件。Execution、Reliability 或应用拥有存储与重放实现。
+* 无恢复能力的源全部 Cursor 为 null。支持恢复的源每项携带 `[A-Za-z0-9._~-]{1,512}` 不透明定位符。首项确定模式，混用、非法字符、超长或连续两项同一非空值为 `streaming.cursor`。通用层不比较字典序、不持有历史集合。恢复源以已核验的租户、主体、订阅资源、过滤条件和模式版本为订阅键。保留期内同一订阅的同一持久事件跨快照、进程和重订阅必须复用同一 Cursor，不同事件不得共用，位置裁剪后禁止复用旧标识。恢复请求经原操作重新鉴权，按已验证 tenant、subject、订阅资源、过滤条件、模式版本校验归属。非法或不属于当前订阅统一 `streaming.cursor`，已过保留期为 `streaming.expired`，不支持恢复却提供游标为 `streaming.unsupported`。不泄露其他订阅是否存在。
+* ReadAfter(null) 从现存最早可读事件开始，ReadAfter(c) 跳过 c 对应项。先在存储边界取得高水位 H 和订阅位置，用持久序号顺读至 H，再从 H 后读取。通知仅唤醒重读，不能作为唯一的新增事件来源。遇保留窗口越过尚未读出的持久位置则失败。外部提交游标必须晚于业务消费成功，断开后允许重复，业务侧按订阅键和 Cursor 持久去重，应用副作用与去重记录原子提交或使用等价幂等键。不得以 Value 或本次 Sequence 去重。无限实时流结束只说明订阅关闭，业务终态应有领域事件。Execution、Reliability 或应用拥有存储与重放实现。
 * 事件序列不编码通用“出错事件”或“完成项”。正常为 MoveNextAsync=false，协作取消为 OperationCanceledException，预算为 `core.deadline_exceeded`，领域错误保留 KxException。外层必须屏蔽其他异常消息。流订阅取消只释放本次读取资源，对独立作业的取消须走作业命令。
 
 ### S-Product 有界拼接一次性字节流
@@ -93,7 +97,7 @@ NetWasm [v0.17.1 枚举契约](https://github.com/zion-sati/NetWasm/blob/v0.17.1
 
 阅读交付点有三种。**源读出**后只在当前订阅内增加候选序号。**写入成功返回**后增加 CopyAsync 成功写数；它不修改持久位置。**消费确认**由业务订阅方单独提交。通用 Pump 不持有编码器。若 sink 在 WriteAsync 内编码，须区分进入方法、向宿主提交、方法成功返回三个观测点。源读取成功但编码失败时应先停写再释放，记录失败的候选序号，禁止对剩余源继续 Move。若写出已经确定成功又遇到取消，Cancel 终止后续工作，不把已写数据改判为未发送。重放以最后持久确认的位置为准。
 
-不可暂停源队列的容量单位是回调已经交付的、不可变的有效载荷字节，不按 CLR 对象大小或数组容量推测。回调只能提供未编码对象时，须先由宿主声明并执行有界编码，无法给出字节上界则注册失败 `streaming.unsupported`。同时满足项数和字节数两个上限才可入队，在途写占用仍计入上限，写完成或所有权已归还才扣减。对第一个溢出拒绝入队、停止上游、清空未发项并释放，已交给宿主的写等待真实结算。取消与溢出竞争时，首个已登记的终止原因获胜。所有清理动作都只执行一次。
+不可暂停源队列的容量单位是回调已经交付的、不可变的有效载荷字节，不按 CLR 对象大小或数组容量推测。回调只能提供未编码对象时，须先由宿主声明并执行有界编码，无法给出字节上界则注册失败 `streaming.unsupported`。同时满足项数和字节数两个上限才可入队，在途写占用仍计入上限，当前块由桥枚举器持有，写结算后仍可重读 Current。仅在下一次取得读取权的 Move 开始或 Dispose 时清除 Current、归还该块并扣减额度一次。对第一个溢出拒绝入队、停止上游、清空未发项并释放，已交给宿主的写等待真实结算。取消与溢出竞争时，首个已登记的终止原因获胜。所有清理动作都只执行一次。
 
 ## 从订阅到恢复的执行次序
 
@@ -102,4 +106,4 @@ NetWasm [v0.17.1 枚举契约](https://github.com/zion-sati/NetWasm/blob/v0.17.1
 3. 取消回调只发出停止信号，由持有读取权的路径收尾，不在回调栈 Dispose 或执行用户代码。等待中的 I/O 须使用已链接 token。实际 I/O 错误优先保留；无操作错误时在检查点按取消、截止、元数据错误顺序裁定。读取期间取消后返回 true 的值也不得发布。外部释放和内部收尾共享一次性关闭状态。无论源 Dispose 是否失败都在 finally 释放 Guard 内部 lease 并清空 Current。CopyAsync、SseWriter 和其他消费循环捕获首个操作错误，显式等待 DisposeAsync，再以原堆栈抛出主错。禁止用会覆盖写错误的隐式收尾。外层若以另一 lease 开 scope，还要依次尝试关闭 scope、外层 lease，最后才释放宿主父源。
 4. 恢复源必须有按持久位置的有序索引和保留水位。先检查归属，再区分位置无效与过期。取 H 时同时读取最早仍可恢复的边界和通知代数。短读事务只取下一项并复制，交付前关闭事务，不在下游慢写期间持有读锁。过滤后的持久号可以不连续。过期判定依据存储明确的裁剪边界，禁止按序号缺口猜测。H 读尽后先登记下一次唤醒，再复读水位，发现增长即取消登记并继续拉取。无增长且未终止才等待。可能丢通知的源由适配器每 1000 ms 或更短剩余预算复查一次，即使通知丢失也不会永久停在 H。没有计时能力时只允许提供可原子等待版本变化的可靠存储。两者都没有则拒绝注册实时恢复能力，有限快照仍可独立使用。退出时注销唤醒并释放本次等待。
 5. 不可暂停回调桥由宿主提供，入队前在同一个临界区检查剩余字节和剩余项数，先占额度再复制。取消订阅、归还缓冲、完成等待者均在锁外执行。同步退订触发的迟到回调只能归还其持有的资源。完成信号排在已入队数据之后，失败或取消则清空未发项，任一终态后不得复活。
-6. 回调桥与**宿主专用消费循环**共享一个终止状态。首个失败（含 overflow）或取消在上述临界区登记，唤醒等待读取者。循环直接枚举 Guard，每次取下一项前在同一临界区检查终止并取得本次读取权，锁外才 Move。写在途时发生溢出，等待写结算并归还在途缓冲，再检查已登记的主因，抛 `KxException`（`streaming.overflow`），不再 Move。因停源引出的取消或后续写错只作诊断，已确认写仍计一次。正常完成排在队尾，允许排空后 Move 得 false。通用 CopyAsync 只能观察 Move、Write 与上下文，不能从一次写成功推断私有队列已溢出。
+6. 回调桥与**宿主专用消费循环**共享一个终止状态。首个失败（含 overflow）或取消在上述临界区登记，唤醒等待读取者。循环直接枚举 Guard，每次取下一项前在同一临界区检查终止并取得本次读取权，锁外才 Move。写在途时发生溢出，等待写结算，再检查已登记的主因，抛 `KxException`（`streaming.overflow`），不再 Move，finally 等待 Guard.DisposeAsync 触发桥归还最后一块。因停源引出的取消或后续写错只作诊断，已确认写仍计一次。正常完成排在队尾，允许排空后 Move 得 false。通用 CopyAsync 只能观察 Move、Write 与上下文，不能从一次写成功推断私有队列已溢出。

@@ -4,14 +4,63 @@
 
 ## 独立包与执行器
 
-* `Kx.Sqlite` 只带编译期 `Kx.Sqlite.Generator`，后者单独构建并放在前者的 analyzer 资产中，不作为运行库。保留专用生成器这一唯一所有者。框架生成器不得生成第二份 SQL 类型。Schema 文件和用户声明是输入，跨生成器只通过预先编译的引用程序集交换元数据。`Kx.Sqlite.Tool` 负责离线 schema；`Kx.Sqlite.Local` 引用 Sqlite 和本地驱动。普通 C# 程序只用 SQL 包即可 render。
+* `Kx.Sqlite` 只带编译期 `Kx.Sqlite.Generator`，后者单独构建并放在前者的 analyzer 资产中，不作为运行库。Release 项目图严格包含 Sqlite → Sqlite.Generator 的 ProjectReference（OutputItemType=Analyzer，ReferenceOutputAssembly=false），其余直边按 projects.tsv。安装运行图中 Sqlite 无 Kx 运行边，仅随包携带 analyzers/dotnet/cs 下的 DLL。保留专用生成器这一唯一所有者。框架生成器不得生成第二份 SQL 类型。Schema 文件和用户声明是输入，跨生成器只通过预先编译的引用程序集交换元数据。`Kx.Sqlite.Tool` 负责离线 schema；`Kx.Sqlite.Local` 引用 Sqlite 和本地驱动。普通 C# 程序只用 SQL 包即可 render。
 * `Kx.Cloudflare.Abstractions` 提供 BCL 数据库端口。`Kx.Cloudflare.SharpFlare` 实现这些端口。`Kx.Sqlite.Cloudflare` 仅引用 Sqlite 与 Abstractions，Worker 在入口组合。两项数据库端口工程的唯一施工路径是 SQ-BUILD → SQ-PORTS → SQ-BRIDGE，后续[平台扩展](cloudflare.md)不回写它们。**无 Core、DI、Runtime、可靠性或 ASP.NET 运行时依赖**。
 * 固定 [ID1Database、IDurableSqlStorage、能力位和失败证据](../sqlite/runtime/cloudflare.md#binding-contracts)。`CloudflareContexts.D1(ID1Database database)` 与 `CloudflareContexts.DurableObject(IDurableSqlStorage storage)` 均返回 `DslContext`。执行器继续是 `IExecutor`。保留 [事务签名与状态表](../sqlite/runtime/transactions.md) 的 `TransactionResult<T>(Func<DslContext,T> body)`、`Batch(params IQuery[] statements)` 等。能力分开判定，禁止额外的平行 SQL DSL。DO 同步回调不得返回 awaitable。入口同时静态诊断 async void、Task 伪装为 object 及捕获的未等待外部 I/O，运行时检查无活跃子租约；不能静态证明的第三方委托不得套用自动事务切面。
 * D1 只准单语句或预先定长的同一数据库原子 batch。DO 默认使用同步事务；异步事务仅限显式 API、同对象存储和经过探针确认的嵌套组合。跨 handler 的 `await`、消息、文件、远程调用和不同 DO 不能共享事务。D1 Session 与书签只提供独立的顺序读写语义。默认重试次数为零。
 
+**工厂及借用。** BCL 端口和逐序号结果签名逐字采用 Binding contracts。SQL 工厂所在命名空间与各自包名一致，SqliteContexts、CloudflareContexts、SharpFlareBindings 均为 public static。Local 的 `DslContext SqliteContexts.Local(SqliteConnection connection)` 与另带 `SqliteTransaction transaction` 的重载只借用已开 Microsoft.Data.Sqlite 连接。SharpFlareBindings 的 `ID1Database D1(CfD1Database database)`、`IDurableSqlStorage DurableObject(CfDurableObjectStorage storage)` 只在实现包接收 SharpFlare.Bindings 类型。入口拥有返回端口并先于 SDK 资源释放，SQL 上下文只借用。D1 按 Prepare → Bind → RawAsync(token) 读 ColumnNames 与 Rows，不用对象键替换序号。Bind 返回独立租约，结算后逆序释放。DO 在同一 turn 用 Exec → MoveNext → Current，耗尽才取 Metadata，finally 释放 cursor，禁止挂起。父释放立即封闭子访问，已发操作保持到结算。
+
+`Kx.Sqlite.Cloudflare.CloudflareContexts` 保留 `public static D1Session WithSession(this DslContext ctx,string constraintOrBookmark="first-unconstrained")`。同命名空间 `public sealed class D1Session : IDisposable` 提供 `DslContext Dsl()`、`string? GetBookmark()`、`void Dispose()`。只在 D1 主上下文有 Session 位时调用一次 ID1Database.OpenSession，内部借用返回的 ID1Session 作为 ID1Commands，绝不转成 ID1Database 或重新走主库。由包装器独占并释放原生会话。嵌套、交叠、越期、非 D1 或无能力在调用前拒绝。书签原样传递，SessionBatch 能力单独判断。
+
+**单目标冻结。** SQ-CORE 的 `Kx.Sqlite.DslContext` 新增公开实例 `IQuery FreezeMutation(IQuery mutation)`，SQ-DML、SQ-TX 复验。仅接受本库真实语法树，根及每个附着子查询必须同底层租约、配置与原子域，允许相同租约的受控执行视图。唯一写目标为已核验的普通表，INSERT（含单行 INSERT SELECT）、UPDATE、DELETE、限定该表的 UPSERT 可用。静态字段和常量可脱离上下文，子查询须能证明同域、只读和无副作用，允许父行 EXISTS。拒绝外部事务、未知触发器策略、语义不明的函数或节点、raw、视图、DDL、REPLACE、IGNORE、FAIL 和外库。复制语句树与绑定字节，返回不可变 IQuery，只供同域 Batch 或同次事务子上下文执行，派发仍查租约及直接计数。空值 ArgumentNullException，来源不同或不支持 ArgumentException，失效 InvalidOperationException，均零 I/O。
+
+**目录声明。** SQ-GEN 在生成命名空间提供下列最小可编译引用形状，依赖 System.Collections.Generic，实际 getter 返回不可变对象。原表按 Main 中唯一非空 Member 与 `nameof(Tables.Orders)` 匹配，列同理。Name 是原名，过滤对象保留在目录且 Member=null。列序、键序与外键两侧均用原名。Fingerprint 为完整快照摘要，BuildIdentity 为包含选项与转换签名的生成身份，均取小写十六进制。索引、触发器及检查保留原定义，键的冲突策略、列排序规则与外键动作展开为生效值。下列为仓库依赖的成员，完整目录仍须交付 Generated symbol contract 的其他数据。
+
+```csharp
+#nullable enable
+using System.Collections.Generic;
+namespace Shop.Schema;
+public static partial class Tables {
+    public static SqlCatalog Catalog { get; } = null!;
+}
+public sealed record SqlCatalog(string Id, string Fingerprint, string BuildIdentity, SqlSchema Main);
+public sealed record SqlSchema(string Name, IReadOnlyList<SqlRelation> Relations);
+public sealed record SqlRelation(string Name, string? Member, string Kind,
+    IReadOnlyList<SqlColumn> Columns, IReadOnlyList<SqlKey> Keys,
+    IReadOnlyList<SqlForeignKey> ForeignKeys, IReadOnlyList<string> Checks,
+    IReadOnlyList<string> Indexes, IReadOnlyList<string> Triggers);
+public sealed record SqlColumn(string Name, string? Member, string DeclaredType,
+    bool Nullable, bool Generated, string Collation, string? Converter);
+public sealed record SqlKey(bool Primary, IReadOnlyList<string> Columns,
+    string Conflict, bool Partial, bool Expression);
+public sealed record SqlForeignKey(IReadOnlyList<string> Columns, string Parent,
+    IReadOnlyList<string> ParentColumns, string OnUpdate, string OnDelete);
+```
+
+Kind 取 table、view、virtual、shadow。Keys 含主键与所有唯一索引，表达式位置用空串占位且 Expression=true。Converter 取已解析的 CLR 元数据全名，未指定为 null。`names` 项固定 `{"path":["main","orders","status_in"],"name":"InboundStatus"}` 形状，只改 CLR 名。引用基准中的 null! 只供编译，实装返回 null 即失败。
+
 ## S7 · 从迁移到第一条订单查询
 
-下列命令是候选包的消费合同。当前 Kx 的 Hello 样例不提供这两套工具。在已按 [Boot](boot.md) 安装本地工具的工作区创建 data 模板。模板根的工具清单固定 Kx.Boot.Tool 与 Kx.Sqlite.Tool 的各自版本。前者的命令名是 `dotnet-kx`，后者沿用 `kx-sqlite`。模板自带 [订单表与索引](repositories.md) 的 `migrations/001.sql`、已审快照及仓库声明。改表时新增有序迁移，在开发目录显式刷新快照并审查差异。干净的 CI 从已提交文件直接执行检查，跳过写快照那一行。
+**S7 / RP01 唯一输入。** 本页是独立原件。下列 `migrations/001.sql` 和每轮单独写入 `schema/orders.kxsqlite.options.json` 的一行均为 UTF-8 无 BOM，末尾恰一 LF，空格保留。历史 shop 样例独立回放。模板、仓库与 SQL 对下列原字节逐项核对 SHA-256，禁止把任一工具输出当作期望。
+
+```sql
+CREATE TABLE orders(
+ tenant_id TEXT NOT NULL, id TEXT NOT NULL, buyer_id TEXT NOT NULL,
+ status TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
+ created_ms INTEGER NOT NULL, PRIMARY KEY(tenant_id,id)
+) STRICT;
+CREATE INDEX orders_buyer ON orders(tenant_id,buyer_id,created_ms DESC,id DESC);
+```
+
+| 输入 | SHA-256 |
+|---|---|
+| `001.sql` | `526bd2a7e98b3e6887a8a7cb64c7f3471ac97236bf9bab372d5b5a311c1a58f7` |
+| `{"namespace":"Shop.Schema"}` | `d32cc0f6eafcdb0248320408a15e763366a8c86da8d1d225dca04bfff6313d6c` |
+| `{"namespace":"Shop.Schema","dtos":true}` | `a649b579086473fffddf5d326b741fc34715584c48d83235feabb490b64d08e8` |
+| `{"namespace":"Shop.Schema","dtos":true,"daos":true}` | `e8d46b0138337101e78a2b22a3670e34e66be61a251f2a58cb0ca73131ffc443` |
+
+下列命令是候选包的消费合同。当前 Kx 的 Hello 样例不提供这两套工具。在已按 [Boot](boot.md) 安装本地工具的工作区创建 data 模板。模板根的工具清单固定 Kx.Boot.Tool 与 Kx.Sqlite.Tool 的各自版本。前者的命令名是 `dotnet-kx`，后者沿用 `kx-sqlite`。模板自带上述 `migrations/001.sql`、已审快照及仓库声明。改表时新增有序迁移，在开发目录显式刷新快照并审查差异。干净的 CI 从已提交文件直接执行检查，跳过写快照那一行。
 
 ```sh
 dotnet kx new Shop --starter data
@@ -49,7 +98,7 @@ if (row.BuyerId != "u1" || row.Version != 1 || row.Status != order.Status)
     throw new InvalidOperationException();
 ```
 
-独立程序使用 [Local](../sqlite/runtime/local.md) 已打开的专属连接 `connection`，启用上述 DAO 选项。完整键按主键顺序生成。这里 A 是受信夹具常量，真实程序须取已验证租户。DAO 不提供仓库的自动授权、版本策略或软删过滤。
+独立程序使用 [Local](../sqlite/runtime/local.md) 已打开的专属连接 `connection`，启用上述 DAO 选项。导入 Shop.Schema、Kx.Sqlite、Kx.Sqlite.Local，完整键按主键顺序生成。这里 A 是受信夹具常量，真实程序须取已验证租户。DAO 不提供仓库的自动授权、版本策略或软删过滤。
 
 ```csharp
 var sql = SqliteContexts.Local(connection);
@@ -75,11 +124,23 @@ if (dto is null || dto.BuyerId != "u1" || dto.Status != "new" || dto.Version != 
 
 1. **TX 4 的 D1 计数覆盖。** 历史回放仍用 kx_count。当前 SQ-TX 先冻结逻辑项到物理位置及角色的映射。SQ-D1 在最终展开时为每条需要计数的 DML 紧接一条 `SELECT changes() AS kx_count_i`，i 替换成这条辅助 SELECT 在整个 batch 的零基物理位置，十进制无前导零。不给用户投影分配此保留前缀。保持 DML 顺序、绑定、公开端口及单次派发。SELECT 不改变前一条 DML 的 changes()，随后用该值的守卫仍可生效。
 2. 按成功证据、条数、逐位置角色的顺序验证，辅助项必须恰有一行且唯一自有键按 Ordinal 等于预期名称，值为非负安全整数。首个错位即 Decode / InvalidPayload，保留 PhysicalIndex，不交付任何计数。已确认成功保留 SuccessConfirmed / Committed，未确认的已发断线仍为 Unknown。禁止从值组合或元数据推断来源，不声称能识别没有位置标记的相同普通结果互换。
-3. **SERV 2 的部署覆盖。** 成功历史与未决日志分工如下。TX 与 SERV 两项覆盖分别记为 `TX4.framework.1`、`SERV2.framework.1`，修订号、当前条款及向量摘要由框架锁和候选外层清单关联。SQ-TX、SQ-D1、SQ-SERVICES 及所有受影响消费和验收后继必须按覆盖后的有效输入重新出证。原锁、原图及历史账本只读。历史合同本身若另行升级仍按上段流程。
+3. **SERV 2 的部署覆盖。** 成功历史与未决日志分工如下。生效优先级为本页覆盖、未覆盖的历史条款、历史示例。保留 `TX4.framework.1`，本轮公开面逐项裁定升级为 `SERV2.framework.2`，冻结入口与目录补充为 `API3.framework.1`、`GEN3.framework.1`，修订号、当前条款及向量摘要由框架锁和候选外层清单关联。SQ-CORE、SQ-API、SQ-DML、SQ-GEN、SQ-TX、SQ-D1、SQ-SERVICES 及所有受影响消费和验收后继必须按覆盖后的有效输入重新出证。原锁、原图及历史账本只读。历史合同本身若另行升级仍按上段流程。
+
+对于历史条款所称的 SQLite 独立包，解析依赖时以 Release 项目图和安装运行图分别核验，不能用任一图覆盖另一图。
 
 当前 Worker 交付只按 [N 的锁定清单](wasm.md) 验收，运行 U01–U10 基线和故障向量。替换工具链只保留架构边界，未来实际变更时才遵守[成对替换试验](../sqlite/runtime/upgrades.md#paired-upgrade-trial)。冻结同一完整候选的 Sqlite（含 Generator）、Local、Tool、Cloudflare.Abstractions 和 Sqlite.Cloudflare 五套包及符号。Cloudflare.SharpFlare 为第六套，单列实现。升级试验根只替换具体实现与入口，旧根用原六套，两个根都禁用上层源码引用。实测还原后的 DLL 和生成输出与归档同等重要。先按缺证据或验收失败判 `blocked`，公开面、生成内容或行为改变判 `contract-review`，同包选中不同可移植资产判 `asset-review`，仅剩宿主替换且所有比较等价才判 `host-only`。主动更改冻结的应用输入或包字节使该次对照无效，重建全套候选。任何替换均须重新走常规六包验收才能发布。
 
 **SERV 2 的 SQL 边界。** SQ-SERVICES 在隔离测试中保留历史行、未决观察和旧消费者复测向量。SQL 执行器只接受调用者给出的参数化命令。使用同一个原子边界写版本 DDL 和成功历史，失败整批回滚。Local 和 DO 事务结束前检查外键，DO 新事件与 D1 新 first-primary 会话各自独立读回。D1 不放事务控制语句，不能按分号拆文件，超出原子批次能力在派发前拒绝。所有普通连接、生成器、模板启动和 `kx-sqlite snapshot` 都不创建目标历史表、不获取部署权限、不探测迁移工具。
+
+**SERV 公开面逐项覆盖。** `Migration` 与 `Migrations.MigrateTo(Commit)` 及 api.tsv 5332–5343 的 12 个零参成员在 SQL 包保留，返回类型按原映射。只对显式交入且完整验证的隔离快照、历史与候选集工作，禁止构造时访问部署库。按下表核对每个 surface ID 的独立编译和行为。
+
+| 成员 | 独立验收与部署边界 |
+|---|---|
+| From、FromSnapshot、To、Queries | 返回冻结起点、可空快照起点、目标及按版本排序的前向 Queries，1→2 只给 002，缺快照时 FromSnapshot 为 null |
+| Untracked、RevertUntracked | 返回实际结构相对已登记前缀的差异及逆向 Queries。无漂移均为空。加一普通列必须报告该列。不能无损还原时后者抛 NotSupportedException。绝不自动执行 |
+| LogHistory、LogPending、LogUntracked | 只向已配置的诊断监听器依次发送相应脱敏行（版本、状态、摘要），各只读对应集合。未决与成功行不得混淆。无监听器不输出，均不改变历史 |
+| Verify | 只核对给定历史连续性、原始文件摘要及逻辑结构，成功正常返回，篡改、缺口、未决或漂移抛 InvalidOperationException，不构成部署 Ready |
+| Baseline、Execute | 两个入口在独立包均明确抛 NotSupportedException，零派发。禁止自动领养。部署应用仅交给经审核的外部驱动，工具的 apply 另在 F35 验证 |
 
 ## S8 · 部署核验与时间点恢复
 
@@ -98,6 +159,24 @@ if (dto is null || dto.BuyerId != "u1" || dto.Status != "new" || dto.Version != 
 | 来源 | `projection_source(+tenant:T,+id:T, version:I, group_id:T, sort_ms:I, deleted:I, image:B)`，version>0，deleted 为 0/1，含墓碑 |
 | 目标 | `projection_epoch(+tenant:T,generation:I,active:I)`，active 为 0/1。`projection_receipt(+tenant:T,+event_key:T,image:B)` |
 | 目标 | `projection_item` 同来源快照结构，另建 `(tenant,group_id,sort_ms DESC,id DESC) WHERE deleted=0` 索引。image 覆盖全部公开投影字段和代际，查询时核对列与编码一致 |
+
+**仅供 SQL 试验。** 在来源增加下列前三表，在目标增加第四表，末表两端各一份。它们不进入应用迁移。两端分别预填 A、B 的 gate（代 7、活动、pending=0、容量 2）或 epoch（代 7、活动）。
+
+```sql
+CREATE TABLE sq_order(tenant TEXT NOT NULL,id TEXT NOT NULL,v INTEGER NOT NULL,PRIMARY KEY(tenant,id)) STRICT;
+CREATE TABLE sq_publish(tenant TEXT NOT NULL,k TEXT NOT NULL,frame BLOB NOT NULL,PRIMARY KEY(tenant,k)) STRICT;
+CREATE TABLE sq_confirm(tenant TEXT NOT NULL,k TEXT NOT NULL,image BLOB NOT NULL,PRIMARY KEY(tenant,k)) STRICT;
+CREATE TABLE sq_receive(tenant TEXT NOT NULL,k TEXT NOT NULL,frame BLOB NOT NULL,PRIMARY KEY(tenant,k)) STRICT;
+CREATE TABLE sq_guard(n INTEGER NOT NULL CHECK(n=1)) STRICT;
+```
+
+独立帧不使用上层消息编解码。固定 Id=o1、组 u1、排序 100、创建票时间 1000，键 `p1.7.<十进制版本>.o1`。image 是字节 01、代 7 的 i64、026f31、版本 i64、027531、100 的 i64、删除位一字节、值长度 u16、原值的顺序拼接，整数大端，十六进制串表示字节。版本 1、2、3 分别为未删 new、未删 paid、已删空值，文本严格 UTF-8。frame 为单字节 f1 后跟 image。v2 原帧 `f1010000000000000007026f310000000000000002027531000000000000006400000470616964`。冲突只把末字节 64 改 65。大整数用相同布局替换版本。每个下列动作均对完整主键等值匹配，顺序绑定，修改后紧接 `INSERT INTO sq_guard VALUES(changes())`，允许中间只有规定的计数 SELECT。末尾同批 DELETE 清空 guard，不对守卫及清理递归加守卫。
+
+| 原子组 | 顺序与值 |
+|---|---|
+| 来源 | 插 sq_order(T,o1,1)，后续用 (新版本,T,o1,旧版本) 条件更新。按 (T,7) 预占 gate，插 ticket(T,k,1000,image)，按下文插入或更新 source(T,o1,v,u1,100,deleted,image)，最后插 sq_publish(T,k,frame) |
+| 接收 | 先强读 sq_receive(T,k)，同帧跳过，异帧拒绝。缺失才同批插 sq_receive(T,k,frame)，凭据绑定 (T,k,image,T,7) 并检查 epoch，再按下文绑定七列写 item |
+| 核销 | 先在目标核对已提交的 receipt(T,k,image)，再在来源查 sq_confirm(T,k)，同文跳过，异文拒绝。未见才同批插 sq_confirm(T,k,image)、按 (T,k,image) 删票、按 (T,7) 递减 gate。并发唯一冲突整批回滚后重读，不吞异文 |
 
 1. 来源同一事务内，在业务 CAS 后按 tenant、generation、active=1 且 pending<capacity 更新 pending+1，插一张独立票，再按版本写快照。v1 只 INSERT，后续只 UPDATE 同键未删行且版本恰为新版本减一。删除也写完整墓碑。随后插入发布意图。每次直接修改一行，紧邻计数守卫。任一失败令整个事务回滚。核销单独按 tenant、event_key 和原 image 删除一行票，再以同代活动且 pending>0 递减一行。核销去重与两次修改同事务。
 2. 目标 D1 将同租户消费键及原帧登记、凭据插入、投影写入和所有守卫冻结在一个 batch。凭据用 `INSERT … SELECT … WHERE EXISTS` 验证同租户目标代际及 active=1。受控的 UPSERT 等价于下列语句。示例是 SQL 期望，实际通过静态 DSL 构造。直接计数 1 表示限定目标匹配，旧版本物理匹配一次但逻辑快照保持不变，禁止以直接计数推断更新到新版本。

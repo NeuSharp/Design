@@ -84,6 +84,20 @@ P0 在对应基础能力交付前阻断使用。P1 标识需要显式安装或�
 | [Spring AI 模板](https://docs.spring.io/spring-ai/reference/api/prompt.html) 和 [Actuator](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html) | 模板在出网前校验，观察端只查状态，审批和持久执行继续按 [Harness](harness.md) 的专门运行协议。健康、就绪、用量各自受权 | 观察者重连执行工具、导出失败掩盖业务故障、状态查询增加外部费用 |
 | [Boot 测试切片](https://docs.spring.io/spring-boot/reference/testing/spring-boot-applications.html) | [Testing](testing.md) 固定替换目标、独立构建、完成协议及生产产物检查。Boot 工具只在开发机运行 | 替换未匹配却增加新服务、进程退出零但测试没有完成、默认 apphost 失败 |
 
+## 从安装到维护，应用作者需要做哪些决定
+
+将 [Spring Boot 的 starter](https://docs.spring.io/spring-boot/reference/using/build-systems.html)、[自动配置的条件退让](https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html)、[按领域切片](https://docs.spring.io/spring-boot/appendix/test-auto-configuration/slices.html)及 [Spring Modulith 的依赖验证](https://docs.spring.io/spring-modulith/reference/verification.html)落实到以下用户操作。Kx 使用显式项目和构建期解析，没有 JVM 运行时扫描。应用指定业务接口、策略、授权范围和部署资源，框架负责装配顺序、版本匹配、错误归属、取消与清理。只有跨物理资源、外部效果未知或缺少必要能力时，应用才需要改变业务流程或走人工核对。
+
+| 从哪里出发 | 首次成功与加装能力 | 变更和恢复时必须能看见的结果 |
+| --- | --- | --- |
+| minimal 或已有工程 | 用原入口借入现有服务，显式提供者覆盖同键默认项。根工程隔离测试源文件和测试程序集，既有版本管理策略继续生效 | 对照构建解释与运行时配置预检。默认项未构造，显式选择的工厂和校验链一致。旧工程撤出测试接入后仍由原入口启动 |
+| web | 订单方法、授权资源、校验规则各声明一次。加 RPC、Hub 或 Worker 时，入口复用操作标识和业务声明。传输层只做资源提取、解码、投影和终态处理 | 必需生命周期跟随所选根。web 切片不启动无关后台服务。入参错绑、无权、缺少必须的 hook 在业务调用前可定位。可选字段升级后新旧客户端并存 |
+| data | 本地订单查询和回滚后加可靠提交。Local、D1 与 SQLite DO 共用业务命令，切换提交适配、绑定和迁移清单。主库写与会话续读、投影可见性分别报告 | 读者能区分已提交、未确认、投影未追上。恢复后同键重取原结果，列表顺序与权威库相同。跨桶操作显式走迁移或投影。恢复工具在宿主外运行 |
+| worker 与 jobs | 入口只登记绑定、处理器、作业定义和调度规则。可靠转发保留原始请求，分区进度属于具体运行 | 丢应答后能按原键核对。重复部署不重排旧槽。停收后能分页找到暂停和待核任务，再决定是否可撤旧定义 |
+| ai | 本地脚本模型先跑通工具循环，按需增加持久化、审批和 MCP。调用方无需构造持久帧或猜待办键 | 审批人重启后仅凭授权身份列出待办。权限或工具定义变化阻断旧批准。显示已确认和待核费用，遥测重试不重复业务调用 |
+
+模板的原样运行、显式替换、注入故障、冷启动恢复、删除扩展后再构建分别取证。一个模板的通过不能代表另一个模板。每次只替换一个因素，保留解释报告、入口计数、首次提交与恢复后的状态差异。云环境缺失时只能认定本地能力。
+
 ## 组合规则的来源和适用范围
 
 * [Spring Modulith](https://docs.spring.io/spring-modulith/reference/verification.html) 约束依赖方向和公开接口。Kx 以直接项目和独立消费测试表达，额外检查不成环的隐式引用。发布层参考 [NuGet PackageReference 的资产控制](https://learn.microsoft.com/en-us/nuget/consume-packages/package-references-in-project-files#controlling-dependency-assets)，将编译工具、运行时库与独立工具分开核对。

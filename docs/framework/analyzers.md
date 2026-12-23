@@ -58,6 +58,8 @@ SDK 11.0.101、Roslyn 5.12.0.0 本地语义探针在两个方法分别写 `_ = G
 
 ### N15 按可用签名安装规则
 
+M2 的驱动向同一程序集内 `Features/<PascalModule>/<PascalModule>Rules.cs` 提供固定接入点。DataRules、ReliabilityRules、ResilienceRules 均为 internal static 类，各自给出 `internal static ImmutableArray<DiagnosticDescriptor> Descriptors { get; }` 和 `internal static void Register(CompilationStartAnalysisContext context, ImmutableDictionary<string,ISymbol> symbols)`。KxAnalyzer 固定顺序合并基础表与当前已交付类的 Descriptors，按 ID Ordinal 校验唯一，不能以依赖缺失删减描述符。CompilationStart 内 KnownTypes 解析上表所需符号，将只属于本次编译、当前领域的不可变字典交给 Register。字典键统一为 `symbol.ContainingAssembly.Name + "/" + DocumentationCommentId.CreateDeclarationId(symbol.OriginalDefinition)`，值为所绑定类型或成员的原定义，无文档 ID 不入表。驱动提供 `internal static string KnownTypes.Key(ISymbol symbol)` 和 `internal static bool KnownTypes.TryGetMethod(ImmutableDictionary<string,ISymbol> symbols,string assembly,string declarationId,out IMethodSymbol? method)`，后者接收完整文档 ID。未成功绑定的项不入表，桥缺失不删除基础项。只有至少一个入口完整的领域才调用一次 Register，该类按已绑定分支登记 OperationAction 或 OperationBlockStartAction，不能持有跨编译状态。独立夹具使用相同接口，不额外导出插件或运行库。
+
 PriceBook 不使用生成器，只给本项目安装分析器和 Core。对 `_ = scope.DisposeAsync()` 仍在 DisposeAsync 上报告 KXANA006。插件只携带规则，不提供任何领域实现。SupportedDiagnostics 是发布时已登记描述符的并集，不能因当前引用集改变。每次 CompilationStart 按上表独立绑定，只有满足当前分支条件才注册该分支的操作回调。共用回调只分派至已绑定规则。无 Kx 类型时允许有编译开始检查，不注册领域操作检查。未加载某个桥时禁止让同领域的基础规则一起失效。
 
 [Projection](projection.md) 是 Data 分支可选的同步消费者。`Kx.Data.Projection.ProjectionStore` 必须是该程序集的 public sealed class，返回与第二形参分别为同一程序集的 `Kx.Data.Projection.ProjectionStamp`、`Kx.Data.Projection.ProjectionImage`，第一形参精确等于当前 Data 的 IWriteSet。两程序集分别核对协议。认定对象仅为该实例方法的形参序号 0，具名实参换序仍按参数绑定。旧命名空间、同名异包、静态扩展、错返回值或 ref 参数都不能进入这个集合。没有绑定成功不等于已证明逃逸，KXDATA002 仍只在已规定的逃逸位置报告。测试必须同时观察绑定集合与实际诊断。
@@ -68,7 +70,7 @@ PriceBook 不使用生成器，只给本项目安装分析器和 Core。对 `_ =
 
 | 编号与级别 | 触发边界、位置和修正 |
 | --- | --- |
-| KXANA001 Error | static 字段或自动属性的直接声明类型为 KxContext、KxScope、KxContextLease，或给任一静态字段/属性直接赋上述类型含装箱。仅有可报告的用户字段或自动属性声明时，在其标识符报告并合并对应写入。其余写入报完整左侧。只允许显式参数或调用级所有权，readonly 也违规。KxRoot 和不可变 KxSlot<T> 不在该规则内 |
+| KXANA001 Error | static 字段或自动属性的直接声明类型为 KxContext、KxScope、KxContextLease，或给任一静态字段/属性直接赋上述类型（含到 object 的内建引用转换）。仅有可报告的用户字段或自动属性声明时，在其标识符报告并合并对应写入。其余写入报完整左侧。只允许显式参数或调用级所有权，readonly 也违规。KxRoot 和不可变 KxSlot<T> 不在该规则内 |
 | KXANA002 Warning | 在已知具体实现上直接调用映射到 `[KxProxy]` 接口 `[KxUse]` 方法的成员。用 FindImplementationForInterfaceMember 匹配，包含直接 new 后调用。位置是调用成员名。改为注入由组合根提供的代理接口。接口变量不推断来源，直接强转 new 出来的已知实现见 N14 |
 | KXANA003 Warning | 在同一实现内部通过隐式 this、显式 this、base 或 N14 规定的单次 this 强转调用上述受拦截成员。定位被调成员名。拆为另一个代理依赖或显式调用所需规则，禁止给出重新注入自身形成环的修复建议 |
 | KXANA004 Error | KxNext<R>、KxNextAsync<R> 类型值直接存入字段、属性、作为返回值或被 lambda/局部函数捕获后逃逸。首三项定位值表达式；捕获仅判定返回或字段/属性赋值中的匿名函数，以及直接将捕获的局部函数转为返回或存储 delegate 的情况，位置为最早捕获的 next 引用。改为当前调用内直接调用并等待 |
@@ -80,6 +82,7 @@ PriceBook 不使用生成器，只给本项目安装分析器和 Core。对 `_ =
 ### 调用者写法与精确定位
 
 - KXANA001 由字段和属性的 SymbolAction 检查直接类型，跳过自动属性的隐式后备字段。另用 IFieldInitializerOperation、IPropertyInitializerOperation 与 ISimpleAssignmentOperation 检查扩大到 object 等类型的直接赋值。初始化器定位声明名，普通赋值定位完整左侧。按目标符号、DeclaringSyntaxReferences 和当前树的生成代码判定预先计算声明能否报告，不能用“声明回调是否已经运行”去重。只有直接受限类型的用户字段或自动属性具备可报告声明，初始化与后续写入均合并到该声明。手写 setter、生成 partial 中的声明、引用程序集成员不具备本地声明位置，每次直接用户写入均报完整左侧。普通实例字段不在 001 范围。
+- KXANA002 在普通具体接收者与 N14 单层强转两条路径均先排除该接口自己的生成代理。要求同一程序集、同命名空间、名为接口名加 Proxy 的 internal sealed 非泛型类，唯一直接接口精确等于当前 KxProxy 接口，且其类型上存在 BCL `System.CodeDom.Compiler.GeneratedCodeAttribute("Kx.Generators.Aop.Proxy","1")`，按实际符号及两个构造常量识别。仅凭文件名、后缀、其他工具标记或另一个接口的代理不能豁免。此约定用于减少误报，用户仿写标记不能作为安全证据。
 - KXANA002/003 对具体接收者的 AllInterfaces 中标注代理的接口求实现，去除构造泛型差异后沿 OverriddenMethod 核对继承链，不凭名称合并隐藏方法。base 调用从当前实现类型开始匹配。this 调同一方法与 this.other 调另一实例分开，只有前者报 003。单次直接接口转换按 N14，普通接口变量不推断实参来源。多接口映射同一成员按源码位置只报一次。
 - KXANA004 对匿名函数及局部函数按外层参数或局部变量的符号比对，先找真正的捕获，再定位返回或赋给成员的委托。返回委托调用后的正常结果不算逃逸。KXANA005/006 要求最外层为表达式语句或赋值目标为 IDiscardOperation，名为下划线的真实局部变量按保存处理。直接 `next()` 定位 next，显式 `next.Invoke()` 定位 Invoke。对 `await next()` 和 `return next()` 不报告。Task 是否已完成不改变此静态判断。
 - 六条基础规则的英文标题依次为 `Static request state`、`Concrete proxy bypass`、`Self invocation`、`Escaped continuation`、`Discarded invocation`、`Discarded disposal`。消息模板统一为 `{0}. {1}`。参数 0 是最内层目标成员名或被捕获的变量名，不含实参。参数 1 依次固定为 `Pass request state explicitly.`、`Call through the proxy interface.`、`Move this call to a separate proxied service.`、`Keep next within the invocation.`、`Await or return the invocation.`、`Await disposal.`。作用域错误不能将租户值作为参数。
@@ -88,7 +91,7 @@ PriceBook 不使用生成器，只给本项目安装分析器和 Core。对 `_ =
 
 用户把 `this.Read(...)` 改成 `((IFind)this).Read(...)`，仍然绕过了代理。接入时应从一次构建定位到具体调用，提供拆分或注入代理的修复路径。沿用 KXANA002、003 的消息、级别和抑制策略，发版记录注明扩大了 Warning 范围。对齐 [AbstractAopProxyTests](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/test/java/org/springframework/aop/framework/AbstractAopProxyTests.java#L316-L324) 给出的原目标与代理调用差异，并以 [A16](aop.md) 的运行计数复验。
 
-- 先用正常绑定的 IInvocationOperation，要求成员属于实际 KxProxy 接口且自身有 KxUse。实例经括号剥离后必须恰为一个显式 IConversionOperation，语法为强制类型转换，目标是该接口，转换为内建引用转换、非用户定义。只取直接 Operand。接收者为当前实例的 IInstanceReferenceOperation 时，对源类型按接口映射核验实现，报 KXANA003。为明确的 IObjectCreationOperation 且有已绑定具体实现时同样核验，报 KXANA002。位置只取成员名 Read。每个调用只归一个分支。
+- 先用正常绑定的 IInvocationOperation，要求成员属于实际 KxProxy 接口且自身有 KxUse。实例经括号剥离后必须恰为一个显式 IConversionOperation，语法为强制类型转换，目标是该接口，转换为内建引用转换、非用户定义。只取直接 Operand。接收者为当前实例的 IInstanceReferenceOperation 时，对源类型按接口映射核验实现，报 KXANA003。为明确的 IObjectCreationOperation 且有已绑定具体实现时同样核验，排除上文的对应代理后报 KXANA002。位置只取成员名 Read。每个调用只归一个分支。
 - `((IFind)(object)this)`、as、条件接收、dynamic、跨方法、多层转换和接口变量不进入这一新增分支。原有具体接收者规则仍适用。接口参数、正常注入的代理或生成的转发代码均不得被本分支误报。将查询移至独立的受代理服务再注入接口，禁止以中间变量掩盖仍直接调用自己的代码。运行负例必须能揭露别名绕过。
 - 使用新项目或现有项目先在独立负例文件中验证已加载的分析器确实命中已知错误。用 build 的实际诊断和对应源码位置核对，移除负例再构建。未加载、禁用、协议不兼容或未回调造成的两次零诊断不具备接入资格。
 
@@ -99,7 +102,7 @@ PriceBook 不使用生成器，只给本项目安装分析器和 Core。对 `_ =
 | 规则 | 操作和定位 |
 | --- | --- |
 | KXDATA001 | IDataWork.CommitAsync 的 stage 及两种 Transaction 的 body 只接受直接同步 lambda 或本次编译可核验的同步方法组。异步、不透明、动态绑定及延迟结果按下列规则拒绝，每个调用至多一条 001 |
-| KXDATA002 | CommitAsync 的 IWriteSet 参数按 KXRELIABILITY002 同样边界检测直接或捕获逃逸，定位首次逃逸引用。同步调用 ExpectOne、Publish、StageInsert、StageUpdate、StageDelete 以及 ProjectionStore.Stage 的 writes 直接实参均合法。按绑定形参匹配，写者预存至外部槽或被保存的闭包捕获仍拒绝 |
+| KXDATA002 | CommitAsync 的 IWriteSet 参数按 KXRELIABILITY002 同样边界检测直接或捕获逃逸，定位首次逃逸引用。同步读取 AuditUnixMs、调用 RequireSession、ExpectOne、Publish、StageInsert、StageUpdate、StageDelete 以及 ProjectionStore.Stage 的 writes 直接实参均合法。按绑定形参匹配，写者预存至外部槽或被保存的闭包捕获仍拒绝 |
 | KXDATA003 | CommitAsync 的同步 stage 中直接再次调用 IDataWork.CommitAsync 或 Transaction，定位内层成员名。Transaction 的 body 内允许同步传播调用 |
 | KXRELIABILITY001 | IAtomicStore.CommitAsync 或 ISqliteAtomicStore.CommitSqliteAsync 的 stage 为 async lambda、async 匿名方法或已解析 async void 方法组。标出 async 关键字，方法组标出引用名 |
 | KXRELIABILITY002 | stage 的 writer 参数直接赋给字段、属性，赋给回调外部变量，或在被保存到字段、属性或外部变量的委托中被捕获。定位首次逃逸的 writer 引用。对合法的 Put、Enqueue、ExpectOne 调用无诊断 |

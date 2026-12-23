@@ -14,7 +14,7 @@ Kx.Core 仅以 BCL 的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Genera
 | 同上 | `KxContext WithIdentity(string subjectId, string? tenantId)`，`KxContext Child(CancellationToken cancellation, long? deadlineUnixMs)`，`KxContextLease Link(CancellationToken additional, long? deadlineUnixMs)`，`void ThrowIfStopped(IClock clock)` |
 | `class KxContextLease : IDisposable` | `KxContext Context`，`void Dispose()` |
 | `interface IClock`，`interface IIdSource` | 分别为 `long UtcNowUnixMs` 和 `string NewId()`。ID 是非空、不透明的技术 ID，唯一性范围由适配器标明。TraceId 使用单独的格式校验 |
-| `sealed record KxError(string Code, string Message, bool Retryable = false)` | `Code` 由模块持有，按小写 `module.reason` 登记。Message 只放静态安全消息，绝不含凭证、原始 SQL 或用户输入 |
+| `sealed record KxError(string Code, string Message, bool Retryable = false)` | 保留位置构造参数名、默认值、解构与结构相等，显式声明三个同名仅 get 属性并以相应构造参数初始化。Code、Message 为 null 时分别在构造期间抛 ArgumentNullException，参数名保留大小写。禁止由编译器生成公开 init。`Code` 由模块持有，按小写 `module.reason` 登记。Message 只放静态安全消息，绝不含凭证、原始 SQL 或用户输入 |
 | `class KxException : Exception` | `KxException(KxError error)`，`KxError Error`（只读、非 virtual），基类 Message 取 error.Message。领域可派生 sealed 异常并增加只读结果。外部错误映射限白名单，缺省隐藏全文。Retryable 是瞬态提示，重试还须满足剩余预算和幂等条件 |
 | `enum KxLifetime` | `Singleton = 0, Scoped = 1, Transient = 2` |
 | `delegate T KxFactory<T>(KxResolver resolver) where T : class` | 必须同步返回非空服务。异步预热归宿主 |

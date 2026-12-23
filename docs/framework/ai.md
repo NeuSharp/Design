@@ -24,17 +24,19 @@ namespace Kx.Generated {
     internal static partial class App {
         [KxProvide("sales.chat", KxLife.Scoped)]
         internal static Kx.AI.ChatClient BuildChat(IModelRouter router,
-            IToolPolicy policy, [KxFrom("model")] IIdSource ids, KxContext verified)
+            IToolPolicy policy, [KxFrom("model")] IIdSource ids, IClock clock, KxContext verified)
             => new(new ChatProfile(Sales.Demo, "金额单位为分", 128, ["subtotal"]),
-                   router, ids, verified, new Kx.AI.Generated.ToolCatalog(policy));
+                   router, ids, clock, verified, new Kx.AI.Generated.ToolCatalog(policy));
     }
 }
 ```
 
+沿用 Boot 的隔离输出和项目引用。只在 Shop 的 `KxSlice=ai` 构建由模板的 InternalsVisibleTo 项生成 `[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Shop.Tests.ai.Runner")]`。不得手工重复添加。切片直接调用内部 App、SalesChat 和 Quote，无须公开模板实现。生产与其他切片不得含这条授权。
+
 `App.SalesChat(scope).Prompt("两件各三分").Limit(32).CallAsync(scope.Context)` 返回 `Task<Reply>`。文本直答用 `await chat.Prompt(question).TextAsync(context)`，类型直答用 `await chat.Prompt(question).AsAsync(quoteOutput, context)`。三个入口均不提供工具。要公开工具，显式调用 `await chat.Prompt(question).WithTools("subtotal").CallAsync(context)`。流式终结符 `StreamAsync(context)` 暴露原始带终项的受检更新。每个终结符代表一次独立请求，不能先取 Text 再取 Tokens，需两者时直接保留 Reply。
 
-* 主包新增 `sealed record ChatProfile(Model Model, string? Instructions, int MaxOutput, IReadOnlyList<string> AllowedTools)`、`sealed record ChatOutput<T>(string SchemaJson, Func<ReadOnlyMemory<byte>, T> Decode)` 和 `sealed class ChatClient(ChatProfile profile, IModelRouter router, IIdSource ids, KxContext verified, IToolCatalog? catalog = null)`。绑定已核验的身份对。启动前模板用同一只读部署表校验模型能力和白名单，注册单一客户端的工厂直接 `new ModelRouter([(Sales.Demo, client)])`，模板提供该 IModelRouter、键 model 的独立 ID 源和仅允许 subtotal 的演示策略。生产装配用本次已授权的 ModelRoute 替换演示行及其客户端，按 Key 隔离多套配置。模型和权限都不可来自请求，工具目录缺失时仅接受空白名单。未配置客户端不回落到演示结果。
-* `ChatPrompt Prompt(string text)` 产生不可变请求。其 `ChatPrompt Limit(int maxOutput)` 仅可降低当前限制，`ChatPrompt WithTools(params string[] names)` 仅可从冻结清单取唯一子集，二次指定只允许收窄。调用顺序保留，兄弟请求互不污染。拒绝空白输入、非正上限、扩大上限、重复声明或越权名称。Instructions 原样成为唯一 System，用户文本原样成为唯一 User，不执行模板替换。只在终结时核对身份、取消、预算和能力，分配唯一操作键并调用一次 Select。流在首次 MoveNext 才分配、选择和派发。只做请求构造零 I/O。
+* 主包新增 `sealed record ChatProfile(Model Model, string? Instructions, int MaxOutput, IReadOnlyList<string> AllowedTools)`、`sealed record ChatOutput<T>(string SchemaJson, Func<ReadOnlyMemory<byte>, T> Decode)` 和 `sealed class ChatClient(ChatProfile profile, IModelRouter router, IIdSource ids, IClock clock, KxContext verified, IToolCatalog? catalog = null)`。绑定已核验的身份对。启动前模板用同一只读部署表校验模型能力和白名单，注册单一客户端的工厂直接 `new ModelRouter([(Sales.Demo, client)])`，模板提供该 IModelRouter、键 model 的独立 ID 源和仅允许 subtotal 的演示策略。生产装配用本次已授权的 ModelRoute 替换演示行及其客户端，按 Key 隔离多套配置。模型和权限都不可来自请求，工具目录缺失时仅接受空白名单。未配置客户端不回落到演示结果。
+* `ChatPrompt Prompt(string text)` 产生不可变请求。其 `ChatPrompt Limit(int maxOutput)` 仅可降低当前限制，`ChatPrompt WithTools(params string[] names)` 仅可从冻结清单取唯一子集，二次指定只允许收窄。调用顺序保留，兄弟请求互不污染。拒绝空白输入、非正上限、扩大上限、重复声明或越权名称。Instructions 原样成为唯一 System，用户文本原样成为唯一 User，不执行模板替换。使用与该路由客户端相同的宿主 IClock。各终结符先用本次上下文 `ThrowIfStopped(clock)`，再核对绑定身份、输入和请求的能力。检查通过才调用 ids.NewId 一次、Select 一次，派发前再查停止。流将这些步骤延迟到首次 MoveNext，在合并枚举取消的上下文中执行。只做请求构造零 I/O。
 * ChatPrompt 的公开终结符为 `Task<Reply> CallAsync(KxContext context)`、`Task<string> TextAsync(KxContext context)`、`Task<T> AsAsync<T>(ChatOutput<T> output, KxContext context)`、`IAsyncEnumerable<StreamEvent<Update>> StreamAsync(KxContext context)`。Text 与 As 禁止 WithTools 非空，均只收 Completed。Text 只拼接 Text。As 在出网前验证 schema，传入 Request.OutputSchemaJson，先验唯一 Text 符合该 schema，再将其严格 UTF-8 字节交给静态 Decode 一次。例中 quoteOutput 可以由应用显式引用 [Serialization](serialization.md)，将 Quote 改为 `[KxJson("sales.quote",1)] public sealed partial record Quote(int Total);`，再构造 `new ChatOutput<Quote>(schema, Quote.JsonCodec.Decode)`。schema 为 `{"type":"object","properties":{"Total":{"type":"integer","minimum":-2147483648,"maximum":2147483647}},"required":["Total"],"additionalProperties":false}`，AI 先验 Int32 边界。无反射、自动纠错或再次提示。拒答和截断分别报 ai.filtered 和 ai.limit，非法内容、解码失败或空对象引用报 ai.protocol，不回显正文。保留 CallAsync 的 Stop 供需要区分业务原因的调用方使用。
 
 ### AI-16 · 选择调用层次
@@ -97,6 +99,9 @@ public interface ITokenObserver {
 * 允许首条 System，后续 User/Assistant 非空，Tool 消息只能回应紧邻 Assistant 提出的调用，逐个按顺序返回且下一次推理前无待回应项。Text 的 Value 为文本，Resource 仅允许配置中授权的对象引用。两者的 Id、Name 为空。Call 仅出现在 Assistant，Result 仅出现在 Tool。两者均要求 Id、Name 和单个完整 JSON 对象 Value。按本轮 Id 唯一匹配结果。请求总长 ≤ 1 MiB、最多 128 条消息、每次最多 16 个工具声明及 8 个调用，工具参数或结果各 ≤ 64 KiB。越界 `ai.limit`，形状错误 `ai.invalid`。
 * 主包提供 `[KxTool(string name, string description, ToolMode mode)]` 对应的 `KxToolAttribute`。仅允许静态非泛型、可访问的 `Task<TOut> Method(TIn input,string operationId,KxContext context)`。TIn/TOut 为封闭 record，schema 以属性声明名按 ordinal 排序，非 nullable 必填，nullable 可缺省或 null。支持 string、bool、int、嵌套 record、上述类型一维数组，禁止额外属性、引用循环和运行时多态。工具名 `[A-Za-z][A-Za-z0-9_-]{0,63}`，重复、签名错误、schema 不支持分别报 KXAI001/002/003。由 [Generators](generators.md) 读用户声明生成 `Kx.AI.Generated.ToolCatalog(IToolPolicy policy)`、schema、静态编解码与按名分发。手写目录须走同一契约测试。不得从另一生成器输出发现模型。每个静态类只生成一个角色 ToolInvoker，程序集级 ToolCatalog 独立汇总工具名称，修改 DTO 不重发其他类的 Invoker。
 * 仅当请求声明和已装配目录都含相同定义，完成参数解码并通过本次 `IToolPolicy`，才按已验证名称分发。未知、拒绝或策略缺失报 `ai.denied`，未执行。模型请求不能设置 ToolMode。Pure 仅计算，Idempotent 要求供应商按 operationId 原子去重和查询，其他一律 Uncertain。工具失败不把原始异常传回模型。结构化输出用同一 schema 子集验证，超集在请求前报 `ai.unsupported`，回复不匹配报 `ai.protocol`。
+
+* AI-03 的 `operationId` 参数专指本次工具操作键。手动派发宿主保留原 Request 及完整 Reply，在全轮验证通过后、进入任何目录前，以 (账户,模型 Request.OperationId,call.Id) 分列原子登记每个槽的独立工具键、原身份、冻结声明和规范 Call。工具键与模型键同文法，在供应商账户内跨分区唯一且不与模型共用。持久调用等登记提交再派发，重入先重验权限再查原槽。同槽异声明、身份或参数拒绝 ai.denied，同槽同值只查原键和已确认结果，未知先核对，无证据禁止重发或换键。无外部效果且不恢复的 Pure 调用可在本轮内登记。工具方法和供应商始终接收该工具键，结果仍按 call.Id 匹配。ChatPrompt 只返回候选，需恢复的宿主直接用持有原 Request 的 IModelClient 路径或 Harness 的逐意图键。无模型的独立工具由受信宿主以自身业务请求键替代模型键。
+* 主包公开 `sealed class ToolDispatchException : KxException`，构造 `ToolDispatchException(KxError error, bool callStarted) : base(error)`，只读 `bool CallStarted`。远端目录按工具调用交给传输的边界设置，不含发现、列页。Dispatcher 原样传播，目录返回后才发现无效结果也以 true、ai.protocol 抛出。该位仅区分本次是否已进入可能执行阶段，不能证明成功。未知执行结果的 Uncertain 调用留待核对。未携此证据且已进入不确定目录的故障同样保守处理。
 
 ### AI-18 · 按能力选包和交接
 

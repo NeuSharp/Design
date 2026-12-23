@@ -26,6 +26,10 @@ var result = await ToolDispatcher.InvokeAsync(tools, [sum], "o1", call, verified
 
 调用方使用已核验的原请求声明和宿主生成的操作键。sum 是 Pure，Description 为“整数求和”，SchemaJson 固定为 `{"type":"object","properties":{"X":{"type":"integer","minimum":-2147483648,"maximum":2147483647},"Y":{"type":"integer","minimum":-2147483648,"maximum":2147483647}},"required":["X","Y"],"additionalProperties":false}`。期望 `Part(Result,"{\"Total\":5}","c7","sum")`。换成远端 Y 为 string 的定义时，仍只返回原本的 Definitions，拒绝本次执行。Boot 使用 Scoped 工厂提供上述目录，ai 模板不自动装它。一个目录只代表一个已批准的端点。宿主按身份绑定固定 HTTPS URI 和无重试、无重定向、无缓存、无自动身份切换的单发传输。验证 URI 是绝对路径，无用户信息、查询串、片段。不得从用户或模型选择地址。凭证只在宿主持有的传输层注入。不能证明单发时禁用组合。借用 invoker，绝不释放它。每次独立调用拥有并释放自己的 SDK 客户端、内部传输、消息与响应。不得跨请求缓存发现结果或续用会话。
 
+**跨请求单发由调用宿主保证。** 上例的 o1 已通过 AI-03 的槽登记。宿主在进入 Dispatcher 或直调目录之前，按账户和工具键持久保存原身份、端点部署版本、冻结声明和规范调用，原子地从未领取改为在途，仅成功提交的唯一领取者可进入目录。已在途、未知或终态的原键，即使新建目录也不得再次发现。重入先重验权和全量绑定，异载荷拒绝，同值只读终态或留待核对。领取后崩溃等同未知，不能因超时自动清除。核对只用独立权威凭据，核清后新操作须另行批准并分配新键。单次目录既无持久表也不跨请求保存许可。审批组合由宿主用原工具键登记，对应唯一 approved 子意图，不能把 approved 前缀键交给工具。
+
+**故障交付。** 直调与经 Dispatcher 的目录协议错误同抛 AI 的 ToolDispatchException，Error.Code 保留下列分类，Retryable=false。处理器在交出唯一 tools/call 前原子置 CallStarted=true，之后即使 SDK 包装异常也从本次状态恢复该位和静态错误。发现、列页和策略阶段一律 false。发出前的 Core 取消和截止照原样传播。在调用交出后因断线、取消或截止没有完整结果时用 true 和 ai.unknown。混合响应等无效回执为 true 和 ai.protocol，续问为 true 和 ai.input_required。Uncertain 工具的已发错误均须按原键核对，含 isError，禁止凭错误码认定无副作用。未发拒绝只结清本次失败。
+
 ### 分派及错误
 
 1. 构造复制并冻结最多 16 项声明，重名、空名、无效 schema 或 Idempotent 抛 ArgumentException。远端写操作必须为 Uncertain，工具注解不得提升为 Pure。调用时先校验完整身份和截止，身份变化报 ai.denied。与直调本地目录共用 AI 的 `ToolContract.Bind` 和 `ToolContract.Result`。工具名、描述、Mode、自有 schema、参数和操作键匹配后才允许发现。远端的描述、注解、指示和可选输出提示不得替换宿主配置。

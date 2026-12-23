@@ -41,7 +41,7 @@ public interface IViolationText {
 | `[Nested]` / `[Each]` | Nested 递归访问带 ValidateObject 的子对象。Each 访问数组或 IReadOnlyList 的元素，元素为对象则自动按 Nested 处理。Each 与 Required 同用时 Required 约束容器，Length 约束容器，NotBlank 与 IntRange 逐元素应用。null 元素一律 required |
 | `[ValidateCall]` | 标记显式接口方法。除末尾 KxContext 外的值参数应用相同属性规则。生成仅用于调用前的静态验证入口 |
 
-1. 根 null 即 `("",required)`。普通可空字段无 Required 或 NotBlank 时 null 跳过其余规则。其余情况按表顺序执行，每个标量保留第一个失败。字段按未转义线名 ordinal 升序，数组按索引升序，深度优先，失败字段不继续深入，其他字段继续。相同对象出现在不同分支按路径分别验证。属性访问异常先按下文复查停止条件，不暴露输入。禁止异步流、延迟枚举、动态 getter 与静态属性参与。
+1. 根 null 即 `("",required)`。普通可空字段无 Required 或 NotBlank 时 null 跳过其余规则。其余情况按表顺序执行，每个标量保留第一个失败。字段按未转义线名 ordinal 升序，数组按索引升序，深度优先，失败字段不继续深入，其他字段继续。相同对象出现在不同分支按路径分别验证。属性访问异常先按下文复查停止条件，不暴露输入。禁止异步流、延迟枚举、动态 getter 与静态属性参与。对象成员仅取无参属性，带任一验证标记（含 FieldName）的索引器在声明处报 KXVALIDATION001，撤销涉及该图的根。无标记索引器不读取。Each 访问列表索引仍按元素位置进行。
 2. 固定预算为从根到叶最多 16 段，任一列表至多 1024 项，任一 string 至多 65536 个 UTF-16 单元，最多访问 4096 个节点（根、属性值、元素各一次）。深度超限、列表或字符串超限在该位置返回 `limit` 且不展开。访问第 4097 个节点前记录当前位置的 `limit` 并停止。遇到第 33 项错误时保留前 32 项设 Truncated 并停止。每个节点检查停止条件，长字符串每处理最多 256 个 UTF-16 单元复查。循环类型图编译期拒绝。自定义手写验证器仍适用预算。
 3. Kx.Generators 的 Validation 特性在声明命名空间生成 `internal sealed <Type>Validator(IClock clock) : IValidator<Type>`。方法验证为同命名空间 `internal sealed <Interface>CallValidator(IClock clock)`，生成 `ValidationResult Validate<MethodName>(...业务参数..., KxContext context)`，例如 `ValidateSubmit(Order order, KxContext context)` 的首段是 `/order`。已有末位按值 KxContext 时复用且只传一次，其他位置或多个上下文报 KXVALIDATION005。缺少时补入末参，按 context、context1、context2 依次取未占用名，以源符号名按 ordinal 比较，忽略 C# 的 @ 转义。路径始终取源参数线名。按补齐后的 C# 签名检查重载，两项冲突报 KXGEN003，抑制整个冲突 CallValidator。禁用 ref/in/out、开放泛型和静态方法。角色为 Validator 与 CallValidator。只读声明和编译引用，不读取其他生成器的产物。诊断 `KXVALIDATION001` 规则与类型冲突或不可见，`002` 非法区间与线名，`003` 递归图，`004` 本地重复线名（与 RPC 的跨描述符冲突归 KXRPC006），`005` 方法形状不支持，均为 error。
 4. 编译时预排序并发射直接属性访问和循环，不复制整个对象图。成功路径共享空结果，路径以有界段栈延迟物化，避免每个成功字段分配字符串。预算内时间上界与节点及实际字符串长度之和成正比，存储与深度及错误数成正比。原生 AOT、当前 NetWasm 分别运行同一 UTF-16、长整型和终止测试。构建期元数据不能进入运行时闭包。
@@ -113,11 +113,15 @@ internal static partial class App { }
 `await App.Submit(scope).Send(new SubmitInput(0), scope.Context)` 报 validation.invalid，调用级错误为 `("/q/Id","range")`。同一接口去掉 ValidateCall 和参数规则，仅保留 DTO 标记，错误为 `("/Id","range")`。二者不会同时报告。以下约定只在选中 Boot 入口或 UseService 后生效，独立 ValidateCall 仍只生成静态调用验证器。
 
 1. 从方法原始符号确定唯一模式。ValidateCall 优先，严格按参数标记执行；否则唯一业务 DTO 带 ValidateObject 时自动使用对象模式；两者皆无时在清单登记跳过。禁止未声明 ValidateCall 却给参数加规则、显式调用模式遗漏已标记 DTO 的 Nested，或声明后没有任何有效规则却声称已校验，报 KXBOOT005。独立手写入口的多参验证能力不变。代理快捷方式首版为单 DTO 的 Task 或 Task<R>，其他需校验的形状用原有手工步骤，不静默跳过。
-2. 组合根按 Operation 形成一条 Scoped `ValidationChain<SubmitInput>`。默认 local 分别直连 `ISubmitCallValidator.ValidateSend` 的强类型包装或 `SubmitInputValidator.Validate`，通过 Requires 核对当前声明的 Validation 单元。可用 Key 为 `shop.Send` 的唯一 `IValidator<SubmitInput>` 显式替换 local，替换方承担相同路径和预算。外部规则通过同 Key 的 `IReadOnlyList<IAsyncValidator<SubmitInput>>` 注入，按注册 id 的 Ordinal 升序，缺省为空。例如在根追加 `[KxBind("check.10.stock", typeof(IAsyncValidator<SubmitInput>), typeof(StockCheck), KxLife.Scoped, Key="shop.Send")]`。歧义 local 报 KXDI002，检查实例的重复和数量按链构造规则。
+2. 代理操作沿用 KxProxy 规则，RPC 两桥统一取 RpcService 及 RpcOperation 的规范名字（如 shop.v1.send），控制器取传输声明的 Operation。组合根按 Operation 形成一条 Scoped `ValidationChain<SubmitInput>`。默认 local 分别直连 `ISubmitCallValidator.ValidateSend` 的强类型包装或 `SubmitInputValidator.Validate`，通过 Requires 核对当前声明的 Validation 单元。可用 Key 为 `shop.Send` 的唯一 `IValidator<SubmitInput>` 显式替换 local，替换方承担相同路径和预算。外部规则通过同 Key 的 `IReadOnlyList<IAsyncValidator<SubmitInput>>` 注入，按注册 id 的 Ordinal 升序，缺省为空。例如在根追加 `[KxBind("check.10.stock", typeof(IAsyncValidator<SubmitInput>), typeof(StockCheck), KxLife.Scoped, Key="shop.Send")]`。按 profile 过滤后在普通标量 Primary 判定前检查该 (Operation,T) 的显式 local 数量，零用默认，一份替换，多份即报 KXDI002，即使仅一份 Primary。检查实例的重复和数量按链构造规则。
 3. 无传输所有者时由 Aop 的 Proxy 单元生成内部嵌套 `Validate_Send(ValidationChain<SubmitInput> chain)`，实现 `IKxAsyncAdvice<SubmitInput,int>`，阶段 Validate、Order=0。验证成功才调用 next；失败按 VAL10 抛出 InputValidationException，仅从本次结果取调试字段，不存全局状态。授权先于此步骤，缓存与重试在其后。合成类按生成后的完整元数据名与其他策略一起排序，App.SubmitSlot 指向代理。直接 new 或 this 调用不经过代理。
-4. HTTP、Hub 或 RPC 已有入口时由该入口在授权后且解析目标前独占校验。控制器请求体走对象模式，RPC 传入现有 validate 回调，按已知 Operation 转型、调用链并按上文投影。HTTP/Hub 仅该操作的已标记请求体采用对象模式，路由、查询与其他形参遵从传输自身的绑定校验。HTTP 和 Hub 的验证重载使用 `Func<T,KxScope,KxContext,Task>`，RPC 两种 server 使用 `Func<string,object,KxScope,KxContext,Task>`。scope 由生成入口打开并持有至清理完成，回调借用同一引用并显式接收 scope.Context。禁止自行关域、另开 scope、按 trace 查找 scope 或从启动闭包捕获请求状态。入口独占时不合成 Validate 步骤，也不把同一代理当作另一个未校验的公开入口。与同操作显式 KxUse(Validate,…) 冲突报 KXBOOT005。手工路径保留原验证器、链和协议出口，不依赖 Boot 或 Aop。
+4. HTTP、Hub 或 RPC 已有入口时由该入口在授权后且解析目标前独占校验。控制器请求体走对象模式，RPC 传入现有 validate 回调，按已知 Operation 转型、调用链并按上文投影。HTTP 的已标记请求体、Hub 的已标记记录和上传元素采用对象模式，路由、查询与其他形参遵从传输自身的绑定校验。RPC 优先检查 ValidateCall，否则用对象模式或显式跳过。HTTP 和 Hub 的验证重载使用 `Func<T,KxScope,KxContext,Task>`，RPC 两种 server 使用 `Func<string,object,KxScope,KxContext,Task>`。scope 由生成入口打开并持有至清理完成，回调借用同一引用并显式接收 scope.Context。禁止自行关域、另开 scope、按 trace 查找 scope 或从启动闭包捕获请求状态。入口独占时不合成 Validate 步骤，也不把同一代理当作另一个未校验的公开入口。与同操作显式 KxUse(Validate,…) 冲突报 KXBOOT005。手工路径保留原验证器、链和协议出口，不依赖 Boot 或 Aop。
 
-5. Boot 只为已选且需验证的入口建链。每个 (Operation, DTO) 只有一个可按 Operation 键导出的 Scoped `ValidationChain<T>`，包括同一 RPC 方法的两种绑定。按 Operation、DTO 完整元数据名 Ordinal 排序，绑定 id 为 `validation.N`，N 从 0 开始，占名报 KXDI006。有同键显式 local、外部检查或链导出时，该入口所属的 Create 或 server 只保留带 scope 的验证重载。此约束从组合计划投影到相应传输单元，不从委托体推断。应用按 [HTTP 示例](http.md) 导出该链并在回调中调用一次。跨程序集不可见的默认 local 用声明方公开门面实现的同键 IValidator 替代。未选 Boot 的手写入口可直接传同形状委托。只有默认对象验证时，传输仍可直接调用已生成的 Validator。
+5. Boot 只为已选且需验证的入口建链。每个 (Operation, DTO) 只有一个可按 Operation 键导出的 Scoped `ValidationChain<T>`，包括同一 RPC 方法的两种绑定。按 Operation、DTO 完整元数据名 Ordinal 排序，绑定 id 为 `validation.N`，N 从 0 开始，占名报 KXDI006。当 RPC 选择 ValidateCall，或存在显式 local、外部检查、链导出、跨程序集不可见的验证器时，整份 Create 或 server 只保留带 scope 的验证重载。RPC 移除外部检查、导出和覆盖也不能解除调用模式的限制。只有默认、同编译可见的对象验证可直接调用生成的 Validator。无规则操作显式跳过。签名条件由声明和组合计划投影给传输单元，不反向引用 App。
+6. 选中 Boot 时由 Core/Composition 在根内生成回调和工厂接线，应用调用 [HTTP](http.md)、[Hub](signalr.md)、[RPC](rpc.md) 对应的 App 工厂，无需手传同型委托或导出链。以 Operation 的 Ordinal 顺序、业务形参原序号（从 0，排除基础设施参数）、DTO 具名类型的程序集和完整元数据名 Ordinal 排列需校验的位置，N 从 0 编号。每个传输按同一键取对应位置的委托填入自己的参数序列。同一操作多个同 T 形参共用链槽，逐个位置各验一次。上传每项验一次。
+   - HTTP 与 Hub 分别按需发 `internal static Task ValidateHttp_0(T value,KxScope scope,KxContext context)`、`ValidateHub_0`（替换编号与闭合 T）。各自以当前 scope 直接取链，await 一次 ValidateAsync，失败仅在此处投影 HttpValidationException 或固定码 validation.invalid 的 KxException。普通实参无效不解析处理目标。上传在实际消费元素前校验，先前已交付的元素不回滚。
+   - RPC 两桥传同一 `internal static Task ValidateRpc(string operation,object value,KxScope scope,KxContext context)`。按规范 Operation 做静态 switch，逐支检查 DTO、显式跳过或取同一链槽验证，失败仅投影 RpcValidationException。未知操作或类型错配抛 InvalidOperationException，禁止落到跳过。手装时自行提供同形回调，调用模式显式转接调用验证器。不可见的 internal 验证器由声明库公开实现 IValidator<T> 的门面转发，并在消费根同 Operation 绑定，缺失报 KXDI001，禁止静默回落为对象模式。
+   - 回调成员按组合根保留名检查，占名报 KXDI006。仅生成实际用到的协议分支，入口工厂依赖相应传输生成单元，根直接调用的同编译验证器声明 Requires。入口只借本次 scope，按原结果顺序投影；fault、unavailable、取消与截止原样传给协议边界。
 
 ## VAL10 一次校验即可定位业务字段
 
@@ -138,7 +142,7 @@ try {
 
 ## VAL11 · 规则结果与展示分开
 
-Validation 持有规则、路径、错误预算和有序链。代码和路径属于可移植结果。应用在边界才查询 IViolationText，HTTP、RPC 和 Hub 各自构建传输错误。UI、文化包和配置来源均由消费者提供。同一封闭 T 只能选一个本地验证器，默认生成与显式替代遵循同键覆盖规则。静态绑定按声明类型，禁止根据值的运行时子类重新扫描验证器。
+Validation 持有规则、路径、错误预算和有序链。代码和路径属于可移植结果。应用在边界才查询 IViolationText，HTTP、RPC 和 Hub 各自构建传输错误。UI、文化包和配置来源均由消费者提供。每个 (Operation,封闭 T) 只能选一个本地验证器，不同操作的同类型输入可独立选择模式与覆盖，默认生成与显式替代遵循同键覆盖规则。静态绑定按声明类型，禁止根据值的运行时子类重新扫描验证器。
 
 ## 研究依据 · 2026-12-23
 

@@ -5,7 +5,7 @@
 ## 两次编译，一份业务声明
 
 1. 以 [Tool 和独立生成器](../sqlite/api/codegen.md) 对下列迁移做 `dotnet kx-sqlite snapshot --migrations migrations --out schema/orders.kxsqlite.json`，追加 `--check` 复查。独立工程 Shop.Schema 只装 Kx.Sqlite，快照和 `orders.kxsqlite.options.json` 均作 AdditionalFiles，后者为 `{"namespace":"Shop.Schema"}`。先编译，再由 Shop 引用 Shop.Schema 的引用程序集。表名保留复数。DTO 可关闭，启用 DAO 时同时启用 DTO。
-2. Shop 直接安装运行包和编译私有的 Kx.Generators。示例开启 ImplicitUsings 与 nullable。Repository 只解析明确引用的公开 Tables 成员、表与字段的闭合类型、可空性和[目录描述器](../sqlite/api/codegen.md#generated-symbol-contract)访问签名。生成体通过同一 schema 的目录描述器取快照指纹、原表标识、键、列、排序规则、外键、触发器及转换器定义。目录是静态生成的对象图，校验不查库。编译期能证明的错误直接报错，其余值约束首次构造时验证。禁止读取快照文件或假定另一插件本轮已输出类型。目录访问签名缺失阻止生成，禁止靠推测物理表名弥补。
+2. Shop 直接安装运行包和编译私有的 Kx.Generators。示例开启 ImplicitUsings 与 nullable。Repository 只解析明确引用的公开 Tables 成员、表与字段的闭合类型、可空性和[目录描述器](../sqlite/api/codegen.md#generated-symbol-contract)访问签名。生成体按 [S7 前的公开目录声明](sqlite.md) 精确解析 `Tables.Catalog`、Id、Fingerprint、BuildIdentity、Main.Relations 及逐级成员。从 `Tables.Catalog.Fingerprint` 取得快照指纹，从 Main.Relations 逐表读取原表标识、键、列、排序规则、外键、触发器及转换器定义。目录是静态生成的对象图，校验不查库。编译期能证明的错误直接报错，其余值约束首次构造时验证。禁止读取快照文件或假定另一插件本轮已输出类型。目录访问签名缺失阻止生成，禁止靠推测物理表名弥补。
 3. 组合根按逻辑库注入当前请求已授权的 IDataSession。工厂只构造实例。构造及每次操作先 `session.Check()`，按 Ordinal 核对 Database、目录 ID、Tenant、Subject 与当前 Context，调用 `session.RequireSchema(目录快照指纹)`。兼容写入须在 Data 的部署清单中获准。禁止记录主体、租户、游标、绑定值或原始 SQL。scope 关闭后实例失效。
 
 ```sql
@@ -98,6 +98,10 @@ if (first.Next is { } after)
 
 **目录判据。** 仅接受 main 普通表，主键按顺序为 (Tenant,Id)，两列强制非空，Tenant 为 TEXT，所有用于身份或有序比较的文本列使用 BINARY。跨租户共享表所有业务唯一约束以 Tenant 开头，外键双方显式包含租户，禁止隐式级联写、未知触发器、非 ABORT 冲突策略、跳过版本或写生成列。版本为非空 INTEGER 映射 long。审计时间用非空 long UTC 毫秒，主体用非空 string，DeletedAt 用 long?。使用可空 DeletedMs 的表显式登记 DeletedAt，部署清单逐表核对租户、版本、审计及软删角色，所有仓库和关联必须一致。禁止通过只读接口漏掉已登记的可见性条件。验证失败禁止发布该绑定。
 
+**发布前角色核验。** 每个已批数据库快照独立交付受信 UTF-8 JSON `roles.json`，根字段 `database,fingerprint,tables`。tables 每个物理普通业务表恰一项，字段 `name,tenant,id,version,createdAt,createdBy,updatedAt,updatedBy,deletedAt,parent,parentKey` 均取 main 原名，未启用的可选角色显式 null。父角色按 parent 指向的表项取得，禁止缺父、循环或多层。例中 lines 的 name=lines、tenant=tenant_id、id=id、version=version、parent=orders、parentKey=order_id，审计与 deletedAt 均 null。orders 的 deletedAt=deleted_ms，createdAt=created_ms，parent 和 parentKey 为 null。
+
+应用发布者按程序集与接口完整名列出全部绑定工厂、只读和手写访问（含跨程序集片段）。对照源接口属性与手写访问的显式同形角色声明，经该绑定的 Catalog 将所有 CLR 成员映到原名。以部署清单为准逐表核对，子绑定必须同时声明 Parent、ParentKey 以及与父项相同的 ParentDeletedAt。聚合读再比对 Children 和 ChildDeletedAt。只读接口可不消费版本或写审计，禁止省略身份和可见性条件。逐个手写路径在副本重放父软删和跨租户负控。来源清单、绑定列表、角色、实际程序集摘要及 BuildIdentity 一起受审，任何未登记、遗漏或差异禁止发布，业务零派发。此检查属于发布门，不在构造器动态扫描或靠 FK 猜测软删列。
+
 ## 方法名解析和查询构造
 
 以 [PartTree](https://github.com/spring-projects/spring-data-commons/blob/6bfff26f7be27cb2a09ce750f07eb36f3eb0b6d9/src/main/java/org/springframework/data/repository/query/parser/PartTree.java#L380-L395) 的 Or 分组为基础，解析只发生在编译期。先匹配继承的固定成员，再处理带 RepositoryQuery 的声明，余下必须完整匹配下列文法。ASCII 关键字区分大小写，Field 从 T 的属性符号表按 Ordinal 匹配，不拆 SQL 名。
@@ -113,7 +117,7 @@ Sort    = Field ( "Asc" | "Desc" )
 N       = 1..100 的无前导零十进制
 ```
 
-* 按字符位置和语法状态做记忆化解析，每状态只留前两个不同完整候选。先判名称唯一，再验签名。存在 StatusIn 与 Status 时，`FindByStatusInAsync` 拒绝歧义，可写 `StatusInEquals` 表示字段，集合条件可换显式谓词。重名排序列、第二个 OrderBy、嵌套路径、删除派生、IgnoreCase、Distinct 和不认识的后缀均拒绝。单名最多 256 个 UTF-16 单元、16 项条件、4 项最终排序。无排序按 Id Asc，有排序且缺 Id 时追加最后一个方向的 Id，显式 Id 必须最后。
+* 按字符位置和语法状态做记忆化解析，每状态只留前两个不同完整候选。先判名称唯一，再验签名。存在 StatusIn 与 Status 时，`FindByStatusInAsync` 拒绝歧义，可写 `StatusInEquals` 表示字段，集合条件将 `status_in` 通过 SQL 的 `names` 项 `{"path":["main","orders","status_in"],"name":"InboundStatus"}` 改为 CLR InboundStatus，同步 DTO 与具名绑定，重编 Schema 后原集合方法唯一匹配 Status + In。显式谓词不支持 In。重名排序列、第二个 OrderBy、嵌套路径、删除派生、IgnoreCase、Distinct 和不认识的后缀均拒绝。单名最多 256 个 UTF-16 单元、16 项条件、4 项最终排序。无排序按 Id Asc，有排序且缺 Id 时追加最后一个方向的 Id，显式 Id 必须最后。
 * 条件按出现顺序消费实参。无后缀与 Equals 用 Eq，Not 用 Ne，值为 null 改 IsNull/IsNotNull。仅可空列允许同型可空参数。IsNull/IsNotNull 只允许可空列，零参。四个大小比较各一参，Between 两参包含端点，逆序不交换。In/NotIn 消耗一个 `IReadOnlyList<V>`，V 为去可空列类型，禁止 null 元素，空表分别为恒假、恒真。非空集合保留 SQL 三值语义。其余运算参数必须非空。按左至右一次快照，无隐式数字扩大。StartingWith/Containing 仅收 string，以 SQLite DSL 的 StartsWith/Contains 转义通配符和转义符，沿用宿主经验证的默认 LIKE 语义，禁止把它用于身份核对。
 * 先在每组内 And，再以 Or 合组。最终条件恒为 `Tenant.Eq(session.Tenant) AND [DeletedAt IS NULL AND] (完整业务条件)`。额外游标条件在组外 And。Count 与 Exists 复用同一过滤，禁止排序，结果分别 `Task<long>` 和 `Task<bool>`。Exists 只取键、Limit(1)。Find 返回 `Task<R?>`，Limit(2) 判零行 null、单行实例、多行错误。FindFirst 取第一条或 null，FindTopN 返回 `Task<IReadOnlyList<R>>`，不得静默截短为宿主较小限制。Page、Slice、Scroll 各追加唯一末参 PageRequest、PageRequest、ScrollRequest，返回 Task 包装同名结果，Scroll 对应 Window。R 为 T 或只投影所需列的 sealed record class。禁止无上界集合。
 * FindAllById 的输入最多 64 项，按 Id 去重，空输入在核验会话后直接返回。一次 IN，缺失键略过，按首次出现顺序重排，重复结果视为身份违例。集合与 BLOB 复制后再开始异步工作。
@@ -130,7 +134,7 @@ N       = 1..100 的无前导零十进制
 
 ## 写入、审计与原子组合
 
-异步操作通过 IDataSession.ReadAsync、WriteAsync 调用，回调只在传入的 DslContext 上执行一个终结操作，使用传入 token。调用前验证预算，已派发的写等结算。每次写取一次 session.NowUnixMs 和已验证 Subject。CreatedAt、CreatedBy、UpdatedAt、UpdatedBy 在插入时强制用会话值，更新和软删只写 UpdatedAt、UpdatedBy。输入中这些属性不影响写入，不能以 DTO 自带时间或主体替代。时钟不作锁凭证。
+异步操作通过 IDataSession.ReadAsync、WriteAsync 调用，回调只在传入的 DslContext 上执行一个终结操作，使用传入 token。调用前验证预算，已派发的写等结算。独立写取一次 session.NowUnixMs 和已验证 Subject。写集内所有审计与软删时间只取 writes.AuditUnixMs。CreatedAt、CreatedBy、UpdatedAt、UpdatedBy 在插入时强制用会话值，更新和软删只写 UpdatedAt、UpdatedBy。输入中这些属性不影响写入，不能以 DTO 自带时间或主体替代。时钟不作锁凭证。
 
 | 入口 | 唯一写入规则 |
 | --- | --- |
@@ -138,7 +142,7 @@ N       = 1..100 的无前导零十进制
 | Update | 业务键就是显式目标。要求 1..long.MaxValue−1。按租户、Id、可见性及旧版本等值更新所有普通可写列，写 checked(old+1)。即使值相同也递增。不允许失败转插入。 |
 | Delete | 要求正版本，按同一谓词删除。指定 DeletedAt 时改为设置 UTC 毫秒、审计和 checked(old+1)，溢出派发前拒绝。无恢复或绕过可见性的生成路径。 |
 | 单条结果 | 以 SQL 执行器直接计数为准。1 返回 1，0 为 data.optimistic_lock，统一覆盖过期、缺行和不可见，不补查。大于 1 为 repositories.identity 并保留实际结算。输入对象不改，取新值需显式重读。 |
-| Stage | 同一条构造路径，先确认 ReferenceEquals(writes.Session,session)，再冻结参数，只调用一次 ExpectOne。无读写、无成功回复。Data 拥有操作记录、每项直接计数守卫、唯一事件、结算和恢复，仓库不安装 Reliability 或自行插表。已命中操作记录时不进 Stage，未命中后才发现的写集错误允许一次主库查重、零写派发。 |
+| Stage | 同一条构造路径，首先执行 `writes.RequireSession(session)`，由写者按引用核对并在失败时使整组失效，再冻结参数，只调用一次 ExpectOne。无读写、无成功回复。Data 拥有操作记录、每项直接计数守卫、唯一事件、结算和恢复，仓库不安装 Reliability 或自行插表。已命中操作记录时不进 Stage，未命中后才发现的写集错误允许一次主库查重、零写派发。 |
 
 以下独立示例在更新前重新读取 order，使用尚不存在的明细键 l4。组合根已安装 Kx.Data.Reliable 并启用同库 Primary 写端口。下例取 `var work = session.Work;`，`lines` 是同一会话的 `ICrudRepository<Line,string>`，Line 有 Id、OrderId、Version。request 包含版本、主体分区、两组业务键、旧版本和新值，reply 是预先确定的业务响应。重试沿用同一操作键及规范请求，不能把本次审计时间加入请求。
 
@@ -159,7 +163,7 @@ var result = await work.CommitAsync(new DataOperation("order.pay", key, request)
 
 **选择方式。** `Kx.Repositories` 的程序集只引用 Core、Data 和 Sqlite 三个框架项目。普通查询中的 OrderCard 是同库列映射，开关 DTO、DAO 和生成仓库都不需要异步投影。仅选择跨库读模型的消费者直接安装 `Kx.Data.Projection`，引入同名命名空间，在应用的 `Shop.ReadModels` 中交付以下包装和记录。删除该目录及其注册即可撤销此选项。路由、分片、迁移工具各自按需组合。生成器不得探测已安装包自动绑定，也不得在普通仓库暴露以下类型。
 
-[Spring Data 的片段组合](https://docs.spring.io/spring-data/relational/reference/repositories/custom-implementations.html)允许分别实现领域接口。这里显式注入两个具体角色，命令与查询注册互不覆盖，给同一角色提供两项时构建应用失败，不依赖扫描顺序。组合消费者公开 `public sealed class ProjectedRepository<T> where T:class` 构造器 `(ProjectionStore store,Func<ProjectionImage,T> decode)` 只接查询角色。`Task<ProjectedHit<T>> GetAsync(string id,ProjectionStamp? minimum=null)` 和 `Task<ProjectedPage<T>> ListAsync(string group,int size=32,ProjectionAnchor? after=null,ProjectionStamp? minimum=null)` 把原参数交给 [Projection](projection.md) 的 ProjectionStore 同名方法。公开 sealed record 为 `ProjectedHit<T>(ProjectionSource Source,T? Item)`、`ProjectedPage<T>(ProjectionSource Source,IReadOnlyList<T> Items,ProjectionAnchor? Next)`，两者均约束 `where T:class`。只对可见项解码，每项一次，失败整页报 data.mapping，不能交付半页或推进锚点。
+[Spring Data 的片段组合](https://docs.spring.io/spring-data/relational/reference/repositories/custom-implementations.html)允许分别实现领域接口。这里显式注入两个具体角色，命令与查询注册互不覆盖，给同一角色提供两项时构建应用失败，不依赖扫描顺序。组合消费者公开 `public sealed class ProjectedRepository<T> where T:class` 构造器 `(ProjectionStore store,Func<ProjectionImage,T> decode,Func<string,IReadOnlyList<string>,Task<bool>> canReadAll)` 只接查询角色。`Task<ProjectedHit<T>> GetAsync(string id,ProjectionStamp? minimum=null)` 和 `Task<ProjectedPage<T>> ListAsync(string group,int size=32,ProjectionAnchor? after=null,ProjectionStamp? minimum=null)` 把原参数交给 [Projection](projection.md) 的 ProjectionStore 同名方法。公开 sealed record 为 `ProjectedHit<T>(ProjectionSource Source,T? Item)`、`ProjectedPage<T>(ProjectionSource Source,IReadOnlyList<T> Items,ProjectionAnchor? Next)`，两者均约束 `where T:class`。此包装只供已授权适配器使用。canReadAll 闭包绑定已验证上下文和代际，按 Projection 的 CanReadAllAsync 调权威权限源。详情以返回项的组和 Id 复核，列表以请求组和页面及锚点的全部键复核。只有在全部结果及锚点键核准后才对可见项解码，每项一次，失败整页报 data.mapping，不能交付半页或推进锚点。
 
 订单消费者把 `IOrderRepository`、来源 ProjectionStore 及 IDataSession 一起注入命令服务。先校验目标买家和旧版本，应用预编码完整投影。下例 `order` 来自已加载的付款前快照，`key` 为可信原命令键，样例 `c1.2.o1.01` 用 ASCII 字节数 2 绑定 Id=o1，末段为调用方保存的票号 01。仅在组合消费者显式启用分片时才由路由层校验绑定，普通仓库不解析该键。`plan` 取 Projection 的订单配置，`request` 固定主体分区、订单号、期望版本、目标状态和版本化命令体，重投不得根据当前行改写。`reply` 依次为投影代际与版本，各 8 字节大端有符号整数，先按本次 plan 及预定新版本编码。同键恢复先以原请求查重，已命中不得先校验已变化的当前版本。变量 `view` 为 scoped 来源实例。
 
@@ -173,6 +177,8 @@ var result = await session.Work.CommitAsync(new DataOperation("order.pay", key, 
     view.Stage(w, image);
 }, reply);
 ```
+
+新单路径在同一个 stage 调用 `orders.StageInsert(w, order);`，再调用 `view.Stage(w, new ProjectionImage(order.Id,1,order.BuyerId,w.AuditUnixMs,false,"new"u8.ToArray()));`。Version=0 的输入 DTO 不提供实际审计值。更新与墓碑沿用已存 CreatedMs，禁止提前采样或再次读钟。
 
 示例将状态作为严格 UTF-8 投影，合法值仅 new、paid，Id 从 image.Id 读取，组成 OrderCard。删除用同一命令形状，StageDelete 后登记 Deleted=true、空 Value，保留原组、排序列和递增版本。写入方的状态转换要求 buyer 和 CreatedMs 不变。只对已确认的返回解码版本。首次成功把当前代、订单号及已确认版本作为受保护的查询水位，确认重投用原回执的代际，禁止把旧版本票直接换成当前代。
 
