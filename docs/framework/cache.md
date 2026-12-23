@@ -1,6 +1,6 @@
 # Kx.Cache · 有界本地缓存与显式一致性
 
-主包 `Kx.Cache → Kx.Core` 只读已验证身份，提供强类型 API、静态编码边界和显式内存实现。可选 `Kx.Cloudflare.Cache → Kx.Cache + Kx.Cloudflare.Runtime + Kx.Core` 使用 KV。业务数据库、授权结果、扣费、唯一性约束、幂等记录、锁和任务状态不得以缓存为权威。没有隐式多级回填、后台续期或跨实例互斥。
+主包 `Kx.Cache → Kx.Core` 只读已验证身份，提供强类型 API、静态编码和读穿策略。可选 `Kx.Cache.Memory → Kx.Cache + Kx.Core` 独立交付内存缓存。可选 `Kx.Cloudflare.Cache → Kx.Cache + Kx.Cloudflare.Runtime + Kx.Core` 使用 KV。业务数据库、授权结果、扣费、唯一性约束、幂等记录、锁和任务状态不得以缓存为权威。没有隐式多级回填、后台续期或跨实例互斥。
 
 ## 公开签名
 
@@ -27,7 +27,7 @@ public interface ILoadingCache<T> : ICache<T> where T : notnull {
 }
 ```
 
-主包的 public sealed `MemoryCache<T>(ICacheCodec<T> codec, IClock clock, int maxEntries = 256, int maxBytes = 1048576) : ILoadingCache<T>` 与适配包的 public sealed `KvCache<T>(ICfKv kv, ICacheCodec<T> codec, IClock clock) : ICache<T>` 均约束 T 为 notnull。前者按实例发布，保证同一实例内发布、失效及读快照有确定先后，后者只声明最终一致性，不暴露自动加载。API 的 miss 为 `(false, default)`，必须检查 Found，命中 0 或 false 仍是命中。禁止存 null、异常、流、句柄和凭据。Codec.TypeId 在构造时冻结，消费方提供已注册的静态编码器，同一 Region、TypeId、Schema 只允许单一值契约。结构或编码改变须递增 Schema，旧键自然过期，不尝试反序列化其他版本。
+内存包中命名空间仍为 `Kx.Cache` 的 public sealed `MemoryCache<T>(ICacheCodec<T> codec, IClock clock, int maxEntries = 256, int maxBytes = 1048576) : ILoadingCache<T>` 与适配包的 public sealed `KvCache<T>(ICfKv kv, ICacheCodec<T> codec, IClock clock) : ICache<T>` 均约束 T 为 notnull。前者按实例发布，保证同一实例内发布、失效及读快照有确定先后，后者只声明最终一致性，不暴露自动加载。API 的 miss 为 `(false, default)`，必须检查 Found，命中 0 或 false 仍是命中。禁止存 null、异常、流、句柄和凭据。Codec.TypeId 在构造时冻结，消费方提供已注册的静态编码器，同一 Region、TypeId、Schema 只允许单一值契约。结构或编码改变须递增 Schema，旧键自然过期，不尝试反序列化其他版本。
 
 ## 物理键、字节格式与时间
 
@@ -142,7 +142,7 @@ read 的类型为 `Func<KxContext,Task<(long Version,Counter Value)>>`。应用�
 
 ## CA11 在服务方法上声明查询与提交后失效
 
-在 [Boot](boot.md) 模板的 Kx.Generated 命名空间内替换示例根。空业务项目引用 Core、Cache、Boot、Aop，编译期引用 Generators。沿用上文 Counter 和 CounterCodec 时才需要 Serialization。以下接口由 Prices 实现。授权后的业务入口从权威源取不可复用的 ObjectVersion，先构造不可变请求。Read 按该版本查询，读到其他版本抛 app.version_conflict。Retire 正常返回只代表已按该版本提交，冲突必须抛错。
+在 [Boot](boot.md) 模板的 Kx.Generated 命名空间内替换示例根。空业务项目引用 Core、Cache、Cache.Memory、Boot、Aop，编译期引用 Generators。在 `CacheDefaults.cs` 的文件顶层写 `[assembly: Kx.Cache.UseMemoryCache]`。沿用上文 Counter 和 CounterCodec 时才需要 Serialization。以下接口由 Prices 实现。授权后的业务入口从权威源取不可复用的 ObjectVersion，先构造不可变请求。Read 按该版本查询，读到其他版本抛 app.version_conflict。Retire 正常返回只代表已按该版本提交，冲突必须抛错。
 
 ```csharp
 [CacheId("Id", "ObjectVersion")]
@@ -170,7 +170,7 @@ internal static partial class App {
 
 1. Cache 新增两个 public sealed 方法特性，单次、不可继承。`CacheableAttribute(string region, int ttlSeconds)` 的 Region、TtlSeconds 只读，命名属性 `int Schema` 默认 1，`CacheScope Scope` 默认 Subject。`CacheEvictAttribute(string region)` 只读 Region。同一根内一个 Region 对应一个查询声明，零到多个失效方法引用它，复用同一请求类型、键函数、值类型、Schema、Scope 和缓存槽。查询限非空 Task<R>，失效限 Task，唯一输入须有 CacheId，另带末位 KxContext。声明者保证键覆盖所有变化来源，固定输入缺有效版本证明则禁用此声明。
 2. 只对同编译中 [UseService] 选中的 KxProxy 生效。无选中根、跨版键、孤立失效、同名多读、两特性同标、与同方法显式 KxUse(Cache,…) 争用、非法返回和 TTL 等报 KXBOOT005，定位冲突标记。CacheId 自身仍报 KXCACHE001/002。Boot 读原始符号，Aop 单元 Requires 对应 CacheId 单元；接口、DTO 与代理必须在同一编译。类型按完整元数据名参与代理构造器排序。
-3. 缺省按 Region 作 Key 注入唯一单例 `ICacheCodec<R>` 和无键 IClock，生成单例 MemoryCache<R>，默认 256 项、1048576 字节。显式同键 `ICache<R>` 可替换此槽，登记方负责核对 codec、版本、Scope 与一致性，KV 必须显式选择并限定调用级，最小 TTL 为 60。缺 codec 且无替代报 KXDI001，同层冲突 KXDI002；启动期或请求级工厂在首次使用前再次校验声明与实际提供者，不能匹配即拒绝，业务调用为零。
+3. 仅显式安装 `Kx.Cache.Memory` 并在当前应用程序集声明 `[assembly: Kx.Cache.UseMemoryCache]` 后才提供缺省工厂。按 Region 作 Key 注入唯一单例 `ICacheCodec<R>` 和无键 IClock，生成单例 MemoryCache<R>，默认 256 项、1048576 字节。显式同键 `ICache<R>` 可替换此槽，登记方负责核对 codec、版本、Scope 与一致性，KV 必须显式选择并限定调用级，最小 TTL 为 60。缺 codec 且无替代报 KXDI001，同层冲突 KXDI002；启动期或请求级工厂在首次使用前再次校验声明与实际提供者，不能匹配即拒绝，业务调用为零。
 4. 在代理内生成 internal sealed `Cache_Read(ICache<Counter> cache)`、`Cache_Retire(ICache<Counter> cache)`，分别实现 `IKxAsyncAdvice<PriceKey,Counter>` 和 `IKxAsyncAdvice<PriceKey,KxUnit>`，均为 Cache 阶段 Order=0。调用 PriceKeyCacheId.Create 一次。同一实例加载接口使用 GetOrLoadAsync，loader 只调用本次 next。普通端口按 Get、Found 判断、一次 next、成功后 Put 排序。默认传播读故障，明确需要上文有限回源时改用手写策略。失效先固定旧键，等 next 正常完成才调用 RemoveAsync；提交后失效失败只按固定错误类别报告，保留写结果，不重放。一次失败、取消及过期均按前述状态机结算。
 5. 方法特性仅描述已具备读写语义的业务接口，不判定提交状态。返回值中携带失败分支或需要跨事务提交钩子的操作，去掉便捷特性并使用手写 KxUse 或直接 ICache。需要重试的读取把有 Observation 的上游调用放在查询实现内，按 [Resilience](resilience.md) 先核对终态再返回 R，禁止把失败 Attempt 缓存成业务值。
 
@@ -187,6 +187,12 @@ return reply.Value;
 * Kx.Cache 新增 `public enum ReadPath { Hit, Filled, Bypassed }`、`public sealed record ReadReply<T>(T Value, ReadPath Path) where T : notnull`。静态 `CacheReads.ReadThroughAsync<T>(ICache<T> cache, CacheKey<T> key, int ttlSeconds, Func<KxContext,Task<T>> load, IClock clock, KxContext context) where T : notnull` 返回 `Task<ReadReply<T>>`。只用于已授权的无副作用读取。调用前固定同一对象版本，load 复查该版本。版本不符沿用 app.version_conflict。与默认 Cacheable 互斥，显式使用手写 KxUse 时每次最多执行一次 next。
 * 先验参数、TTL 和预算。Instance 的 TTL 为 1..86400，Eventual 为 60..86400，其他一致性枚举拒绝为 ArgumentException。始终单独调用 GetAsync，不借用 ILoadingCache 的合并接口。命中时不运行 load，0 与 false 仍是 Hit。只捕获 GetAsync 范围内 `cache.provider` 且 Retryable=true 的失败，复查停止条件后仅回源一次，成功返回 Bypassed，不发 Put。cache.corrupt、不可重试 provider、denied、unknown、取消和截止均不回源。
 * 普通 miss 才调用一次 load，非空结果复查停止条件后调用一次 PutAsync。Put 确认成功才返回 Filled。加载或回填故障原样传播，绝不重新执行 load。已派发且结果不明仍保留 cache.unknown，不把异常变成成功。对 load 返回 null 报 cache.codec，禁止写入。load 前和返回或失败后复查原停止条件。跨请求不合并任务，不触发隐式重试或二次读取。ReadPath 只供应用内部计数，不进入缓存键或公开响应。与 [RS15](resilience.md) 组合时，Load 只交付已确认且版本匹配的真实值。仅供展示的替代报价只能在整个缓存调用外产生，不能作为 Load 的成功值写回。
+
+## CA13 · 按后端安装，默认值只能由应用激活
+
+应用需要手写读穿或自定义缓存时只取 `Kx.Cache`。主包导出 `public static class CacheWire`，成员均 public static，`Key<T>(CacheKey<T> key, string typeId, KxContext context) → string`、`Encode<T>(T value, ICacheCodec<T> codec, long now, int ttlSeconds, CacheConsistency consistency) → byte[]`、`Decode<T>(ReadOnlyMemory<byte> frame, ICacheCodec<T> codec, long now, CacheConsistency consistency) → CacheRead<T>`，均 `where T : notnull`。键、编码、时间窗口和错误按 CA01、CA02、CA08 的共同规则。两个后端固定传各自枚举，未定义枚举在操作前抛 ArgumentOutOfRangeException。Encode 交付新数组，Decode 不保留传入内存且向 codec 交副本。codec 的 TypeId 必须在构造时冻结，后续有变化立即报 cache.codec。不得在两个后端复制格式代码、给程序集开友元访问或跨包调用内部成员。
+
+`Kx.Cache.Memory` 独占 LRU、加载合并、容量预算、失效时序与 `[AttributeUsage(AttributeTargets.Assembly, AllowMultiple=false)] public sealed class UseMemoryCacheAttribute : Attribute`。应用未声明该特性时，即使某个依赖带入 Memory，也不能生成默认实例。显式同键实现优先，零候选报 KXDI001，多候选报 KXDI002，禁用按安装顺序选择。`Kx.Cloudflare.Cache` 只负责 KV 输入输出和平台故障，作独立参数传入，不带 Memory。保留 CA11 业务方法签名和 CA12 故障语义。
 
 ## KV 与上游核对 · 2026-12-23
 

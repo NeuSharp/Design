@@ -36,6 +36,8 @@ public sealed class OrdersHub(IOrders orders)
 
 ## 公开签名和边界
 
+**Hub-Isolation · 四种责任。** SignalR 拥有握手、帧、调用号、上传、反向调用及当前会话的关闭，手写 HubHandler 只借用 IHubExchange，逐项出站只需 YieldAsync。BCL 上传流与 Hub 原生流不引入 Kx.Streaming。只把实例方法的返回序列映射为带序号的事件时，应用显式选装 Streaming 并由 HubMethods 生成一次 Guard，缺失报 KXGEN002。普通 Task 与 Task&lt;T&gt; 不生成任何流依赖。Rpc.SignalR 和 Rpc.SignalR.Streaming 只为服务接口产生映射，不接管连接、握手或 Completion。HTTP 升级在宿主处理，选择 Cloudflare.SignalR 只增加运行时套接字端口和休眠适配，服务端不包含官方客户端或部署 SDK。将会话恢复与用户目录持久化分开验收，未通过重新认证的旧连接不得重用写端。
+
 DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其派生类型，包含自定义的 KxException 子类。仅通过本模块的静态失败投影返回允许的字段，禁止序列化异常对象。由当前声明的编译单元报 KXSIGNALR004。
 
 命名空间 Kx.SignalR。argumentsJson 为完整 JSON 数组，itemJson/resultJson 各为单一 JSON 值，null 引用表示没有 result，字符串 `"null"` 表示 JSON null。宿主端负责 HTTP 升级与实际凭据。Kx.SignalR 不引用任何 HTTP、Cloudflare、Streaming 或 ASP.NET 包。

@@ -21,6 +21,8 @@ public IAsyncEnumerable<OrderDraft> Events(KxContext context)
 
 ## 发布面与所有权
 
+**S-Isolation · 谁需要事件协议。** 普通 IAsyncEnumerable 或 Memory 的应用无需安装此包。只需要有序事件、重放约束和取消时选装 Streaming 与 Core。源决定业务游标和可恢复性，消费端决定何时确认，StreamPump 只保证本次订阅的次序、取消和清理。重放存储、队列确认、持久检查点、网络写入与格式化均留在调用方。HTTP GET、RPC 的 POST SSE 由 SseWriter 独占出站 Guard，Hub 由本次选择的 HubMethods 或 RpcHubStreams 二选一。消费端调用 CopyAsync 时交原始序列，已被外层守护的序列不再交给 CopyAsync。原生字节上传继续使用各自的读写端口，不额外分配 StreamEvent。取消上游只影响该次调用，不得据此提交或删除检查点。
+
 以下为签名清单，方法体省略。类型均位于 `Kx.Streaming`。
 
 ```csharp

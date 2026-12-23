@@ -58,6 +58,53 @@ var answer = await App.CartRuns(nextScope).ReadAsync(job.JobId, nextScope.Contex
 
 参照 [StreamingRun.GetStatusAsync](https://github.com/microsoft/agent-framework/blob/05e5fe82a560672d6a04d688e294f5d1732daefc/dotnet/src/Microsoft.Agents.AI.Workflows/StreamingRun.cs#L32-L35) 及 [Checkpoint_Resume_WithPendingRequests_RunStatusIsPendingRequestsAsync](https://github.com/microsoft/agent-framework/blob/05e5fe82a560672d6a04d688e294f5d1732daefc/dotnet/tests/Microsoft.Agents.AI.Workflows.UnitTests/CheckpointResumeTests.cs#L435-L483)。参照 Microsoft Agent Framework 的恢复后状态读取，绑定 Kx 的原运行和当前授权。
 
+### HA-18 · 普通助手、持久助手和需要人工批准的助手
+
+| 安装次序 | 权责和最小验证 |
+|---|---|
+| Kx.Harness → Core、AI、Streaming | 本地 Assistant、AgentMachine、AgentDriver、会话和版本 1 字节。无外部审批、本地仅 Pure。注入一个本地目录即可跑 HA-15，无模型供应商 SDK 依赖 |
+| 需要断线恢复时再装 Kx.Harness.Execution → Harness、Execution、Reliability、Core、Streaming、Messaging | 登记与恢复、检查点核验、作业步骤、逐键绑定、普通收发和进度查询。只使用手动作业服务，既无定时或批处理包，也无任何批准队列。HA-16、HA-17 在此独立运行 |
+| 只有需要外部批准时加 Kx.Harness.Approvals → Harness、Harness.Execution、Execution、Reliability、Core、Messaging | 持久决定、到期扫描、收件核对、approved 和 signal 两种派发。Messaging 仅用于 SubmissionState。审批人身份与权限由宿主核定。无需 MCP 或模型 SDK。即使已批准，最终目录仍须按当前身份执行 IToolPolicy |
+| 远端工具可再选装 [MCP](mcp.md) | 组合根只替换既有 IToolCatalog，SDK、发现和受控传输归目录。AI 产生候选和验证输入，不能生成批准决定。远端 input_required 不触发第二次批准或重发 |
+
+共享的是生产端口和原意图字节，不在审批桥里重新解释模型消息。`AgentWire.ReadTool(Intent intent)` 返回主包 `sealed record ToolBinding(string ToolName, string CallId, long DeadlineUnixMs)`，按既有 harness.tool 格式校验整份意图后投影，非工具或非法字节报 harness.snapshot。持久桥公开下文的 RunGrant、`IRunGrants.ResolveAsync`，另提供如下签名。所有集合和 payload 在跨异步边界前深复制。
+
+```csharp
+public sealed record CheckedEffect(string RunId, int DefinitionVersion, long Revision,
+    long UntilUnixMs, bool RequiresApproval, ToolBinding? Tool, Effect Original, KxContext Acting);
+public sealed class IntentGuard {
+    public IntentGuard(string partition, IRunGrants grants, IJobAccess access,
+        IJobStore jobs, ISnapshotObjects objects, IClock clock,
+        IReadOnlyList<(string Agent, int Version, string Tool, bool RequiresApproval)> rules);
+    public Task<CheckedEffect> CheckAsync(Effect original, KxContext context);
+    public Task VerifyReceiptAsync(Effect original, KxContext context);
+}
+```
+
+IntentGuard 执行下文 E05 的分区、授权、读检查点、比对、复读及截止计算，返回前再次检查取消和当前授权。Tool 在目标为 harness.tool 时由 Guard 对已展开的意图调用 ReadTool 得到，其他目标一律 null 且 RequiresApproval=false。Original 仍保留原始封装，审批桥不再次读对象。Acting 是本次复核出的原主体上下文，仅限本次 I/O，不持久化。VerifyReceiptAsync 仅供已授权的收件核对者使用，按 E05 相同规则执行双读，但只接受同一原键的 NeedsReview 和同一 Revision。它既不返回 Acting，也不放行任何派发。CheckAsync 仍只接受 Waiting。原意图和本轮作业版本绑定，UntilUnixMs 为下文新建时的最小绝对截止，非审批工具忽略审批专用截止。由宿主核对 rules 与完整部署表，按 Agent、Version、Tool 唯一，缺行拒绝，改变审批要求必须换版本。未装审批桥时只允许全表 false，出现 true 或已有未完成审批必须拒绝该部署版本，禁止静默改走普通工具路径。普通宿主只经 Guard 向 AgentEffectSink 转交已检查的原键和 Acting，不能向业务注入底层 sink。无审批包的本地助手由组合根拒绝带需审批声明的目录。
+
+可选桥命名空间 `Kx.Harness.Approvals`，只引用上表直接边。每个存储分区装配一个 ApprovalBridge，持有受信的本分区依赖。公开调用约定如下。
+
+```csharp
+public enum Decision { Deny, Allow }
+public interface IApprovalAccess {
+    Task AuthorizeAsync(string operationId, string action, KxContext context);
+}
+public sealed class ApprovalBridge : IEffectSink, IEffectVerifier {
+    public ApprovalBridge(IntentGuard guard, AgentEffectSink inner, IApprovalAccess access,
+        IAtomicStore store, IJobScheduler jobs, IRelay relay, IClock clock);
+    public Task DecideAsync(string operationId, long expectedVersion, Decision decision,
+        KxContext context);
+    public Task ReconcileReceiptAsync(string operationId, KxContext context);
+    public Task<int> SweepAsync(KxContext context);
+}
+```
+
+- 上述签名只列新增成员。SendAsync、VerifyAllAsync 完整遵守 Reliability。Relay 按分区经延迟解析的路由把已登记目标交给桥，构造阶段不启动轮询。分区来自受信接线，IApprovalAccess 对 `decide`、`reconcile`、`sweep` 分别授权，扫描使用固定分区操作名 `harness.approval`。拒绝先于任何读写。人工入口只能提交原键、版本和枚举决定。决定校验未定义枚举报 harness.invalid，版本冲突时重读，同一已完成决定幂等返回，异决定报 harness.conflict。批准并不授予审批人的权限。恢复与核对均按 E05 原主体另验。
+- SendAsync 先按目标分类。普通原键经 CheckAsync，非审批转发给 inner 一次，需审批只写 Pending。approved 子键只在 Allowed 时从元数据还原原键、原标志和原意图，重新 CheckAsync 并验证原审批记录及有效期，直接调用 inner 一次，禁止递归进入收件路径。signal 子键仅按已持久化结果调用 SignalAsync。VerifyAllAsync 只证明原审批收件，其他目标返 null，由宿主按固定目标和已绑定的工具规则给普通目标及 approved 子键另接各自的证明器。禁止收件证明失败时回落到另一证明器。收件核对仅允许本分区审批记录与原始效果均可验证且状态满足 E05 的情况。不得把“已收件”当成“已执行”。
+- 首次 Pending 的效果键与完整字节固定。所有状态改变遵循 E05 的规范 Operation 字节。Key 按 Reliability 的分段规则串接原 operationId、旧 Cell.Version 的正十进制、目标状态名，三段各带十进制字符数和下划线。失联先以原 Operation 查已提交响应，禁止重新计算截止或 Due。到期及核对按同一 Cell 版本 CAS，按下文推进。SweepAsync 取一次 now，使用固定分页游标扫描，返回本次成功改变的记录数。批准、拒绝、到期和核对均由宿主独立触发，普通运行不装任何扫描器。
+- [Microsoft Agent Framework 绑定并消费请求](https://github.com/microsoft/agent-framework/blob/05e5fe82a560672d6a04d688e294f5d1732daefc/dotnet/src/Microsoft.Agents.AI/ChatClient/ApprovalResponseBindingChatClient.cs#L370-L425) 及[重复批准测试](https://github.com/microsoft/agent-framework/blob/05e5fe82a560672d6a04d688e294f5d1732daefc/dotnet/tests/Microsoft.Agents.AI.UnitTests/ChatClient/ApprovalResponseBindingChatClientTests.cs#L568-L593) 按记录过的请求匹配决定，匹配后消费。这里用持久键、版本和原始意图共同绑定，跨实例也不得让旧批准再次生效。
+
 ### 基础类型与规则
 
 以下位于 Kx.Harness。Message、Part、Tool、Model、Tokens、Reply 和 Request 使用 Kx.AI 定义。状态机由唯一逻辑执行者推进，订阅者只有读取权。
@@ -131,7 +178,7 @@ public interface IAgentHook {
 `Kx.Harness.Execution` 直接依赖 Harness、Execution、Reliability、Core、Streaming、Messaging。后两项分别提供 StreamEvent 与 SubmissionState。提供 `AgentStep(IAgentMachine machine, ISnapshotObjects objects, IRunBinding binding) : IJobStep`，使用单步定义 `harness.run` 版本 1，StepId=advance，Ordinal=1，Schema=1，初始 Priority=0，DueUnixMs 取已验证创建时刻。Start.RunId 等于 JobId。作业通过已验证的宿主创建，提交 Start 时把运行的授权截止压入 Start.Limit。首轮从 StepInput.Payload 解码 Start 调用 Begin，以后由 Prior 加关联回执调用 Apply。禁止在步骤内直接执行模型或工具。Next 非空转换成 StepAction.Wait（WakeUtcMs=null）和唯一 Effect，Key、Destination、Payload、ReusableKey 来自 Intent。通过 Execution 同一事务提交 Checkpoint 与 Outbox，重入、租约、取消及审查状态归 Execution。Completed 返回 Complete，明确失败返回 Fail。未决外部调用由 Relay 持有，不能把未知当成功传入下一步。只用已确认业务回执经 SignalAsync 唤醒。等待审查期间不向 Apply 提交未知结果，持久运行的 Suspended 由 JobState.NeedsReview 表示，取消映射 JobState.Cancelled。
 
 * 桥内 `IRunBinding` 提供 `Task ValidateAsync(string runId, int definitionVersion, string agent, KxContext context)`，以受信分区调用下文 ResolveAsync，核对当前授权、运行登记和版本。AgentStep 解码 Start 或非终态 Prior，先按静态 codec 核对格式、身份、JobId、根名称及所有帧版本一致性，再 ValidateAsync，最后才进入 Begin/Apply。登记版本矛盾报 harness.snapshot。仅当上述一致且冻结定义表缺精确版本，才由 ValidateAsync 抛非重试 KxException(execution.incompatible)。宿主与 AgentMachine 使用同一张冻结表，Resume 前重验。Execution 以 Job 和 Slot 原版本及租约窗口暂停这一实例，保留 Prior 与已 Signal 的输入，不影响共用 harness.run/1 的其他版本。
-* 四个 Destination 在 Execution 登记 ReplyContract 版本 1、Source=harness.receipt、AllowEmpty=false，AuthorizeReplyAsync 限定同租户的可信 Relay 或已核实审批结果的 signal 发送者。整个编码后的 Result 始终非空，失败的空字节只在 Result.Payload 内。四个意图与 harness.approved 必须登记 Reliability 的逐键 canClaim。与发送入口同样严格解键、ResolveAsync 并重验授权，用 RunGrant 和冻结表核对实际版本。等待期缺版时按最新 Revision 调 ChangeAsync(Pause) 保留原键，已暂停直接返回 false。竞争失败重读仍不领取。不得关闭整个 Destination。恢复精确版本且有权 Resume 后，原键重新到期才可返回 true。过期租约、既有核对和取消收尾不依赖预检放行，不能把未决效果当作确定未发。通过预检后在真正发送前仍执行全部身份与版本检查。
+* 四个 Destination 在 Execution 登记 ReplyContract 版本 1、Source=harness.receipt、AllowEmpty=false，AuthorizeReplyAsync 限定同租户的可信 Relay 或已核实审批结果的 signal 发送者。整个编码后的 Result 始终非空，失败的空字节只在 Result.Payload 内。四个意图以及仅装审批桥时的 harness.approved 必须登记 Reliability 的逐键 canClaim。与发送入口同样严格解键、ResolveAsync 并重验授权，用 RunGrant 和冻结表核对实际版本。等待期缺版时按最新 Revision 调 ChangeAsync(Pause) 保留原键，已暂停直接返回 false。竞争失败重读仍不领取。不得关闭整个 Destination。恢复精确版本且有权 Resume 后，原键重新到期才可返回 true。过期租约、既有核对和取消收尾不依赖预检放行，不能把未决效果当作确定未发。通过预检后在真正发送前仍执行全部身份与版本检查。
 * `AgentEffectSink(IAgentDriver driver, ISnapshotObjects objects) : IEffectSink` 只接四种已登记目标。读取不可变载荷、重新验证权限和当前存储分区，调用 Driver。prepare、commit、纯工具和已证明供应商幂等的工具可复用键，普通模型和不确定工具为 false。幂等工具必须将逻辑键原样传至供应商，且 Relay 同时验证目标能力及有效期。已发送后失联进入 NeedsReview，不能依靠重新启动恢复未知结果。
 * 四种意图的 Payload 按以下有序签名编码，结果放入 Result.Payload，失败则 Payload 为空且 ErrorCode 携带静态原因码。prepare 和 model 的请求 ID 预先保留，model 请求的 OperationId 必须等于实际 model 意图键。Intent.Payload 共同前缀为 tenant、subject、runId、deadlineUnixMs，再按表中顺序写 data 数组。Driver 对照当前上下文重新核验，拒绝身份、截止或目标不符的操作。
 
@@ -198,16 +245,16 @@ public interface IAgentHook {
 
 #### E05 · 持久意图与审批记录如何关联
 
-持久宿主在 `AgentEffectSink` 之前统一挂接以下校验，工具无需审批也必须经过。组合根持有 IJobAccess、IJobStore、ISnapshotObjects、IClock 与控制面读口。控制面读口由宿主实现 `Task<RunGrant?> ResolveAsync(string partition, string runId, KxContext context)`，宿主内部记录为 `RunGrant(string TenantId, string SubjectId, string Agent, int DefinitionVersion, long RunUntilUnixMs, long GrantedUntilUnixMs, long CurrentUntilUnixMs, long? ApprovalUntilUnixMs)`。创建作业时在受信分区先登记运行与原主体的不可替换关联、根定义版本、请求运行截止和原委托截止，Start.Limit 取前两项时间的最早值。登记只含授权关联，无凭据。当前有效期和该运行审批窗口绝对截止由控制面重新给出，撤销或无权读取返回 null。审批窗口由受信配置在登记时确定，允许缩短，禁止按收到 Effect 的时间重新起算。Job 注册未完成的关联不能独自授权执行。
+持久宿主在 `AgentEffectSink` 之前统一挂接以下校验，工具无需审批也必须经过。组合根持有 IJobAccess、IJobStore、ISnapshotObjects、IClock 与控制面读口。控制面读口 `IRunGrants` 由宿主实现 `Task<RunGrant?> ResolveAsync(string partition, string runId, KxContext context)`，持久桥公开记录为 `RunGrant(string TenantId, string SubjectId, string Agent, int DefinitionVersion, long RunUntilUnixMs, long GrantedUntilUnixMs, long CurrentUntilUnixMs, long? ApprovalUntilUnixMs)`。创建作业时在受信分区先登记运行与原主体的不可替换关联、根定义版本、请求运行截止和原委托截止，Start.Limit 取前两项时间的最早值。登记只含授权关联，无凭据。当前有效期和该运行审批窗口绝对截止由控制面重新给出，撤销或无权读取返回 null。审批窗口由受信配置在登记时确定，允许缩短，禁止按收到 Effect 的时间重新起算。Job 注册未完成的关联不能独自授权执行。
 
 1. 仅从已核验的 Relay 分区取得 partition。从 Effect.Key 严格解出 `h.<runId>.<n>`，RunId 按上文验证，n 是无前导零的正 Int64。仅处理 `harness.approved` 时允许从 `approved.h.<runId>.<n>` 去掉一次精确前缀，此时只解析原键，重验授权成功后才通过审批记录找回原始 Effect。先 ResolveAsync，再以 `IJobAccess.AuthorizeAsync(runId,"send",context)` 重验原委托，返回的新上下文必须与分区对应的租户、原主体完全一致。禁止用 Tick 服务主体、审批人身份、对象 ID、Payload 中的身份或前端提供的版本选择分区。委托无效时不读检查点、对象或业务数据，不新建审批，依 Execution 暂停并核对。已存在的审批可由受权收尾路径记拒绝，不能因此恢复业务授权。
 2. 用新上下文强读 `IJobStore.GetAsync` 与 `ReadCheckpointAsync(runId, context)`，要求作业 Waiting、StepId=advance、有已提交检查点。先解 Checkpoint.Data，内联取正文，引用仅按当前授权经 ReadAsync 展开一次。校验外层与内层 schema、tenant、subject、runId、session.agent、definitionVersion 与 RunGrant，根及当前帧的定义须匹配已部署的那个版本。不得取 Job 协议版本 1 当 Agent 版本。核对 pending.OperationId、Target、ReusableKey 与原始 Effect 的 Key、Destination、ReusableKey。对工具必须是 ToolPending、harness.tool，栈顶 calls[index] 存在。只有这些检查通过才展开 Effect.Payload，要求解封后的全部字节等于 pending.Payload，并逐项核对公共前缀、已部署工具定义、call.Id、Name、Kind 和规范实参。原始运行截止等于 `min(RunUntilUnixMs,GrantedUntilUnixMs)`，本意图截止与快照 remaining.deadlineUnixMs 相同且不晚于原始运行截止。检查点或引用缺失、字段矛盾、旧键冒用均停止派发并留证核对，不能把错误当作批准或调用成功。
 3. 再次 GetAsync 确认 Revision 未变且仍 Waiting，变更则丢弃本次读取，从控制面重新核对。新建 Pending 的 `ApprovalDeadlineUnixMs` 取快照剩余截止、原始授权截止、当前授权截止、可选审批截止的最早值。已存在时还要取与旧值的最小值。新建前先查同键，已存在时按 `Operation("harness.approval", operationId, 原意图封装)` 查首次 Pending 提交，审批记录中的原始批准截止必须与已确认操作回执相符，擅自改写的记录停止推进。缩短后的有效期单独保留且只能以 CAS 递减。该字段与扫描索引 DueUnixMs 分开保存，Allowed 阶段改动扫描时间不改变批准有效期。审批命令和批准后派发均重新执行以上绑定核对并比较保存的截止，当前 UTC 毫秒达到任一限制时零调用。分派前再核验取消、权限与作业状态。短 Tick 的 `KxContext.DeadlineUnixMs` 只截断本次 I/O，不是委托到期时间，禁止持久化进审批记录。因短调用超时未发生派发且已证实未提交，留给下一次同键核对；提交结果不明先查原 Operation，禁止重新打开窗口。
 
-* 只对宿主静态登记为需外部批准的工具启用等待。持久宿主在现有 `IEffectSink` 外层拦截 `harness.tool`，按 tenant、subject、runId、operationId 对应唯一请求，保存核对通过的部署定义版本、工具名、call.Id、含规范化实参的原意图封装或其不可变引用、原始 ReusableKey、ApprovalDeadlineUnixMs 和当前版本号。重复接收同键同载荷读取已有状态；同键异载荷拒绝并留待核对。无持久批准适配器时拒绝，不能等待于内存，更不能自动批准。
-* 宿主用 `IAtomicStore` 在 `harness.approval` 区按原 operationId 插入 Pending，`DueUnixMs` 初始值等于前述 ApprovalDeadlineUnixMs。缺少有限审批窗口时用运行截止，重投不能延长。首次 Pending 的 CommitAsync 响应保存原始批准截止的规范十进制 ASCII 字节，仅持久提交后对 Relay 返回 Accepted、Response=null。Execution 保持 Waiting，收件不触发 Signal。宿主按最早 Due 安排唤醒，另在实例恢复和每分钟定时事件中对已登记租户调用 `DueAsync("harness.approval", now, 32, context)`，满批以 DueAfterAsync 按同一 now、末项 (Due,Id) 续页，保留的未决项留待下轮。扫描只发现候选，强读最新版本再 CAS，不能让 Execution 重发工具或给同一个 Wait 再加计时器。
+* 只对宿主静态登记为需外部批准的工具启用等待。可选 ApprovalBridge 在现有 `IEffectSink` 外层拦截 `harness.tool`，按 tenant、subject、runId、operationId 对应唯一请求，保存核对通过的部署定义版本、工具名、call.Id、含规范化实参的原意图封装或其不可变引用、原始 ReusableKey、ApprovalDeadlineUnixMs 和当前版本号。重复接收同键同载荷读取已有状态；同键异载荷拒绝并留待核对。无持久批准适配器时拒绝，不能等待于内存，更不能自动批准。
+* ApprovalBridge 用 `IAtomicStore` 在 `harness.approval` 区按原 operationId 插入 Pending，`DueUnixMs` 初始值等于前述 ApprovalDeadlineUnixMs。缺少有限审批窗口时用运行截止，重投不能延长。首次 Pending 的 CommitAsync 响应保存原始批准截止的规范十进制 ASCII 字节，仅持久提交后对 Relay 返回 Accepted、Response=null。Execution 保持 Waiting，收件不触发 Signal。宿主按最早 Due 安排唤醒，另在实例恢复和每分钟定时事件中对已登记租户调用 `DueAsync("harness.approval", now, 32, context)`，满批以 DueAfterAsync 按同一 now、末项 (Due,Id) 续页，保留的未决项留待下轮。扫描只发现候选，强读最新版本再 CAS，不能让 Execution 重发工具或给同一个 Wait 再加计时器。
 * `harness.approval` 的 Cell.Data 按上文紧凑 JSON 规则依序写 schema=1、tenant、subject、runId、operationId、definitionVersion、toolName、callId、intent、reusableKey、approvalDeadlineUnixMs、effectiveUntilUnixMs、state、result。intent 为原 Effect.Payload 的 byte[]，result 为可空的封装 Result 字节，仅 Denied、Expired、Settled 必有。原截止不可变，有效期只缩短，Pending 的 Due 同有效期。版本取 Cell.Version。批准子意图使用原 intent，signal 使用 result，二者均按原键还原。状态变更 Operation 使用 Scope=harness.decision、唯一技术 Key、Request 为大端正 Int64 旧版本和目标 Cell.Data 的串接，Response 为目标状态 ASCII。失联先核对原键，未核清不动作。
-* 首次 Pending 已提交但原键 k 的 Relay 回写丢失时，原键可能为 NeedsReview。宿主收件核对入口 `Task ReconcileReceiptAsync(string operationId,KxContext context)` 先验独立核对权限，允许只读取该键处于 NeedsReview 的作业。按原绑定核对检查点、审批 Cell、原封装及首次 Pending Operation 的已提交响应。原目标的 IEffectVerifier.VerifyAllAsync 必须独立查这些证据，且确认 1..attempt 的每次请求都只能进入同一幂等审批入口，绝不直接调用工具，才返回 Accepted/null/null，否则返回 null。审批子键另用实际供应商覆盖全部尝试的证据，禁止借用 Pending 证明。对 k 取 ReadReviewFenceAsync，再 ResolveAsync 提交该收件证明，stale 重新核对。强读已 Accepted/null 后以 ReconcileAsync(runId,k,context) 恢复仅因该键待核的 Waiting，不消耗业务信号。暂停或取消不得清除。审批前重新走完整绑定和 Waiting 检查，证据不足不放行。
+* 首次 Pending 已提交但原键 k 的 Relay 回写丢失时，原键可能为 NeedsReview。审批桥收件核对入口 `Task ReconcileReceiptAsync(string operationId,KxContext context)` 先验独立核对权限，允许只读取该键处于 NeedsReview 的作业。用 IntentGuard.VerifyReceiptAsync 核对原绑定和检查点，另验审批 Cell、原封装及首次 Pending Operation 的已提交响应。原目标的 IEffectVerifier.VerifyAllAsync 必须独立查这些证据，且确认 1..attempt 的每次请求都只能进入同一幂等审批入口，绝不直接调用工具，才返回 Accepted/null/null，否则返回 null。审批子键另用实际供应商覆盖全部尝试的证据，禁止借用 Pending 证明。对 k 取 ReadReviewFenceAsync，再 ResolveAsync 提交该收件证明，stale 重新核对。强读已 Accepted/null 后以 ReconcileAsync(runId,k,context) 恢复仅因该键待核的 Waiting，不消耗业务信号。暂停或取消不得清除。审批前重新走完整绑定和 Waiting 检查，证据不足不放行。
 * 审批命令只含待审键、决定和预期版本。先独立核验审批人权限，再复核原主体。非法审批人不能改状态。对同一版本先判明确拒绝或授权撤回，再判 `now >= DueUnixMs`，最后才允许批准。批准提交要求 RequireWindow(null,有效截止)，到期提交要求 RequireWindow(有效截止,null)，显式拒绝无需窗口。存储时钟越界则重读重判。批准还用 RequireVersion 核对 execution.job 的 runId 和所读 Revision。每个结果在同一次 `CommitAsync` 内用 `Put` 比较 Pending 版本并 `Enqueue` 一个唯一意图。拒绝或到期写 Denied 或 Expired、清 Due，保存原键的失败 Result（分别为 `harness.denied`、`core.deadline_exceeded`）及 `signal.<operationId>`。批准写 Allowed，保存原截止并将 Due 设为下一次核对时间（now+30000 ms），同时写 `approved.<operationId>`。并发命令仅一个版本能提交，失败方强读已提交结果，相同决定幂等，互斥决定拒绝。提交结果未知先按原 Operation 查证，不得换键再投。
 * 宿主 Relay 单独处理 `approved.` 意图。派发前重查状态、取消、授权和原截止，失效时零调用并返回确定失败；合法时只执行冻结的原调用，供应商键沿用原 operationId。此意图的 Destination 为 `harness.approved`，ReusableKey=false。Allowed 到期扫描只用 `IRelay.LookupAsync` 核对实际发送键，SubmittedUnknown 携 reliability.ready 或 reliability.leased 时以相同版本 CAS 延后 30 秒再查，未知外部效果转 NeedsReview，不按过期推断未执行，不重发工具。带 reliability.needs_review 的 SubmittedUnknown 只留证，每 30 秒复查，核对者经 VerifyAllAsync 与 ResolveAsync 取得最终证明。缺行、Accepted/null 或无效回复同样保留核对并告警。LookupAsync 返回 NotSubmitted 即已证未发的 Dead（含 Resolve 后），与仍可重试的 Ready 区分。受权收尾者按原审批绑定验证最终错误，harness.denied、core.deadline_exceeded 原样保留，其他已登记且已证未发的终局码统一映射 harness.not_submitted。构造 Result(原键,空字节,错误码)，不得拿 approved 键当结果键。该失败或 Accepted 的有效业务回执均按原键核验和封装，同事务 CAS Allowed→Settled、保存结果、清 Due 并投唯一 `signal.<operationId>`。并发失败者强读终态，不重复入列。已请求取消仍需结清，Execution 消费信号后 Cancelled，未取消的明确失败由 AgentStep 交 Apply 后 Fail。两个前缀仅区分宿主 Outbox 键，不增加 AgentMachine 的目标种类。
 * `signal.` 意图的 Destination 为 `harness.signal`，依 Execution 的持久去重登记可复用键。由可信宿主在新调用预算内执行 `SignalAsync(runId, operationId, 原封装结果, context)`，沿用原等待键和完全相同字节去重。即使运行截止已到，也允许已授权的技术收尾记录失败，绝不恢复业务权限或再派发。授权校验失败或已取消时遵守 Execution 的暂停、核对和取消规则。

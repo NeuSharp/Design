@@ -38,9 +38,19 @@ try {
 
 主包静态 `Observe.RunAsync<T>(IObservation observation, string operation, Parent? parent, KxContext context, Func<ISpan,Task<T>> action)` 返回 Task<T>。Start 一次，每次只执行一次 action。正常返回结束为 Ok。原上下文取消且抛取消异常记 Cancelled，core.deadline_exceeded 记 Expired，其他异常记 Failed。仅提取已登记的 KxError.Code。先 End 再 Dispose，保持原结果或异常，Flush 只在最外层。使用装饰器时只在一个边界登记操作，避免双计。流的整个 await foreach 和释放放在 action 内，禁止只包创建枚举器。未采样时两项指标仍产生，禁用则不消耗 ID。核读 [Micrometer 的生命周期](https://github.com/micrometer-metrics/micrometer/blob/7febb8c35d04f729f22a222a84af172e6aa3bf0d/micrometer-observation/src/main/java/io/micrometer/observation/SimpleObservation.java#L149-L189) 与 [无处理器和谓词测试](https://github.com/micrometer-metrics/micrometer/blob/7febb8c35d04f729f22a222a84af172e6aa3bf0d/micrometer-observation/src/test/java/io/micrometer/observation/ObservationTests.java#L54-L84)，DG-08 验证嵌套顺序、禁用、采样和失败隔离。
 
+### DG-11 · 选择探针、观测和导出器
+
+| 最小装配 | 唯一所有者 | 无此装配时 |
+|---|---|---|
+| Kx.Diagnostics.Health → Core | Health、Availability、IReadinessCheck、Probes、CheckStatus、ReadinessReport 与 DG-09、DG-10。保留命名空间 Kx.Diagnostics，不使用会与枚举同名的子命名空间 | 宿主可继续读取本地生命周期。禁止隐式开放健康端点 |
+| Kx.Diagnostics → Core | IObservation、IExporter、Observation、Observe 和传播、计数、队列、Flush。传入手写 IExporter 即可消费，DG-01 至 DG-04、DG-08 无需探针与 OTLP | 探针仍可独立运行，既不采样也不依赖 TraceId 的格式之外的诊断状态 |
+| Kx.Diagnostics.OpenTelemetry → Core、Diagnostics | TelemetryExporter、Meter 接线和 OTLP/HTTP JSON 编码及确认，承接 DG-05 至 DG-07 的传输部分。HTTP 和目的地由宿主实现 IOtlpTransport | 主包只接应用显式传入的导出器，不发现收集器、不建 Meter、不向网络发送 |
+
+单独引用探针包，传入 `new Probes(() => new Availability(true,true), clock, [])` 即可验证存活与就绪。三个项目均不引用 Boot、HTTP、Usage 或对方的内部成员。组合根独占路由映射、认证、清理预算和资源释放。导出失败不改变就绪状态，检查失败不补写指标或费用。两条路径共用同一宿主状态读取函数时，不能在健康检查内调用 Flush，也不能在导出器内调用健康端点。
+
 ### DG-09 · 存活、就绪和内部探针
 
-[Actuator 的探针组](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-health/src/main/java/org/springframework/boot/health/autoconfigure/actuate/endpoint/AvailabilityProbesHealthEndpointGroups.java#L59-L89) 及[默认成员测试](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-health/src/test/java/org/springframework/boot/health/autoconfigure/actuate/endpoint/AvailabilityProbesHealthEndpointGroupsTests.java#L76-L111) 将存活与就绪分开。Kx.Diagnostics 只增加下面的便携面，宿主组合根负责转译 [Boot](boot.md) 生命周期和 HTTP 输出。
+[Actuator 的探针组](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-health/src/main/java/org/springframework/boot/health/autoconfigure/actuate/endpoint/AvailabilityProbesHealthEndpointGroups.java#L59-L89) 及[默认成员测试](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-health/src/test/java/org/springframework/boot/health/autoconfigure/actuate/endpoint/AvailabilityProbesHealthEndpointGroupsTests.java#L76-L111) 将存活与就绪分开。Kx.Diagnostics.Health 只增加下面的便携面，宿主组合根负责转译 [Boot](boot.md) 生命周期和 HTTP 输出。
 
 ```csharp
 public enum Health { Up, Unknown, Down }
@@ -65,7 +75,7 @@ public sealed class Probes {
 
 值班人员在收到 503 时要判断是否正在排空、哪个依赖没有响应、哪些检查因短路未运行。参考 [Spring Boot 按可见性裁剪健康组件](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-health/src/main/java/org/springframework/boot/health/actuate/endpoint/HealthEndpointSupport.java#L97)。Kx 的公共响应始终维持 DG-09 的单一状态，另提供同一次运行的受信内部视图。
 
-* 主包增加 `public sealed record CheckStatus(string Name, Health? Status)`、`public sealed record ReadinessReport(Health Status, bool HostReady, bool BudgetExpired, IReadOnlyList<CheckStatus> Checks)` 与 Probes 的 `public Task<ReadinessReport> InspectReadyAsync(KxContext context)`。Name 只来自构造时校验并保存的静态表，Status 为 null 表示没有开始。返回报告逐项复制成有界只读列表。报告无依赖 URL、异常、租户和指标标签。默认不记录也不对外提供。
+* 探针包增加 `public sealed record CheckStatus(string Name, Health? Status)`、`public sealed record ReadinessReport(Health Status, bool HostReady, bool BudgetExpired, IReadOnlyList<CheckStatus> Checks)` 与 Probes 的 `public Task<ReadinessReport> InspectReadyAsync(KxContext context)`。Name 只来自构造时校验并保存的静态表，Status 为 null 表示没有开始。返回报告逐项复制成有界只读列表。报告无依赖 URL、异常、租户和指标标签。默认不记录也不对外提供。
 * 有独立探针运维权限的内部调用仅执行 `var report = await probes.InspectReadyAsync(context)` 一次，以 report.Status 投影响应，按需把报告交给内部工单。外部调用仍走 ReadyAsync。两个公开入口共用一次执行算法，各次调用相互独立，普通路径不分配明细表。不为取报告再调用 ReadyAsync，不在实例中保存“最近一次”结果，不提供自动注册的诊断端点。
 * 先复查父停止，取一次宿主状态。初次读取的宿主状态非就绪立即 Down、HostReady=false、检查全部未运行。否则按 DG-09 的共同预算调用，外层取消或截止原样传播，无报告。仅子预算到达则 BudgetExpired=true，在途检查记 Unknown，尚未开始的保持 null。检查抛错或返回未知枚举也记 Unknown，但只在预算实际到达时置 BudgetExpired。Down 立即短路，已观察到的 Down 优先于后续超时。最后一次父停止与宿主状态复查决定是否允许交还结果，HostReady 取终态 Live 且 Ready，排空时即使所有检查已通过仍 Down。零检查时不启动子计时。
 

@@ -25,6 +25,12 @@ Kx.Core 仅以 BCL 的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Genera
 
 公共非空引用参数传空抛 ArgumentNullException。非法 ID、未定义枚举抛 ArgumentException。KxSlot.Id 适用下文非空主体标识规则，拒绝未配对的 UTF-16 代理项，原样保存，不要求同根唯一。KxError 作为值对象不验证外部协议格式，序列化边界拒绝未登记的码。Core 自有 `core.*` 错误都抛带同码静态消息、Retryable=false 的 KxException。工厂用户异常照原样传播。释放后访问 scope 或 lease 的 Context、解析或开子作用域抛 ObjectDisposedException。
 
+### C15 单独使用上下文的价格库
+
+已有类库 PriceBook 只在入口给报价附上截止时间。包级依赖只有 `Kx.Core`，源码只用 `KxContext` 和 `IClock`。应用的时钟由调用者传入，库只调用 `context.ThrowIfStopped(clock)`，通过后才读取报价。禁止为上下文访问创建 Root、Scope、代理、宿主、后台定时器或任意进程全局状态。Context 与槽共用一个 BCL 运行库，类型可以静态裁剪。拆出第二份上下文或在各域重定义接口会破坏同一次调用内的类型和对象身份。
+
+第二个独立消费者 PriceHost 用手写 `KxSlot<PriceBook>` 接入同一二进制库，先用 Scoped 工厂，再改为 Singleton 工厂。两种工厂都只构造无状态 PriceBook，逐次把当前 scope.Context 传入报价方法，不把请求保存到实例。无 Boot 时由入口创建和等待释放 Scope 与 Root。后续采用声明式装配只改宿主，库和公开方法不变。安装库不添加 SDK target、分析器、自动注册、框架引用或宿主适配器，库不替调用者处理超时重试。
+
 ## 上下文的不可变条件
 
 1. TraceId 为非全零 32 位小写十六进制，按 [W3C Trace Context](https://www.w3.org/TR/trace-context/#trace-id) 检查。无效外部头由入口重建，Core 拒绝格式错误。跨任务只传递明确的关联字段，恢复时由宿主重建上下文。不能序列化令牌、服务实例、未核验租户或宿主句柄。

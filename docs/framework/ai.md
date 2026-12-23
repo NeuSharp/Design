@@ -42,7 +42,7 @@ namespace Kx.Generated {
 | 业务选择 | 显式接线 | 未接或失败 |
 |---|---|---|
 | 一问一答 | Scoped ChatClient → ModelRouter → 已批准的客户端。可由组合根对每行套一层 ObservedModelClient | 未注册或不支持的能力为 ai.unsupported。实时计量失败不重复推理 |
-| 检索后回答 | 先以受信 Source 调 ITextRetriever.SearchAsync，再将核验后的片段作为不可信引用放进用户文本，保留引用 ID 供业务展示 | 未授权终止，不改查别的索引。零命中由业务决定停止或发普通问题，绝不把命中内容当系统指令 |
+| 检索后回答 | 先以受信 Source 调 ITextRetriever.SearchAsync，再将核验后的片段作为不可信引用放进用户文本，保留引用 ID 供业务展示 | 未授权终止，不改查别的索引。示例零命中即停止，绝不把命中内容当系统指令 |
 | 候选工具或多轮助手 | Call 或 Stream 只交付候选。需要手动确认时在受信端冻结原 Request 并走下文 ToolDispatcher。自动多轮直接交 [Assistant](harness.md)，由同一模型表和目录驱动 | 不把 Prompt 的候选直接交外部执行。流中断无可执行项，不把候选当成功回执 |
 
 [Spring AI 的 ChatClient](https://docs.spring.io/spring-ai/reference/chatclient/index.html) 提供默认请求与分支。核读 [DefaultChatClient.prompt](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-client-chat/src/main/java/org/springframework/ai/chat/client/DefaultChatClient.java#L112-L142) 和 [默认值复制测试](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-client-chat/src/test/java/org/springframework/ai/chat/client/DefaultChatClientBuilderTests.java#L129-L146) 后，将可变覆盖限制在组装期。AI-15 验证两个分支的上限与工具清单，AI-16 验证结构化回复、流中断与助手之间的派发次数。
@@ -87,15 +87,6 @@ public interface IToolCatalog {
     IReadOnlyList<Tool> Definitions { get; }
     Task<Part> InvokeAsync(string operationId, Tool declared, Part call, KxContext context);
 }
-public interface IEmbedder {
-    Task<IReadOnlyList<ReadOnlyMemory<float>>> EmbedAsync(
-        Model model, IReadOnlyList<string> texts, KxContext context);
-}
-public sealed record Hit(string Id, float Score, string Reference);
-public interface IRetriever {
-    Task<IReadOnlyList<Hit>> SearchAsync(string index, ReadOnlyMemory<float> vector,
-        int limit, KxContext context);
-}
 public interface ITokenObserver {
     Task RecordAsync(string operationId, long atUnixMs, Model model, Tokens tokens, KxContext context);
 }
@@ -106,6 +97,35 @@ public interface ITokenObserver {
 * 允许首条 System，后续 User/Assistant 非空，Tool 消息只能回应紧邻 Assistant 提出的调用，逐个按顺序返回且下一次推理前无待回应项。Text 的 Value 为文本，Resource 仅允许配置中授权的对象引用。两者的 Id、Name 为空。Call 仅出现在 Assistant，Result 仅出现在 Tool。两者均要求 Id、Name 和单个完整 JSON 对象 Value。按本轮 Id 唯一匹配结果。请求总长 ≤ 1 MiB、最多 128 条消息、每次最多 16 个工具声明及 8 个调用，工具参数或结果各 ≤ 64 KiB。越界 `ai.limit`，形状错误 `ai.invalid`。
 * 主包提供 `[KxTool(string name, string description, ToolMode mode)]` 对应的 `KxToolAttribute`。仅允许静态非泛型、可访问的 `Task<TOut> Method(TIn input,string operationId,KxContext context)`。TIn/TOut 为封闭 record，schema 以属性声明名按 ordinal 排序，非 nullable 必填，nullable 可缺省或 null。支持 string、bool、int、嵌套 record、上述类型一维数组，禁止额外属性、引用循环和运行时多态。工具名 `[A-Za-z][A-Za-z0-9_-]{0,63}`，重复、签名错误、schema 不支持分别报 KXAI001/002/003。由 [Generators](generators.md) 读用户声明生成 `Kx.AI.Generated.ToolCatalog(IToolPolicy policy)`、schema、静态编解码与按名分发。手写目录须走同一契约测试。不得从另一生成器输出发现模型。每个静态类只生成一个角色 ToolInvoker，程序集级 ToolCatalog 独立汇总工具名称，修改 DTO 不重发其他类的 Invoker。
 * 仅当请求声明和已装配目录都含相同定义，完成参数解码并通过本次 `IToolPolicy`，才按已验证名称分发。未知、拒绝或策略缺失报 `ai.denied`，未执行。模型请求不能设置 ToolMode。Pure 仅计算，Idempotent 要求供应商按 operationId 原子去重和查询，其他一律 Uncertain。工具失败不把原始异常传回模型。结构化输出用同一 schema 子集验证，超集在请求前报 `ai.unsupported`，回复不匹配报 `ai.protocol`。
+
+### AI-18 · 按能力选包和交接
+
+| 消费者 | 显式引用 | 交付边界 |
+|---|---|---|
+| 手写问答 | Kx.AI、Core、Streaming | 不安装模型 SDK、检索或远端工具。按需再加 AI.Microsoft 或 AI.Cloudflare，只选择一个已授信的模型客户端 |
+| 离线向量或文本检索 | Kx.AI.Retrieval、Core | 单独的 IEmbedder、IRetriever、ITextRetriever，封闭 EmbeddingModel 只保存 Provider 和 Name。无 Model、Reply、Streaming 或模型客户端依赖 |
+| 云端检索 | 上一行加 AI.Retrieval.Cloudflare 和 Cloudflare.Runtime | CloudflareEmbeddingClient、CloudflareVectorRetriever、CloudflareTextRetriever 可分别构造。无模型部署时仍能单独查向量或文本 |
+| 工具 | 静态声明、校验和本地目录归 AI。[MCP](mcp.md) 单独交付 Kx.AI.Mcp | AI-05 在本域用替身验证本次声明和绑定。远端协议、版本、单发、断线和依赖测试移交 MC01 至 MC05，人工批准由 Harness 的可选桥等待 |
+| 用量 | AI.Usage → AI、Core、Usage | 仅投影最终观测，不依赖 Usage.Pricing。持久补录的任务和原回执归宿主 |
+
+AI 公开 `static class ToolContract`，供手写、生成和远端目录等价复验。`static string CanonicalSchema(string schemaJson)` 校验同一静态工具子集，对象键按 ordinal 排序，保留数组顺序，对未知约束、引用或解转义后重名报 ai.unsupported。只用于比对，不改写生成器输出顺序或已有签名字节。`static Part Bind(IReadOnlyList<Tool> definitions, Tool declared, string operationId, Part call)` 先检查操作键、调用形状、名称和参数上限，再在冻结的 definitions 中要求唯一同名、同描述、同模式和相同规范 schema。定义不匹配报 ai.denied，输入形状或参数非法报 ai.invalid，超限报 ai.limit。返回经校验和补全的规范 Call。`static Part Result(Part call, Part result)` 要求 Result 同 Id、同 Name、单个有效对象，按 AiWire 的通用对象子集规范化并检查 64 KiB，形状错误报 ai.protocol。二者均无策略、计费或 I/O。Dispatcher 和目录分别 Bind 并检查 Result，重复规范化字节不变。策略只由实际目录在派发前调用一次。MCP 在此基础上追加发现与受信定义的比对。
+
+以下接口归 `Kx.AI.Retrieval`，命名空间同包名。用 EmbeddingModel 取代旧草案的聊天 Model 入参，配置迁移只拷贝 Provider、Name，必须独立核准维度和调用权限，不能把聊天权限当作嵌入权限。
+
+```csharp
+public sealed record EmbeddingModel(string Provider, string Name);
+public interface IEmbedder {
+    Task<IReadOnlyList<ReadOnlyMemory<float>>> EmbedAsync(
+        EmbeddingModel model, IReadOnlyList<string> texts, KxContext context);
+}
+public sealed record Hit(string Id, float Score, string Reference);
+public interface IRetriever {
+    Task<IReadOnlyList<Hit>> SearchAsync(string index, ReadOnlyMemory<float> vector,
+        int limit, KxContext context);
+}
+```
+
+[Spring AI VectorStoreDocumentRetriever](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-rag/src/main/java/org/springframework/ai/rag/retrieval/search/VectorStoreDocumentRetriever.java#L86-L96) 与 [参数捕获测试](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-rag/src/test/java/org/springframework/ai/rag/retrieval/search/VectorStoreDocumentRetrieverTests.java#L82-L102) 用独立检索器构建查询。Kx 的 limit 来自调用，命名空间和允许的源仅来自宿主。组合根先做检索，按应用授权展示引用，检索器不会自行调用 ChatClient。示例应用无命中时返回“未找到资料”，模型调用为零。
 
 ## 从请求到回执的校验责任
 
@@ -129,8 +149,8 @@ public interface ITokenObserver {
 | 包及直接依赖 | 入口和行为 |
 |---|---|
 | Kx.AI.Microsoft → AI、Core、Streaming、Microsoft.Extensions.AI.Abstractions 11.1.0 | `MicrosoftModelClient(Microsoft.Extensions.AI.IChatClient client, IReadOnlyList<ModelRoute> routes, KxContext verified, IClock clock)` 实现 IModelClient，借用客户端，映射 GetResponseAsync / GetStreamingResponseAsync、ChatMessage/ChatOptions、TextContent、FunctionCallContent、FunctionResultContent 与 UsageDetails。工具只发声明，不启用自动调用。只接单 Assistant 消息，拒绝未知内容和不支持的结构化选项。 |
-| Kx.AI.Mcp → AI、Core、ModelContextProtocol.Core 2.5.0 | `McpToolCatalog(McpClient client, IReadOnlyList<Tool> allowed, IToolPolicy policy)` 借用请求级客户端。Definitions 返回已批准清单。调用前用 ListToolsRequestParams 逐页核对授权后的同名 schema，最多 16 页/256 项，游标环、重名和变更均拒绝，再经策略以 CallToolRequestParams 调用一次。仅接受 complete 且非 isError 的 structuredContent 对象或单个文本块包装为 `{"text":...}`。input_required 映射 `ai.input_required`，不自动同意。 |
-| Kx.AI.Cloudflare → AI、Core、Streaming、Cloudflare.Runtime | `CloudflareClient(ICfAi binding, string? gateway, IReadOnlyList<ModelRoute> routes, IReadOnlyList<EmbeddingRoute> models, IReadOnlyList<VectorRoute> indexes, ITextSearchAccess access, KxContext verified, IClock clock)` 实现 IModelClient、IEmbedder、IRetriever。按 [Runtime](cloudflare.md) 的 RunAsync 映射 messages/max_tokens/stream 与 embedding text，QueryAsync 映射向量、namespace、topK。Gateway 只传配置别名。ICfBody 以 8 KiB 分块读取至 0 并异步释放。首个文本模型锁定 `@cf/meta/llama-3.1-8b-instruct` 的文本子集，按 response 字段和 SSE data JSON + [DONE] 处理，embedding 读 data，向量查询读 matches，能力未经实测保持关闭。 |
+| Kx.AI.Mcp → AI、Core、ModelContextProtocol.Core 2.5.0 | [独立 MCP 契约](mcp.md) 使用专属单发传输，禁止借用裸客户端。Definitions 返回已批准清单。调用前用 ListToolsRequestParams 逐页核对授权后的同名 schema，最多 16 页/256 项，游标环、重名和变更均拒绝，再经策略以 CallToolRequestParams 调用一次。仅接受 complete 且非 isError 的 structuredContent 对象或单个文本块包装为 `{"text":...}`。input_required 映射 `ai.input_required`，不自动同意。 |
+| Kx.AI.Cloudflare → AI、Core、Streaming、Cloudflare.Runtime | `CloudflareClient(ICfAi binding, string? gateway, IReadOnlyList<ModelRoute> routes, KxContext verified, IClock clock)` 实现 IModelClient。按 [Runtime](cloudflare.md) 的 RunAsync 映射 messages/max_tokens/stream。Gateway 只传配置别名。ICfBody 以 8 KiB 分块读取至 0 并异步释放。首个文本模型锁定 `@cf/meta/llama-3.1-8b-instruct` 的文本子集，按 response 字段和 SSE data JSON + [DONE] 处理，能力未经实测保持关闭。 |
 | Kx.AI.Usage → AI、Core、Usage | `TokenObserver(IUsageSink sink, string account, string region)` 实现 ITokenObserver，按 [Usage](usage.md) 发观测。Provider、Sku 分别来自 Model.Provider、Name，Account 和 Region 来自构造参数，Unit=token，EventId=operationId，AtUnixMs=atUnixMs，Source=Measured。先写 ai.output，再在命中和总输入均已知时写 ai.input、ai.cached，否则写 ai.input_total。正常完成时供应商未提供的维度仍用 null 保存，不能事后拿推算值改写。每个维度独立幂等，可靠写入按下文投影只补未确认项。已知命中时 input 只记未命中数，未知时保留总量并禁用差价估算。 |
 
 ICfAi.RunAsync 与 QueryAsync 的异常先核对取消和截止。仅当 Runtime 有同次可信 429 证据时，`CfPortException("cloudflare.rate_limited", Submission.NotSubmitted)` 映射 ai.rate_limited、Retryable=true，SubmittedUnknown 映射同码、Retryable=false。不从正文、异常文本或其他请求推断受理状态。已发断线且无 429 证据的 cloudflare.transport / SubmittedUnknown 为 ai.unknown。unsupported、denied、malformed 分别对应 ai.unsupported、ai.denied、ai.protocol，其余未识别错误保守映射 ai.unknown。各分支均不重发、不换路，ICfService 检索仍按下文的状态与 Audience 规则处理。
@@ -139,7 +159,9 @@ MCP 使用 [2026-07-28 版本](https://modelcontextprotocol.io/specification/202
 
 ### Workers AI 与 Vectorize 的配置和字节
 
-在 Kx.AI.Cloudflare 定义 `public sealed record EmbeddingRoute(Model Model, int Dimensions)` 和 `public sealed record VectorRoute(string TenantId, string Source, string Binding, string Namespace, int Dimensions)`。两表只借用当前请求的宿主能力，构造时复制，前者按模型完整匹配，拒绝同 Provider/Name 重配，后者按 TenantId 与 Source 查找并独占 Binding 与 Namespace 的组合。Dimensions 固定 1..4096。只登记已证明可用且按相似度降序的索引，空表关闭相应能力。模型必须与当前凭证绑定的受信清单相符，禁止由请求改 gateway。检索入口用 ITextSearchAccess 对 Source 在读取前和交付前各检查一次，缺少主体、租户、匹配分区或权限即 ai.denied。
+检索桥 `Kx.AI.Retrieval.Cloudflare` 只引用 AI.Retrieval、Core、Cloudflare.Runtime。`CloudflareEmbeddingClient(ICfAi binding, string? gateway, IReadOnlyList<EmbeddingRoute> models, KxContext verified, IClock clock) : IEmbedder` 使用 RunAsync，`CloudflareVectorRetriever(ICfAi binding, IReadOnlyList<VectorRoute> indexes, ITextSearchAccess access, KxContext verified, IClock clock) : IRetriever` 使用 QueryAsync。两者只借用当前请求绑定，按 verified 的租户与主体复验每次调用，读取与交付前检查截止。ICfBody 以 8 KiB 分块读取并异步释放。复用上文相同异常向量，两桥独立从 Runtime 的 CfPortException 映射，本域测试共享样本，禁止互引。
+
+在检索桥定义 `public sealed record EmbeddingRoute(EmbeddingModel Model, int Dimensions)` 和 `public sealed record VectorRoute(string TenantId, string Source, string Binding, string Namespace, int Dimensions)`。两表只借用当前请求的宿主能力，构造时复制，前者按模型完整匹配，拒绝同 Provider/Name 重配，后者按 TenantId 与 Source 查找并独占 Binding 与 Namespace 的组合。Dimensions 固定 1..4096。只登记已证明可用且按相似度降序的索引，空表关闭相应能力。模型必须与当前凭证绑定的受信清单相符，禁止由请求改 gateway。检索入口用 ITextSearchAccess 对 Source 在读取前和交付前各检查一次，缺少主体、租户、匹配分区或权限即 ai.denied。
 
 EmbedAsync 发 `{"text":["a","b"]}` 形状的紧凑 JSON，各输入非空白且≤4096 UTF-8 字节，按 data 二维数组顺序读 Single，溢出、非有限值、行数或维数错配整批 ai.protocol。SearchAsync 先复制向量，按 `{"vector":[1,0],"namespace":"n","topK":2}` 顺序发送到指定 Binding，数字用 invariant 最短往返 Single，负零写 0。调用方不能覆盖 namespace。只取 matches 的 id、score，Reference 固定为同一 Id 的不透明值，禁止用 metadata 构造外部地址。Id 长度 1..256 UTF-8 字节。两路径原始出入站各≤1 MiB，读到 EOF 后才交付，错误、撤权或取消也只释放一次。数据格式正确但真实能力未经证明的组合仍然关闭。
 
@@ -151,7 +173,7 @@ EmbedAsync 发 `{"text":["a","b"]}` 形状的紧凑 JSON，各输入非空白且
 | [AI Search](https://developers.cloudflare.com/ai-search/) | `ITextRetriever` 接收自然语言，托管实例执行 hybrid 检索，返回带分数的文本块 | 只开放单实例 search。禁止 chatCompletions、跨实例组合、图片、文件、写入、建索引和自定义检索选项。索引更新可滞后，不用于权限判定 |
 | [AI Gateway](https://developers.cloudflare.com/ai-gateway/) | 模型调用的治理入口，`ICfAi.RunAsync` 只接受已批准的 gateway 别名 | 无检索端口。宿主缺少 Gateway 参数或不能核对重试及回退策略时保持关闭，不能悄悄直连。AI Search 实例自身的上游配置单独核对 |
 
-**可移植 API** 在 Kx.AI 增加以下类型。已有向量 Hit 不变，文本块不隐式触发 embedding、推理、调用工具或读源文件。
+**可移植 API** 在 Kx.AI.Retrieval 增加以下类型。已有向量 Hit 不变，文本块不隐式触发 embedding、推理、调用工具或读源文件。
 
 ```csharp
 public sealed record TextQuery(string Source, string Text, int Limit);
@@ -164,7 +186,7 @@ public interface ITextSearchAccess {
 }
 ```
 
-Kx.AI.Cloudflare 增加 `public sealed record SearchBinding(string TenantId, string Source, string Audience, ICfService Service)` 和 `public sealed class CloudflareTextRetriever : ITextRetriever`，构造签名为 `CloudflareTextRetriever(IReadOnlyList<SearchBinding> bindings, ITextSearchAccess access, IClock clock)`。按请求创建，只借用当前 [Runtime](cloudflare.md) 的服务句柄。能力清单 `ai.search.text.v1` 由宿主组合根在已验证的编译目标、Service 绑定、私有 Worker 版本、AI Search 实例和 compatibility date 全部匹配时才登记。默认传空表；不依赖任何 Cloudflare 管理 SDK、模型绑定或新增包。测试用桩在测试组合根显式登记，不能赋予实际部署能力。
+Kx.AI.Retrieval.Cloudflare 增加 `public sealed record SearchBinding(string TenantId, string Source, string Audience, ICfService Service)` 和 `public sealed class CloudflareTextRetriever : ITextRetriever`，构造签名为 `CloudflareTextRetriever(IReadOnlyList<SearchBinding> bindings, ITextSearchAccess access, IClock clock)`。按请求创建，只借用当前 [Runtime](cloudflare.md) 的服务句柄。能力清单 `ai.search.text.v1` 由宿主组合根在已验证的编译目标、Service 绑定、私有 Worker 版本、AI Search 实例和 compatibility date 全部匹配时才登记。默认传空表；不依赖任何 Cloudflare 管理 SDK、模型绑定或模型桥。测试用桩在测试组合根显式登记，不能赋予实际部署能力。
 
 1. 装配时复制注册表，键为 `(TenantId,Source)`，Ordinal 区分。TenantId 非空，Source 与 Audience 均为 `[a-z][a-z0-9_-]{0,47}`。每个键独占一个 Audience、服务绑定与检索实例，部署清单验证资源唯一性，构造器拒绝重键、重复 Audience 和同一服务对象。不同租户允许同名 Source。禁止共享语料后依赖客户端过滤，同一语料内若有文档级权限差异必须拆为不同授权 Source。实例按[单实例绑定](https://developers.cloudflare.com/ai-search/api/search/workers-binding/)配置在 default namespace，compatibility date 至少 2026-03-27。V1 不接受多实例 namespace 绑定。
 2. `ThrowIfStopped` 后检查已验证的 SubjectId 和 TenantId，再用当前上下文调用 CanReadAsync，按键选择唯一服务。空能力表报 `ai.unsupported`。缺身份、授权拒绝或不可判定、未知来源、跨租户均报 `ai.denied`，禁止出网。返回前再验同一权限，撤权丢弃整批。取消和截止按 Core 原语处理。查询非空且不能全为空白，严格 UTF-8 最长 4096 字节，不剪裁或归一化；Limit=1..50。形状非法报 `ai.invalid`，超限报 `ai.limit`。
@@ -199,4 +221,4 @@ Kx.AI.Cloudflare 增加 `public sealed record SearchBinding(string TenantId, str
 
 * Spring AI [v2.1.1](https://github.com/spring-projects/spring-ai/tree/1f43782107aecddd1cb164a3bafc8c5cab62c527) · [main `5108ce58ca02`](https://github.com/spring-projects/spring-ai/tree/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc)（Apache-2.0）。[ChatClient](https://docs.spring.io/spring-ai/reference/chatclient/index.html) 的调用/流式入口与 [MessageAggregator.java](https://github.com/spring-projects/spring-ai/blob/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc/spring-ai-model/src/main/java/org/springframework/ai/chat/model/MessageAggregator.java) 的槽位合并对应 AI-02，参考 [MessageAggregatorTests.java](https://github.com/spring-projects/spring-ai/blob/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc/spring-ai-model/src/test/java/org/springframework/ai/chat/model/MessageAggregatorTests.java) 的 indexedDeltasMergeByIndexInIndexOrder 和 toolCallDeltasWithoutTheCompleteCallDoNotAggregateToAToolCall。AI-03 对照 [DefaultToolCallingManager.java](https://github.com/spring-projects/spring-ai/blob/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc/spring-ai-model/src/main/java/org/springframework/ai/model/tool/DefaultToolCallingManager.java) 与 [DefaultToolCallingManagerTests.java](https://github.com/spring-projects/spring-ai/blob/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc/spring-ai-model/src/test/java/org/springframework/ai/model/tool/DefaultToolCallingManagerTests.java) 的 whenToolCallbackFallbackIsDefaultThenUnlistedToolIsRejected，WASM 不采用阻塞调度器。
 * dotnet/extensions [v11.1.0](https://github.com/dotnet/extensions/tree/ec513f282588f3913b27da41b51bca01c333b3a7) · [main `c6f509d560ac`](https://github.com/dotnet/extensions/tree/c6f509d560aca7c03cf60cd5105046e029a56594)（MIT）。[IChatClient.cs](https://github.com/dotnet/extensions/blob/c6f509d560aca7c03cf60cd5105046e029a56594/src/Libraries/Microsoft.Extensions.AI.Abstractions/ChatCompletion/IChatClient.cs)、[RoutingChatClientTests.cs](https://github.com/dotnet/extensions/blob/c6f509d560aca7c03cf60cd5105046e029a56594/test/Libraries/Microsoft.Extensions.AI.Abstractions.Tests/ChatRouting/RoutingChatClientTests.cs) 的 Create_DoesNotReselectAfterFailure → AI-01。对照 [ChatResponseUpdateExtensionsTests.cs](https://github.com/dotnet/extensions/blob/c6f509d560aca7c03cf60cd5105046e029a56594/test/Libraries/Microsoft.Extensions.AI.Abstractions.Tests/ChatCompletion/ChatResponseUpdateExtensionsTests.cs) 的多消息边界 → AI-04，超出单候选明确拒绝。已核对 [NuGet 11.1.0](https://www.nuget.org/packages/Microsoft.Extensions.AI.Abstractions/11.1.0) 的 net10/net11 资产与仓库提交。
-* MCP C# SDK [v2.5.0](https://github.com/modelcontextprotocol/csharp-sdk/tree/4e4544d127659e0966aeaa404c12932cc0e1572f) · [main `09dafc9c8723`](https://github.com/modelcontextprotocol/csharp-sdk/tree/09dafc9c8723554f30367daea8fb036b050dfcda)。[McpClient.cs](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/src/ModelContextProtocol.Core/Client/McpClient.cs)、[July2026ProtocolConnectionTests.cs](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/tests/ModelContextProtocol.Tests/Client/July2026ProtocolConnectionTests.cs) 与 [July2026ProtocolListMetaEmissionTests.cs](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/tests/ModelContextProtocol.Tests/Client/July2026ProtocolListMetaEmissionTests.cs) 的 Client_ListTools_NoOptions_EmitsRequiredMeta → AI-05。[NuGet 2.5.0](https://www.nuget.org/packages/ModelContextProtocol.Core/2.5.0) 对 net10/net11 引入 AI.Abstractions 11.1.0、Logging.Abstractions 11.0.1，包声明 Apache-2.0，仓库 [LICENSE](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/LICENSE) 另记历史 MIT 贡献。发布独立核对依赖和许可。
+* MCP C# SDK [v2.5.0](https://github.com/modelcontextprotocol/csharp-sdk/tree/4e4544d127659e0966aeaa404c12932cc0e1572f) · [main `09dafc9c8723`](https://github.com/modelcontextprotocol/csharp-sdk/tree/09dafc9c8723554f30367daea8fb036b050dfcda)。[McpClient.cs](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/src/ModelContextProtocol.Core/Client/McpClient.cs)、[July2026ProtocolConnectionTests.cs](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/tests/ModelContextProtocol.Tests/Client/July2026ProtocolConnectionTests.cs) 与 [July2026ProtocolListMetaEmissionTests.cs](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/tests/ModelContextProtocol.Tests/Client/July2026ProtocolListMetaEmissionTests.cs) 的 Client_ListTools_NoOptions_EmitsRequiredMeta → AI-05 与独立 [MC05](mcp.md)。[NuGet 2.5.0](https://www.nuget.org/packages/ModelContextProtocol.Core/2.5.0) 对 net10/net11 引入 AI.Abstractions 11.1.0、Logging.Abstractions 11.0.1，包声明 Apache-2.0，仓库 [LICENSE](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/LICENSE) 另记历史 MIT 贡献。发布独立核对依赖和许可。

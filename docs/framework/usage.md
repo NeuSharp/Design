@@ -4,9 +4,15 @@
 
 ## 公开契约
 
+### US-12 · 按需安装
+
+- 只采集时引用 `Kx.Usage` 与 Core，公开 Source、Receipt、Meter、Period、Observation、IUsageSink、IUsageReader、MemoryUsageStore 和 UsageWire。已授权的宿主直接执行 `await sink.RecordAsync(new Observation(meter, eventId, atUnixMs, 1, Source.Measured), context)`。不装价格、发票、导入器、AI 或诊断包。摄取按原键和发生时刻去重，缺测同样有记录。接模型时由 Kx.AI.Usage 调相同端口，不需要知道价格版本。
+- 查价、账单核对和按别名审阅增加 `Kx.Usage.Pricing`，直接引用 Usage、Core。下文其余类型由此包声明，包括 Alert、Tier、Tariff、Slice、Estimate、InvoiceLine、Comparison、IPricing、IInvoiceReader、Pricing、PricingWire、快照与集合接口、Review、SetReview 和 UsageClient。两个程序集均使用命名空间 `Kx.Usage`，避免类 Pricing 与子命名空间同名。写入路径只调 sink，管理员报价才打开快照。价表服务失效不应影响独立写入，禁用报价也不得清理原始记录。
+- 不把供应商客户端、数据库或调度器接入上述两包。导入器由宿主提供，按下文原始分区、版本与发布事务契约交付快照，缺少完整性证据不得发布。录制样本由计价包的测试工程承接。变更价格重新报价时引用原观测与新发布 ID，原快照仍可复查。参照 [OpenCost 深拷贝](https://github.com/opencost/opencost/blob/96c67b0ce4223049ec94b44659123aa7b0f8c1b8/core/pkg/pricing/pricingset.go#L84-L100) 与 [独立性测试](https://github.com/opencost/opencost/blob/96c67b0ce4223049ec94b44659123aa7b0f8c1b8/core/pkg/pricing/pricingset_test.go#L165-L198)，在读取前固定每个 Tier 的值，不保留调用者持有的可变集合。
+
 ### US-09 · 用业务别名记录、估算和核对
 
-手装项目直接引用 Kx.Usage。已有 Boot 应用可使用下面的导出。宿主为每个获授权的计量账户建立 Scoped 的 UsageClient，导出 `[KxExport("Costs", typeof(UsageClient))]`，键表只从受信配置读取。下面是同一业务跨两个请求的用法。首个请求把宿主生成的键和发生时刻与业务回执一并保存。核对请求由有权读取整个供应商账户的后台主体发起。
+本节手装项目引用 Kx.Usage.Pricing、Kx.Usage 和 Kx.Core。已有 Boot 应用可使用下面的导出。宿主为每个获授权的计量账户建立 Scoped 的 UsageClient，导出 `[KxExport("Costs", typeof(UsageClient))]`，键表只从受信配置读取。下面是同一业务跨两个请求的用法。首个请求把宿主生成的键和发生时刻与业务回执一并保存。核对请求由有权读取整个供应商账户的后台主体发起。
 
 ```csharp
 var receipts = App.Costs(scope);
@@ -16,7 +22,7 @@ var report = await App.Costs(adminScope).ReviewAsync("orders", new Period(0, 200
     "USD", 30, adminScope.Context);
 ```
 
-* 主包增加 `UsageClient(IReadOnlyDictionary<string,Meter> meters, IUsageSink sink, IPricing pricing, IUsageSnapshots snapshots, KxContext verified)`。模板工厂 `[KxProvide("costs", KxLife.Scoped)]` 用 `new UsageClient(aliases, sink, new Pricing(clock), snapshots, verified)`。orders 映射到 `new Meter("demo","shop","edge","global","request","count")`。复制别名表，ordinal 匹配，禁止空白和重复。调用核对绑定身份，别名缺失或身份错配报 usage.denied。sink 和 snapshots 对写入、全账户读取分别重验授权。默认无采集、无价格、无账单，演示用 MemoryUsageStore 不接生产。替换读端不改变写端。
+* 计价包增加 `UsageClient(IReadOnlyDictionary<string,Meter> meters, IUsageSink sink, IPricing pricing, IUsageSnapshots snapshots, KxContext verified)`。模板工厂 `[KxProvide("costs", KxLife.Scoped)]` 用 `new UsageClient(aliases, sink, new Pricing(clock), snapshots, verified)`。orders 映射到 `new Meter("demo","shop","edge","global","request","count")`。复制别名表，ordinal 匹配，禁止空白和重复。调用核对绑定身份，别名缺失或身份错配报 usage.denied。sink 和 snapshots 对写入、全账户读取分别重验授权。默认无采集、无价格、无账单，演示用 MemoryUsageStore 不接生产。替换读端不改变写端。
 * `Task<Receipt> RecordAsync(string alias, string eventId, long atUnixMs, long? quantity, Source source, KxContext context)` 映射到唯一 Observation，保留原始时间和 null。写后失联查原键或按完全相同值重送。禁止在装饰器退出时再生成 ID 或从采样指标还原请求数。
 * `Task<Review> ReviewAsync(string alias, Period period, string currency, long thresholdNanos, KxContext context, string? snapshotId = null)` 返回 `sealed record Review(string SnapshotId, Estimate Estimate, Alert Alert, Comparison Comparison)`。调用 `IUsageSnapshots.OpenAsync(Meter meter, Period period, string? snapshotId, KxContext context)` 返回 `ValueTask<IUsageSnapshot>`。接口 `IUsageSnapshot : IAsyncDisposable` 提供只读 `string Id`、`IReadOnlyList<Tariff> Schedule`、`IUsageReader Usage` 和 `IInvoiceReader Invoices`。snapshotId 为 null 时固定当前已发布快照，显式 ID 要求原版本。先验整期完整性和身份，取同一租约下的计价视图、价表和已出具账单，依次 QuoteAsync、Check、CompareAsync，在 finally 释放。无发票时只让 InvoicedNanos 和 DeltaNanos 为空。当前指针换版不影响已打开的租约。缺少来源、租约内版本错配或授权失效必须失败，禁止换快照重试。返回的 SnapshotId 可用于同价复核。US-09 使用两段合成价表。示例账期在 1000 换价，整期免 10 单位，前 5 个累计付费单位在两段分别单价 2、3，此后分别为 4、6，Basis=1。两段各有 13 与 5 次事件，发票 37 和更正 -2，核对 30、35、5 及 Reached。
 
@@ -36,7 +42,7 @@ var summary = await App.Costs(adminScope).ReviewSetAsync(
     adminScope.Context);
 ```
 
-1. 主包给 UsageClient 增加 `Task<SetReview> ReviewSetAsync(IReadOnlyList<string> aliases, Period period, string currency, long thresholdNanos, KxContext context, string? snapshotId = null)`。返回 `public sealed record SetReview(string SnapshotId, IReadOnlyList<Review> Items, Comparison Total, Alert Alert)`。Items 为只读副本，按别名 Ordinal 升序，一项一个 Meter。单项 Alert 与 US-09 一样使用输入阈值，整体 Alert 单独比较汇总估算。此报告仅供运维查看，不进入 UsageWire。禁止把报告当作新的观测入账。
+1. 计价包给 UsageClient 增加 `Task<SetReview> ReviewSetAsync(IReadOnlyList<string> aliases, Period period, string currency, long thresholdNanos, KxContext context, string? snapshotId = null)`。返回 `public sealed record SetReview(string SnapshotId, IReadOnlyList<Review> Items, Comparison Total, Alert Alert)`。Items 为只读副本，按别名 Ordinal 升序，一项一个 Meter。单项 Alert 与 US-09 一样使用输入阈值，整体 Alert 单独比较汇总估算。此报告仅供运维查看，不进入 UsageWire。禁止把报告当作新的观测入账。
 2. 在 IUsageSnapshots 旁公开可选派生接口 `IAccountUsageSnapshots : IUsageSnapshots`，提供 `ValueTask<IUsageSet> OpenSetAsync(IReadOnlyList<Meter> meters, Period period, string? snapshotId, KxContext context)`。`public interface IUsageSet : IAsyncDisposable` 有只读 `string Id` 和 `IReadOnlyList<IUsageSnapshot> Items`，并提供 `ValueTask EnsureAuthorizedAsync(KxContext context)` 复核当前主体对整个集合的读取资格，拒绝为 usage.denied。旧端口不具备此能力时报 usage.snapshot，不能循环使用单项“最新”读来代替。Items 与请求顺序严格相同，仅成员值对象可带出。成员租约由集合拥有，调用方只释放整个集合。打开失败时提供者回收所有已开资源。读完或失败后 UsageClient 等当前枚举器释放，再在 finally 中等待集合逆序释放所有成员。释放错误不替换前面的主错，只有释放失败时以 usage.snapshot 失败，不给部分报告。
 3. 入口先按 US-09 复核身份与别名授权。别名数不在 1..32、同名或同 Meter 重复报 usage.invalid，不同 Provider 或 Account 报 usage.denied，均不读快照。只允许独立计费的 Meter，选择 ai.input_total 报 usage.invalid。合并导入器先以整个账户和账期校验票据行唯一、计费范围不重叠、来源完备、免费额度独立，再一次性发布同一 Id。共享阶梯、共用免费池、重复发票行、来源缺失或不能证明互斥均报 usage.snapshot，保留原指针。共享同一个事件 ID 的不同物理维度按原有 Meter 规则核验。
 4. 固定一次账户指针和读取租约。核对快照 Id、数量、每项 Id、次序、价表 Meter 与窗口，禁止自动切到新版本。各项按顺序用 US-09 的 Quote、Check 和 Compare，每次开始计价前和最终合计后、释放集合前依次复查停止、调用 EnsureAuthorizedAsync 一次、再复查停止。不得从报告访问底层读端。币种错误、过期授权和取消不返回任何部分结果。EstimatedNanos 与 InvoicedNanos 各自先查空，任一项为 null 则该列合计 null，否则按顺序 checked Int64 求和。DeltaNanos 仅在两项合计已知时 checked 相减。估算未知则整体 Alert=Unknown，已知且达到阈值则 Reached，其余 Below。溢出报 usage.overflow。缺票仅影响开票与差额，已知零额按 0 计算。
@@ -105,9 +111,9 @@ public interface IPricing {
 
 ## 持久化字节与重放
 
-`UsageWire` 为主包静态类。对 Observation、Tariff、Estimate、InvoiceLine 分别提供同名重载 `byte[] Encode(T value)` 和 对应的 `DecodeObservation`、`DecodeTariff`、`DecodeEstimate`、`DecodeInvoiceLine`。解码方法均只收一个 `ReadOnlyMemory<byte> bytes`，返回对应非空记录，不使用运行时泛型分派。一条记录使用一个 JSON 数组，首项为数值 1，第二项分别为字符串 observation、tariff、estimate、invoice，其余依 record 形参顺序平铺。嵌套 record 只写有序字段数组，列表再套外层数组。枚举照写名称，所有整数含 Basis 都是十进制字符串，禁止负零、正号、前导零、小数和指数；空值写 null，布尔为 JSON 布尔。UTF-8 无 BOM、无空白或尾行，禁止孤立代理项，只转义引号、反斜线及控制字符（小写四位十六进制）。每条 ≤ 1 MiB，按最小字段数检查后分配，额外项、非规范重编码、版本/类型错配报 usage.format；不自动将缺测默认成零。
+主包静态类 `UsageWire` 仅提供 `byte[] Encode(Observation value)` 和 `DecodeObservation`。计价包静态类 `PricingWire` 对 Tariff、Estimate、InvoiceLine 分别提供 `byte[] Encode(T value)` 重载和对应的 `DecodeTariff`、`DecodeEstimate`、`DecodeInvoiceLine`。从旧草案迁移时，后三种记录的调用方只更换类名，沿用全部版本 1 字节。解码方法均只收一个 `ReadOnlyMemory<byte> bytes`，返回对应非空记录，不使用运行时泛型分派。一条记录使用一个 JSON 数组，首项为数值 1，第二项分别为字符串 observation、tariff、estimate、invoice，其余依 record 形参顺序平铺。嵌套 record 只写有序字段数组，列表再套外层数组。枚举照写名称，所有整数含 Basis 都是十进制字符串，禁止负零、正号、前导零、小数和指数；空值写 null，布尔为 JSON 布尔。UTF-8 无 BOM、无空白或尾行，禁止孤立代理项，只转义引号、反斜线及控制字符（小写四位十六进制）。每条 ≤ 1 MiB，按最小字段数检查后分配，额外项、非规范重编码、版本/类型错配报 usage.format；不自动将缺测默认成零。
 
-导入器按来源快照 ID 分区，先落只读原始数据，再写临时版本。数据库唯一列使用独立字段及二进制排序，不拼接未转义的 ID。逐条校验 Meter、数量和时间，检查价表唯一性、更正引用、整期覆盖与权威账单合计。发布事务内按 (Meter,Version) 在持久目录登记规范价段内容，以同一格式的 UsageWire.Encode(Tariff) 逐字节比对，跨格式先按原版解码。同版本异值报 usage.tariff。登记成功后以旧快照 ID 为 CAS 条件切换指针，失败回滚该事务。崩溃前未切换的临时版本不可见，切换后丢确认按同一 ID 读回核实。Pricing 只验证本次传入的配置，跨发布校验由导入器承担。
+导入器按来源快照 ID 分区，先落只读原始数据，再写临时版本。数据库唯一列使用独立字段及二进制排序，不拼接未转义的 ID。逐条校验 Meter、数量和时间，检查价表唯一性、更正引用、整期覆盖与权威账单合计。发布事务内按 (Meter,Version) 在持久目录登记规范价段内容，以同一格式的 PricingWire.Encode(Tariff) 逐字节比对，跨格式先按原版解码。同版本异值报 usage.tariff。登记成功后以旧快照 ID 为 CAS 条件切换指针，失败回滚该事务。崩溃前未切换的临时版本不可见，切换后丢确认按同一 ID 读回核实。Pricing 只验证本次传入的配置，跨发布校验由导入器承担。
 
 报价宿主在读取配置前一次固定来源快照 ID 并持有该分区的读取租约，由同一 ID 同时装配 schedule 和已绑定分区的 IUsageReader。首次 MoveNext 只捕获该分区的记录，禁止再解析当前指针。等待枚举器释放后才在 finally 中释放租约。历史报价连同来源 ID 保存，重算按原 ID 装配。Reader 无事件时仅对完整来源快照中的普通维度报价 0。缺失或不完整来源拒绝为 usage.snapshot。
 

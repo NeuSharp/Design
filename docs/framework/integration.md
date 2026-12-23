@@ -1,6 +1,8 @@
 # Kx.Integration · 静态路由、拆分与聚合
 
-主包引用 [Core](core.md)、[Messaging](messaging.md)。连接器通过已注册逻辑端点收发固定版本的消息，图中只有有限且可静态验证的节点。`Kx.Integration.Reliable` 额外组合 Integration、Core、Messaging、[Reliability](reliability.md)、[Execution](execution.md)、[Resilience](resilience.md)，负责持久组、Outbox 和过期唤醒。不存在指向宿主、HTTP 或商业连接器目录的强制依赖。
+主包引用 [Core](core.md)、[Messaging](messaging.md)。连接器通过已注册逻辑端点收发固定版本的消息，图中只有有限且可静态验证的节点。`Kx.Integration.Reliable` 直接引用 Core、Integration、Messaging、[Reliability](reliability.md) 与 [Resilience](resilience.md)，只提供输入选图、单次准入与 Outbox 提交。只有持久 Join 加 `Kx.Integration.Groups`，直接引用 Core、Integration、Integration.Reliable、Messaging、Reliability、[Execution](execution.md)、[Scheduler 及 Scheduler.Execution](scheduler.md)，拥有持久分组、带租约过期和扫描进度。不存在指向宿主、HTTP 或商业连接器目录的强制依赖。
+
+Kx.Integration、Kx.Integration.Reliable、Kx.Integration.Groups 各自声明唯一 `[assembly: AssemblyMetadata("Kx.Generation","1")]`。生成时只检查当前路径实际使用的运行库，未选桥不需安装或探测。
 
 ## 业务入口 · 静态 IntegrationFlow
 
@@ -47,7 +49,7 @@ public sealed class FlowEnd { internal FlowEnd(); }
 1. `IntegrationFlow(string route,int version)` 标记非泛型顶层 static partial 类，`string? Source` 默认 null、`bool Reliable` 默认 false。唯一的 `internal static FlowEnd Build()` 只允许上面形式的表达式体。Flow 系列是源码声明语法，成员直接调用时抛 NotSupportedException，生成计划不调用 Build，不在运行时保存或解释链。Roslyn 只读取有此标记的表达式，在语义回调内核对实际方法符号，提取扁平值模型。回调必须为唯一可访问、无重载的静态方法组，纯函数，禁闭包、服务捕获、动态参数、分支建图。目标和时间为编译期常量。复杂 DAG 仍写 RouteGraph，二者进同一验证和发射管线。
 2. From 只声明入口类型。每个正文 T 取唯一 MessageContract 的 Kind、Version、Body、Codec，Destination 不参与路由。Filter 和 Map 转为 IRouteOperation，框架掌握所有封套字段。Choose 和 Multicast 按实参顺序生成终端 Send，最后的 Choose 目标为默认。Split 后只接受零到多个 Map、一个 Join 和 To。Join 先按排序后的 Index 解码，调用一次 reduce，再以同一输出 codec 编回。EmitPartial 自动补特殊类型输出。所有方法的参数和返回类型按符号精确检查，未声明类型不推断 JSON。名称固定 `n01` 起，按调用顺序递增，末端展开的 Send 紧接其后，From 不占号。示例图为 n01 Filter → n02 Map → n03 Choose → n04/n05 Send。然后统一执行原 Kahn 编号、路径展开、ID 计算和全部目标预算检查。
 3. `Features/Integration` 在声明类的 RoutePlan 角色内生成嵌套 RoutePlan.Create、操作适配器和静态输出清单。Boot 的 worker 组合根按图版本集合并冻结 codec 实例与 RouteOutputs，复用现有 Bind、Frame 与消息原帧入口。合并后同三元组输出只登记一次，同类型却不同 codec 或不同实例拒绝，DTO 发送器与 raw 输出的合并按 [提交后事件](reliability.md) 的规则，由应用生成代码完成。直发只需 IConnector、IClock 和默认容量 128 的 MemoryGroupStore，明确绑定优先。可按 route 和版本为每图导出 IRoute，例 `[KxExport("SupplyRoute",typeof(IRoute),Key="supply.1")]` 后 `await App.SupplyRoute(scope).RunAsync(frame,scope.Context)`，frame 是原始 Envelope<byte[]>。
-4. Source 要求 Reliable=true 且应用显式引用 Integration.Reliable。生成的单入口按输入三元组占用 Messaging 注册键，重复报 KXMESSAGING001。由 MessageDispatch 先校验来源和契约，桥用 Delivery.Original 还原原始字节，不能把 DTO 重编码。桥为持久图登记静态隔离码，并按本文末尾的 RouteResult 结算表处理。持久装配复用同分区 store、授权、时钟、Relay 和一次尝试策略。只有带 Join 的可靠图才自动登记本租户共用的 `integration.groups` v1、唯一 scan 步和一分钟 Coalesce 调度，使用 [调度安装入口](execution.md)。无扫描能力或缺历史绑定诊断具体图与版本，禁止改走直发。消息输入 ID 超过 48 或正文超限在入口隔离为 integration.limit，不截断。
+4. Source 要求 Reliable=true 且应用显式引用 Integration.Reliable。生成的单入口按输入三元组占用 Messaging 注册键，重复报 KXMESSAGING001。由 MessageDispatch 先校验来源和契约，桥用 Delivery.Original 还原原始字节，不能把 DTO 重编码。桥为持久图登记静态隔离码，并按本文末尾的 RouteResult 结算表处理。持久装配复用同分区 store、授权、时钟、Relay 和一次尝试策略。只有带 Join 的可靠图才自动登记本租户共用的 `integration.groups` v1、唯一 scan 步和一分钟 Coalesce 调度，由 Integration.Groups 用 [IScheduleControl](scheduler.md) 安装。无扫描能力或缺历史绑定诊断具体图与版本，禁止改走直发。消息输入 ID 超过 48 或正文超限在入口隔离为 integration.limit，不截断。
    对有 Source 的可靠订阅，先核验当前来源、租户和消息契约，再以 `Operation("integration.input", key, original)` 固定首次选图。key 按 Reliability 长度前缀依次拼接已验证 Source 和输入 Id，最多 118 个 ASCII 字符。original 取 Delivery.Original 完整副本。使用同分区 IAtomicStore 提交空写集，Response 为下文类别 06 的当前图标识。Committed 和 Duplicate 都只用已提交的 Response，重验原图权限、输入契约与冻结版本后才调用该图的 RunAsync，禁止按当前版本另建一次输入。Conflict 隔离为 integration.input_conflict。未确认时仅核对原 Operation，未决返回 Retry(5)，尚无路由效果。缺旧图保留登记，告警并 Retry(5)，禁止转发新版。登记成功本身不能 Ack。旧版已入列但 Ack 失败时由同版操作查重，分片中断按原组继续。此步骤由消息桥执行，直接指定版本的 IRoute 调用仍按版本独立。升级前须将历史已接收输入按可信来源和原帧回填登记，无法证明来源的旧入口须先停止接收新流量，再排空重投与隔离重放。
 
 5. 负例 `.Split(Parts).Filter(InUse).To("shelf")` 即使 Parts 返回正确列表也因未闭组报 KXINTEGRATION001。把 Source 留在直发图或目标改为运行时变量同报 001。Map 到无 MessageContract 的类型报 002，17 目标报 003。定位首个非法节点，故障图与依赖表停发，独立图仍可生成。诊断可按 Route、Version、节点名、固定结果和错误码统计过滤、分流、等待、积压、过期和冲突。禁止把 GroupId 和正文当指标标签，Staged 不能上报 Delivered。
@@ -76,7 +78,7 @@ public interface IAggregate {
 public sealed class RouteType {
     internal RouteType(string kind, int version, Type body, Type codec,
         object instance, Action<ReadOnlyMemory<byte>> validate);
-    internal void Validate(ReadOnlyMemory<byte> bytes);
+    public void Validate(ReadOnlyMemory<byte> bytes);
     public string Kind { get; }
     public int Version { get; }
     public Type Body { get; }
@@ -95,9 +97,16 @@ public interface IRoute {
 }
 ```
 
-主包带 `MemoryGroupStore(IClock clock,int capacity=128)`，仅限当前实例内短生命周期处理。`ReadAsync` 读取快照副本，`SaveAsync` 以版本为 0 新建，其他值做 CAS，每次递增 1。重复与超时语义与持久版相同，但不跨实例保证去重。持久实现必须在同一事务中完成组变更与意图写入，禁止复用独立两次 Save/Send。叶包入口 `ReliableRoute(IRoutePlan plan,IAtomicStore store,IJobScheduler scheduler,IResiliencePipeline policy,IClock clock,IIdSource ids,RouteOutputs outputs)` 实现 IRoute，主包 `DirectRoute(IRoutePlan plan,IGroupStore groups,IConnector connector,IClock clock,RouteOutputs outputs)` 实现 IRoute。`IRoutePlan` 为生成或手写静态表，只有 `string Route`、`int Version`、`IReadOnlyList<RouteNode> Nodes` 三个 getter。
+主包带 `MemoryGroupStore(IClock clock,int capacity=128)`，仅限当前实例内短生命周期处理。`ReadAsync` 读取快照副本，`SaveAsync` 以版本为 0 新建，其他值做 CAS，每次递增 1。重复与超时语义与持久版相同，但不跨实例保证去重。持久实现必须在同一事务中完成组变更与意图写入，禁止复用独立两次 Save/Send。叶包入口 `ReliableRoute(IRoutePlan plan,IAtomicStore store,IResiliencePipeline policy,IClock clock,IIdSource ids,RouteOutputs outputs,IReliableGroups? groups=null)` 实现 IRoute，主包 `DirectRoute(IRoutePlan plan,IGroupStore groups,IConnector connector,IClock clock,RouteOutputs outputs)` 实现 IRoute。`IRoutePlan` 为生成或手写静态表，只有 `string Route`、`int Version`、`IReadOnlyList<RouteNode> Nodes` 三个 getter。
 
-过期入口按能力分开。DirectRoute 提供 `Task<RouteResult> ExpireAsync(GroupKey key,long revision,KxContext context)`。ReliableRoute 仅提供 `Task<RouteResult> ExpireAsync(GroupKey key,long revision,JobLease lease,KxContext context)`，必须使用当前扫描步骤的非空 StepInput.Lease，不提供绕开租约的公共重载。消息接收按下文的分片时窗独立裁决。
+过期入口按能力分开。DirectRoute 提供 `Task<RouteResult> ExpireAsync(GroupKey key,long revision,KxContext context)`。Integration.Groups 的 DurableGroups 仅提供 `Task<RouteResult> ExpireAsync(GroupKey key,long revision,JobLease lease,KxContext context)`，必须使用当前扫描步骤的非空 StepInput.Lease，不提供绕开租约的公共重载。消息接收按下文的分片时窗独立裁决。
+
+### IN25 · 按图决定程序集和装配
+
+- 直发不建可靠端口。只有 Join 使用 MemoryGroupStore，无 Join 的重载 `DirectRoute(IRoutePlan plan,IConnector connector,IClock clock,RouteOutputs outputs)` 不分配组容器，传入带 Join 图立即拒绝。纯图验证、RouteMap、RouteType.Validate 和字节复制由主包公开提供，Validate 每次只验证副本，不泄露 codec 实例。派生 ID 由主包按“ASCII 字符数、下划线、原段”逐段连接，使用相同线路格式无需引用 Reliability。
+- Reliable 显式开启才装可靠桥。可靠无 Join 时 groups 必须为空，AcceptAsync 在任何读取前拒绝，不解析 IJobScheduler、JobLease、调度器或扫描服务。IResiliencePipeline 仅用于一次可中断强读，MaxAttempts=1、ReadOnly，其余 Options 默认。显式调用者须注入同样受限的策略。CAS 争用按原表重读，策略不得包住提交、重放、消息结算或输出。Staged 由 Relay 后续派发，接受消息无需启动 Worker。
+- `Kx.Integration.Reliable.IReliableGroups` 只有 `IRoutePlan Plan { get; }` 与 `Task<RouteResult> AcceptAsync(string node,Part part,KxContext context)`。可靠 Join 必须绑定 `Kx.Integration.Groups.DurableGroups(IRoutePlan plan,IAtomicStore store,IClock clock,IIdSource ids,RouteOutputs outputs)`，并将同一实例交给 ExpireGroupsStep。组合根按冻结 Plan、store、outputs 的同一实例构造两端，禁止混用租户、版本或原子域。ReliableRoute 负责原始输入选图、查重、纯变换和按序送片。DurableGroups 复验节点、分片和版本，独占 01..03 分组数据、组 CAS、归并和终态意图，使用 04 回复。类别 05 游标归 Groups，06 首次选图归 Reliable。缺失桥、扫描能力或注册不匹配报 integration.incompatible，缺编译期公开类型报 KXINTEGRATION001。无 Join 且仍有旧版 Open 时保留旧桥和旧图至全部关闭。
+- 仅持久 Join 的组合根将唯一 `integration.groups` 定义（版本 1、步骤 scan、Schema=1、无补偿）合并进 JobTable。模板以部署生效时刻向上对齐 UTC 整分钟为 Due，JobId 和 Definition 同名，Payload 空，Priority=0，EveryMs=60000、CronUtc=null、Coalesce。应用按 Scheduler 的先读后建流程向同一个 IScheduleControl 安装，不要求用户声明 DurableSchedules，也不改变用户本地调度语义。禁用后重装不复活。与用户同名注册报 KXEXECUTION001。无可恢复唤醒禁止就绪。参考 [Spring Integration 聚合组过期](https://docs.spring.io/spring-integration/reference/aggregator.html)，将到期决策与唤醒拆开。重启后重新读取版本和截止，不能仅凭旧事件释放。
 
 ### 路由定义与执行
 
@@ -118,7 +127,7 @@ public interface IRoute {
 
 - Route 和节点名都匹配 `[a-z][a-z0-9_.-]{0,15}`，Version 1..65535。唯一入度零的根，最多 32 节点。生成时按 Ordinal 检查重名、未注册引用、不可达节点、环、多入口、出度、类型/codec 和最大路径展开数。禁止嵌套拆分、拆分后分叉与过滤、多个拆分共享 Join。拆分支路只允许 Map 至 Join。保证每次输入最多 16 次终端发送或分片。为避免在直发后出现后续未提交分组，含 Split 的路径与独立 Send 路径之间仅允许 Choose，禁止在 Split 上游使用 Multicast。图非法 `KXINTEGRATION001`，类型非法 `KXINTEGRATION002`，展开超限 `KXINTEGRATION003`。生产路径是静态 switch 或直接委托，无脚本解释、反射、在线图编译或全局单例状态。
 - 外部输入 ID 限 1..48 个 Messaging ID 字符，原始 Body 最多 32768 字节。节点间保留 CorrelationId（空时用根 ID）、CausationId 指向直接父 ID，CreatedUnixMs 保留最初事件时间；派生 ID 依次对 Route、无前导零的版本十进制、根 ID、两位节点序号、两位分支号、两位片号做 Reliability 的长度前缀组合。节点拓扑排序的并列项按 Ordinal 升序；分支序号按 Next 声明顺序深度优先从 1 静态编号，不随重试或已完成分支变化。两位数左补 0，片号 00 表示非分片（含 Join 输出）。最终 ID 不得超过 128 字符，处理器不能覆写追踪和身份。发送上限按完整编码帧计算，持久桥的单个帧最多 32768 字节。
-- DirectRoute 按顺序发送，收到 NotSubmitted 或 SubmittedUnknown 立即停止，返回 Partial、截至失败项的有序回执和 `integration.incomplete`。禁无条件重发成功分支。全部成功为 Delivered，过滤或丢弃为 Filtered。连接器适配器每次调用由装配根验证身份和逻辑目标。外部响应驱动后续处理时，新输入通过订阅进入另一路由。长时补偿与定时任务交给 Execution。
+- DirectRoute 按顺序发送，收到 NotSubmitted 或 SubmittedUnknown 立即停止，返回 Partial、截至失败项的有序回执和 `integration.incomplete`。禁无条件重发成功分支。全部成功为 Delivered，过滤或丢弃为 Filtered。连接器适配器每次调用由装配根验证身份和逻辑目标。外部响应驱动后续处理时，新输入通过订阅进入另一路由。长时补偿交给 Execution，周期性触发交给 Scheduler。
 
 ### 分片、持久聚合与过期
 
@@ -126,12 +135,12 @@ public interface IRoute {
 2. 以 Index 为唯一槽，重复且整帧相同只返回 Waiting，不推进 Revision。重复槽不同内容、总数或类型改变均 Quarantined，错误 `integration.part_conflict`，不污染原组。排序只看 Index，不按到达时间。到齐时一次 CAS 由 Open 转 Released 并生成 Join 结果。CAS 失败重读，最多 4 次，之后返回 `integration.contended` 可重试。Reducer 必须无 I/O、确定且无共享状态，竞争下可重复计算。最终只提交一个结果。
 3. 到期优先于最后一片，旧版过期触发只重读最新状态。默认 Reject 转 Expired，保存缺失索引与 `integration.expired`，输出数 0。显式 EmitPartial 将已到片按序和缺号列表传入 Join，使用单独注册的 `integration.partial` Kind 作为输出并标记 Expired。关闭后保留不可再打开的墓碑；任何迟到片都不再改变结果，已关闭重投走重复响应。内存模式容量含墓碑，满时拒绝新组 `integration.capacity`，避免悄然丢去重。
 4. 可靠模式下没有 Join 的主输入以 Scope=`integration.<route>.<version>` 和输入 ID 在同一 Operation 写全套 Effect，返回 Staged，等待分支无即时回执。发送时使用 Output.Id 作为 Effect.Key，已编码的完整帧为 Effect.Payload，Destination 与 Send 的 Target 相同，目标 Sink 登记为原帧转发。有 Join 时按 Index 逐片走相同持久 AcceptAsync，最后一片与聚合意图同事务；中断重投时全部分片 ID 必须保持。每个组以 `integration.group` 区的独立 Cell 保留整个组，ID 为长度前缀组合 GroupKey，Due 等于过期时刻。每个片的去重按组、索引与消息 ID 归属，操作键为 IIdSource 分配的独立技术 ID，CAS 保证同分片不会重复落库；闭组事务同时写墓碑、清 Due、入单个聚合意图。意图发送者按 [Reliability](reliability.md) 核对，只有已配 Inbox 的目标声明可安全重投。可靠扇出只承诺全批原子入列，Staged 的 Receipts 为空。Relay 按 due、key 独立领取和核对，单项未知不阻塞其他项，不重跑图或回退直连。仅 DirectRoute 按声明顺序发送并遇未知即停。
-5. 每租户注册一个每分钟执行的 Execution Schedule，扫描最多 32 组 Due，逐项使用当前租约 ExpireAsync。其余积压按持久游标在后续轮次继续；100ms 是逻辑截止，无低延迟唤醒承诺。Resilience 仅包装单次可中断读取/连接准入，禁自动重发未确认分支。过期并发与最后一片共用同一 CAS。过期发出后重启也不能再次产出。
+5. 每租户注册一个每分钟执行的 Scheduler.Execution Schedule，扫描最多 32 组 Due，逐项使用当前租约 ExpireAsync。其余积压按持久游标在后续轮次继续；100ms 是逻辑截止，无低延迟唤醒承诺。Resilience 仅包装单次可中断读取/连接准入，禁自动重发未确认分支。过期并发与最后一片共用同一 CAS。过期发出后重启也不能再次产出。
 
 ### E04 · 截止判定与扫描进度
 
 - 以存储持写权时的时钟裁决。分片新建、补片、正常闭组都在组 Put 和可选 Enqueue 同一提交 RequireWindow(null,until)。在 199 读取、截止 200、到 200 才判定时整组 Conflict，重读 Open 后按过期处理，禁止接纳新片。新建时若尚无记录，重新取时计算截止。由消息触发的过期用 RequireWindow(until,null)。直发内存版在 SaveAsync 的同一临界区核验时钟与版本。
-- 由扫描触发的过期使用 `lease.Require(writer,group.UntilUnixMs,context)`，在同一次提交核对 Job 和 Slot 的原版本、组 Put 版本、[组截止,租约截止) 与可选意图。不得另加时间条件。无能力报 reliability.atomic_unavailable。旧租约 Conflict 时停止扫描，禁止改用消息入口。仅组版本已变返回 Waiting；不明结果按原 Operation 核对。跨版扫描器 `ExpireGroupsStep(IAtomicStore store,IReadOnlyList<ReliableRoute> routes,IClock clock,IIdSource ids) : IJobStep` 按各实例的只读 `IRoutePlan Plan` 预建唯一 Route、Version 索引。
+- 由扫描触发的过期使用 `lease.Require(writer,group.UntilUnixMs,context)`，在同一次提交核对 Job 和 Slot 的原版本、组 Put 版本、[组截止,租约截止) 与可选意图。不得另加时间条件。无能力报 reliability.atomic_unavailable。旧租约 Conflict 时停止扫描，禁止改用消息入口。仅组版本已变返回 Waiting；不明结果按原 Operation 核对。跨版扫描器 `ExpireGroupsStep(IAtomicStore store,IReadOnlyList<DurableGroups> routes,IClock clock,IIdSource ids) : IJobStep` 按各实例的只读 `IRoutePlan Plan` 预建唯一 Route、Version 索引。
 - 每次扫描步骤读 `integration.scan` 的单格 `groups`，缺失或空闲取 through=now、after=null，续页沿用持久上界和游标。调用 `DueAfterAsync("integration.group",through,after,32,context)` 一次，按原顺序处理。缺旧图或损坏组只告警，原字节、版本与 Due 不变，仍计作已检查。满页存最后检查的原始 (Due,Id)，短页（含空页）存空闲态。新插在游标前的记录留待下一轮。按读到的版本（首次 0）Put 游标，同批 lease.Require(writer,null,context)。技术 Operation 的 Scope=integration.scan，Key=新技术 ID，Request 为大端 l 旧版本跟新游标字节，Response 为空字节。提交确认后才返回 Complete、Schema=1 的游标副本。过期提交与游标提交分开，断电可重扫，已提交墓碑阻止再输出。失租或未核清时不得前移游标。
 
 ### IN24 · 发布前比较两张路由图

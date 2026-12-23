@@ -43,6 +43,12 @@ public static class KxPipeline {
 
 手写调用方交付已按 `(Phase, Order)` 升序排列的只读序列，管道在首次使用前校验并快照。生成代理在构造时冻结每个方法的步骤，跨调用仅复用不可变部分。未知阶段、同阶段同序号、空项、未排序、多个 Resilience 或 Transaction、超过 32 项均在启动前拒绝 `aop.invalid_chain`。Operation 是稳定、非空的入口标识；跨模块协议名由调用方显式传入。KxCall 初始 Attempt=1，Input 只读传递，管道不复制对象图，策略不得原地改写鉴权与幂等输入。
 
+### A17 只装一个报价策略
+
+独立夹具 `Samples.Quotes` 中的报价服务 IQuote 的方法为 `int Read(int id, KxContext context)`。手写入口只直接引用 `Kx.Aop`、`Kx.Core`，本地实现 `Positive : IKxAdvice<int,int>`，非正数抛 ArgumentOutOfRangeException，否则只调一次 next。为 `quote.Read` 构建一个 User、order 0 的步骤，以 replaySafe=false 调 Invoke。目标进入时递增计数并返回 42。阶段枚举是排序与合法性协议，单独出现 Validate、Cache 等阶段名不会自动安装验证器、缓存客户端、授权或事务实现。
+
+选择静态代理时仅在接口所在项目直接加入私有 `Kx.Generators`，在 IQuote 加 `[KxProxy("quote")]`、在 Read 加 `[KxUse(KxPhase.User, typeof(Positive))]`，入口用 `new IQuoteProxy(target, clock, positive)`。这条路径没有 KxComposition、UseService、Boot、Analyzers 或领域包要求。代理声明、调用次序与停止检查由 Aop 负责，订单规则和外部资源由注入的策略与入口负责。若要自动装配才显式选择 Boot 和对应领域声明。移除某策略时重建链或代理，不能修改运行中的链，也不能在选定策略缺失时把其余调用静默改成直通。
+
 ## 编译期声明
 
 使用 `Kx.Aop` 中的三个 sealed Attribute，Inherited=false。每个构造参数对应同名首字母大写的 public 只读属性。类名下列均省略 Attribute 后缀。

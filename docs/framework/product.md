@@ -4,7 +4,7 @@
 
 **产品承诺**　一个使用 C# 的团队可以从新模板或已有工程开始，用相同的应用服务完成本地测试、接入 Cloudflare、定位拒绝、升级和故障恢复。业务代码只在选择不同语义时改变，例如从单库提交改为跨对象查询。换一份相同能力的适配器只改组合根和资源映射。没有要求接入整套框架的基础包。
 
-[逐项用户需求](requirements.tsv) 规定 31 项新增验收条件。[已有模块合同](README.md) 的正常、边界、失败、性能与兼容向量继续执行。每行的 case 是回归入口，完整交付取模块页、[联合用例](gates.tsv)与[端到端场景](flows.tsv)约束的并集。
+[逐项用户需求](requirements.tsv) 规定 39 项新增验收条件。[已有模块合同](README.md) 的正常、边界、失败、性能与兼容向量继续执行。每行的 case 是回归入口，完整交付取模块页、[联合用例](gates.tsv)与[端到端场景](flows.tsv)约束的并集。
 
 ## 用户、问题与产品边界
 
@@ -19,6 +19,30 @@
 
 Kx 提供执行与开发基础设施。订单规则、付款判定、租户分配、计价策略、模型选择和审批权限由接入方显式给出。示例中的 Shop、库存和工具调用是验收数据。默认不申请资源、不发真实通知、不连接模型、不执行数据库回档。应用指定业务策略，框架负责校验能力、隔离上下文、执行既定规则、返回可操作错误与保留必要证据。
 
+## 按需安装与功能交接
+
+从一条业务操作选根项目，取 [框架直接引用表](packages.tsv) 的传递闭包。下表省去 `Kx.` 前缀。收到某项传递引用不会启用新行为。应用必须显式登记策略、端口和能力，启动前核对所需的声明与版本。无默认提供者时按领域合同拒绝装配。业务代码不应为了库的拆分增加分派分支。
+
+| 用户任务 | 最小边界 | 单独选择的能力与旧用例交接 |
+| --- | --- | --- |
+| 现有服务接入 | Core 管作用域、调用上下文和资源所有权 | Boot 只在选择静态应用根时使用，Boot.Tool 在工程外运行。Aop 只包围被选入口。C15、BT12、A17 |
+| 规则和输入 | Configuration、Validation、Security 都能分别只依赖 Core | Cloudflare.Configuration 读宿主输入。格式化由消费端决定，身份适配器由宿主提供。CFG12、VAL11、SEC12 |
+| 可替换缓存 | Cache 接定制实现或独立读穿 | Cache.Memory 与 Cloudflare.Cache 分开安装，CA11 内存默认还需应用声明。CA13 核对只装 KV 时无本地实现 |
+| 模型与编译 | Serialization 可独立使用，运行时不引 Roslyn | Generators 与 Analyzers 可各自安装。领域贡献静态特性，SQL 保留专用生成器。J-Isolation、G16、N15 |
+| SQL 与仓库 | Sqlite 可独立构造查询。Data 提供单资源工作单元。Repositories 提供接口和行映射 | 本地或云执行器另选，Data.Reliable 接原子意图。S7、DA08、RP04 保留原合同 |
+| 租户与分片 | 单资源继续用 Data。多目标目录装 Data.Routing | 按键分库分表再装 Data.Sharding。RT01–08、SH01–10 验无回落、表组、批读和整桶迁移。目录不隐式开多个连接 |
+| 跨对象读与部署 | Data.Projection 接收版本化更新，和分片互不依赖 | DA14、RP17、S9 在 E14 汇合。S8、DA10–12 的部署和恢复交给独立 Data.Migrations，BT12 仅转发。E12、E18、E22 保留工具回归 |
+| 平台与存储 | Cloudflare.Runtime、Providers 分别拥有平台端口与对象语义 | 具体适配按需选 Cloudflare.Runtime.SharpFlare 和 Providers.Cloudflare。数据库另走 SQL 端口，管理 API 移交 Cloudflare.Management。CF5、CF10–15 归 F39 |
+| 请求、连接与流 | Http、SignalR、Rpc、Streaming 可分别使用 | Rpc.Http 或 Rpc.SignalR 提供普通调用。流式调用才装 Rpc.Http.Sse 或 Rpc.SignalR.Streaming。F12–F15 仍覆盖取消、断线和双传输 |
+| 事件、恢复与重试 | Messaging 定义信封，Reliability 持有原子记录，Resilience 管重试策略 | 队列桥与 SQL 日志适配按宿主选择。MSG20、REL23、RS16、F17、F18 防止重复重试和提前确认 |
+| 作业与批处理 | Execution 管持久状态和租约。Scheduler、Batch 各自只需 Core | Scheduler.Execution、Batch.Execution 由持久场景显式接入。EX22–27 与 SC01–05、BA01–05 同时保留，EX29 核对扩展提交 |
+| 集成流 | Integration 处理消息路由、变换与拆分 | Integration.Reliable 增加可靠转发，Integration.Groups 增加持久聚合与超时。IN17、IN18、IN25 对照 |
+| 诊断与费用 | Diagnostics 管本地信号，Usage 记录计量 | Diagnostics.Health 不要求导出器，Diagnostics.OpenTelemetry 另装。Usage.Pricing 才处理价格和结算。DG-11、US-12 |
+| 模型与代理 | AI 负责模型协议，Harness 负责会话和工具策略。AI.Retrieval 只需 Core | 云检索与模型供应商分装。AI.Mcp 承接 AI-05，远端调用按 MC01–05。持久会话用 Harness.Execution，异步审批再装 Harness.Approvals。AI-18、HA-18 |
+| 验证与发布 | Testing 只供独立消费者。WASM 和文档 CI 不发行运行库 | T12、W9 和 DX03 分别检查进程、部署与项目引用。文档通过不替代运行环境资格 |
+
+**迁移顺序**　先冻结旧入口的输入、输出、错误与次数，再分离项目和公开接口。每次只替换一个提供者，同一套调用分别跑最小根和扩展根。新旧编号并行保留。撤掉扩展后重建最小根，旧数据、待处理任务和未决提交仍可读且有归属，方可移除旧注册。涉及写权切换的路径先封写、对账、换代后再放行。旧端不得与新端同时宣告写权。
+
 ## 哪些承诺先兑现
 
 P0 在对应基础能力交付前阻断使用。P1 标识需要显式安装或启用的扩展。在完整版本中两者均须通过。P1 尚未通过时，不登记该扩展、模板入口或能力。优先级表示功能范围，严重度取决于故障后果。任何已开放能力造成数据损坏都必须停止该路径。
@@ -28,9 +52,10 @@ P0 在对应基础能力交付前阻断使用。P1 标识需要显式安装或�
 | 独立库 | Core 手写调用、依赖所有权、上下文传播、异常与取消可复现。一个主包不引入宿主包或上层测试资产 | 各模块 M1–M4 单独裁定。Core 不等待模板或联合用例 |
 | 本地开发 | 最小工程和既有工程都可构建。默认值可替换、可解释；插件失效可发现。六个切片在各自模板或独立夹具中以原生宿主启动 | E01、E07、E09、E10、E15。引入真实 Worker 的步骤另有 N 和 C 证据 |
 | 在线业务 | 受保护请求、双向通信、取消与版本化文件、单库下单、消息交付和跨对象查询可用 | E02、E03、E06、E11、E14、E16 |
-| 持久工作与运维 | 聚合、工具审批、旧版本续作、故障回档、用量与就绪诊断在重启后能核对 | E04、E05、E08、E12、E13、E17 |
+| 持久工作与运维 | 聚合、工具审批、旧版本续作、故障回档、用量与就绪诊断在重启后能核对 | E04、E05、E08、E12、E13、E17、E19、E20 |
+| 容量与独立部署 | 目录与分片按需引入，迁移可接管，运维清单与 Worker 分开授权 | E18、E21、E22 |
 
-各范围可并行研发。局部通过只允许声称该范围和环境的结果。完整产品必须在同一候选中覆盖全部 17 个场景和 31 个模块的消费断言。已验证的生产版本不会因新候选失败自动失效。若故障也能在旧版复现，旧版的受影响能力同时撤回。
+各范围可并行研发。局部通过只允许声称该范围和环境的结果。完整产品必须在同一候选中覆盖全部 22 个场景和 39 个模块的消费断言。已验证的生产版本不会因新候选失败自动失效。若故障也能在旧版复现，旧版的受影响能力同时撤回。
 
 ## 重新对齐 Spring 的取舍
 
@@ -45,6 +70,13 @@ P0 在对应基础能力交付前阻断使用。P1 标识需要显式安装或�
 | [Spring Integration](https://docs.spring.io/spring-integration/reference/) 与 [Spring Batch](https://docs.spring.io/spring-batch/reference/) | 线路先验兼容、作业只读查验、租约与持久意图分开。外部确认与业务完成分开记录 | 查询领取任务、确认丢失后二次调用、滚动升级使旧任务失去消费者 |
 | [Spring AI 模板](https://docs.spring.io/spring-ai/reference/api/prompt.html) 和 [Actuator](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html) | 模板在出网前校验，观察端只查状态，审批和持久执行继续按 [Harness](harness.md) 的专门运行协议。健康、就绪、用量各自受权 | 观察者重连执行工具、导出失败掩盖业务故障、状态查询增加外部费用 |
 | [Boot 测试切片](https://docs.spring.io/spring-boot/reference/testing/spring-boot-applications.html) | [Testing](testing.md) 固定替换目标、独立构建、完成协议及生产产物检查。Boot 工具只在开发机运行 | 替换未匹配却增加新服务、进程退出零但测试没有完成、默认 apphost 失败 |
+
+## 组合规则的来源和适用范围
+
+* [Spring Modulith](https://docs.spring.io/spring-modulith/reference/verification.html) 约束依赖方向和公开接口。Kx 以直接项目和独立消费测试表达，额外检查不成环的隐式引用。发布层参考 [NuGet PackageReference 的资产控制](https://learn.microsoft.com/en-us/nuget/consume-packages/package-references-in-project-files#controlling-dependency-assets)，将编译工具、运行时库与独立工具分开核对。
+* [Spring Boot 外部配置](https://docs.spring.io/spring-boot/reference/features/external-config.html)提供来源优先级参照。[Spring Validator](https://docs.spring.io/spring-framework/reference/core/validation/validator.html)提供直接验证入口。[Spring Cache](https://docs.spring.io/spring-framework/reference/integration/cache/strategies.html)将声明与提供者分离。Kx 仅允许显式输入和静态组装，业务授权不依赖具体传输或缓存命中。
+* 数据库路由按 [Routing](routing.md) 对照 Spring，分片转由 [Sharding](sharding.md) 对照 ShardingSphere，部署工具按 [Migrations](migrations.md) 对照 Flyway 和 Liquibase，跨库读模型由 [Projection](projection.md) 单独证明。既不让普通仓库持有部署权限，也不承诺跨 DO、D1 或分片的全局原子提交。
+* 其余领域的具体取舍和偏差以[各模块页](README.md)的固定源码、对应测试和可复现输入为准。新增跨模块功能先验证公共契约是否足够。涉及取消、代际、租约或未知提交的修改须先补原提供者的反例，再重跑所有使用该承诺的路径。
 
 ## 默认行为与可观测结果
 

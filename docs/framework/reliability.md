@@ -2,6 +2,19 @@
 
 直接依赖 [Core](core.md)、[Messaging](messaging.md)。`Kx.Reliability.Sqlite` 直接依赖 Core、Reliability、Kx.Sqlite，使用 [SQLite 原子边界](../sqlite/runtime/transactions.md)。同一原子域只允许一个数据库连接事务、同一 DO 或一次 D1 batch。跨域用持久意图、独立接收和补偿。队列 Ack、HTTP 调用、抢占租约都不能替代存储提交证明。
 
+## REL23 · 可靠投递的最小组合
+
+[Spring Modulith 发布登记](https://docs.spring.io/spring-modulith/reference/events.html) 将持久登记和后续完成分开。Kx 进一步保留未确认发送、接单和最终业务回执的差别。Messaging 提供 SubmissionState、Delivery 与队列端口，直接引用不会启动队列、生成路由或引入作业。业务代码按所需能力装配。
+
+| 调用 | 必须绑定 | 本路径不创建 |
+| --- | --- | --- |
+| 只做本域幂等写 | IAtomicStore，SqliteJournal 使用 `EffectTargets.Create(_ => {})` | Relay、队列、定时器和 Worker |
+| 已授权消息入站 | 上一行与 InboxHandler、消费隔离和可信映射 | 输出目标、OutboxRelay、Execution |
+| 写业务及意图 | 同域 IAtomicStore 和冻结的非空目标表，部署时另验相同目标的可恢复中继 | 请求内 Pump、立即发送或第二库事务 |
+| 仅中继 | IRelayJournal、同版目标表、IReviewAccess、IClock，调用 PumpAsync | 业务 handler、路由图、Scheduler 和批处理 |
+
+空表合法，仅允许无 Enqueue 的事务，违规在提交前拒绝，业务 Put 同时撤销。各事件持有独立作用域，可用同一库的不同会话，必须验证同租户、同域和目标集合。目标表按部署版本冻结，替换先停新投、核对旧意图至终态再移除绑定。Outbox 通过宿主已登记的可恢复调用推进，主动唤醒失败仍能扫描。可选 Scheduler 只唤醒 Pump，禁止把尝试计数、租约、重投或死信迁往定时器。Delivered 不能从 Accepted/null 推导，处理器重入按原帧去重。跨模块只调用 IAtomicWriter，不得直写 Journal 的技术表。
+
 ## 业务入口 · 原子收件和提交后通知
 
 沿用 [Counted、CountCodec](messaging.md) 声明。在需要持久效果的 worker 中，用下面的 Inventory 替换示例的 Stock。生产者和消费者不必共享部署。一个命令在一次提交内创建库存格及两项订阅意图，提交后分别更新两个投影。本例将每个货架限定为只建一次，事件号在租户内永久唯一。

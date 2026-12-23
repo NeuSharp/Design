@@ -72,7 +72,7 @@ namespace Kx.Generated
 
 ## CLI 与模板契约
 
-命令、参数与 slice 名区分大小写。新建名匹配 ASCII `[A-Z][A-Za-z0-9]{0,62}`，排除系统保留设备名。只向当前目录下不存在的同名目录原子创建，冲突时保留原目录。除 build、explain 和 test-slice 显式指定已有项目外，应用命令从模板根执行，要求唯一匹配根目录名的 `src/<Name>/<Name>.csproj`，其他库置于独立同级子目录，禁止猜第一个项目。使用参数数组调用 SDK，向 stderr 输出构建日志。退出 0 成功，2 参数、模板或切片错误，3 还原、编译、工具链、替换不符或运行器失败，4 测试断言失败，5 缺失、损坏或多份报告，130 取消。数据命令 `dotnet kx db inspect`、`plan`、`apply`、`verify`、`restore-plan` 的协议版本、独立输入输出和失败语义由 Data 负责，见 [Data](data.md)。
+命令、参数与 slice 名区分大小写。新建名匹配 ASCII `[A-Z][A-Za-z0-9]{0,62}`，排除系统保留设备名。只向当前目录下不存在的同名目录原子创建，冲突时保留原目录。除 build、explain 和 test-slice 显式指定已有项目外，应用命令从模板根执行，要求唯一匹配根目录名的 `src/<Name>/<Name>.csproj`，其他库置于独立同级子目录，禁止猜第一个项目。使用参数数组调用 SDK，向 stderr 输出构建日志。退出 0 成功，2 参数、模板或切片错误，3 还原、编译、工具链、替换不符或运行器失败，4 测试断言失败，5 缺失、损坏或多份报告，130 取消。数据库命令单独按 BT12 分流，执行方的返回值和流由 [Migrations](migrations.md) 定义。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -86,13 +86,29 @@ namespace Kx.Generated
 | starter | 在标准树上的增量与同名 slice 的可见结果 |
 | --- | --- |
 | minimal | 仅上述文件和 app，零业务外部依赖 |
-| web | 引入 Http、Validation、Security。将最小项目的 IOrders、Orders 和 Lookup 示例替换为 [HTTP](http.md) 的公开 IOrders 契约、Scoped 实现、OrdersController、App.OrdersSlot、路由绑定和本地输入输出。合法 42 返回 200，未授权不解析控制器 |
+| web | 引入 Http、Validation、Security、Serialization。将最小项目的 IOrders、Orders 和 Lookup 示例替换为 [HTTP](http.md) 的公开 IOrders 契约、Scoped 实现、OrdersController、App.OrdersSlot、路由绑定和本地输入输出。合法 42 返回 200，未授权不解析控制器 |
 | data | 引入 Sqlite、Sqlite.Local、Data、Repositories 及 Local 的 SQLite 依赖。先编译独立 Shop.Schema，以 Scoped 工厂接 IOrderRepositoryImpl，改用 App.OrderRepository(scope) 与 App.OrderRepositorySlot。只在 Local 启动 data 切片，在临时 orders 库写入买家 u1 的 o1，读取、异常回滚后重读。移除最小模板的内存 Orders 和 Lookup |
-| worker | 引入 Cloudflare.Abstractions、Cloudflare.Runtime 及所选入口桥，生成事件适配与本地绑定替身，另建 src/Shop.Worker。两事件共享根，取消首个不影响第二个。独立发布按 [W8](wasm.md) 验收 |
-| jobs | 引入 Execution、Messaging 和所需持久化端口替身，注册一步作业。重复投递同键只完成一次 |
-| ai | 引入 AI、Harness，提供脚本 IModelClient，调用 ChatClient 和 Assistant，断言确定性应答及零外网访问 |
+| worker | 引入 Cloudflare.Runtime、Providers、Providers.Cloudflare，生成事件适配与本地绑定替身，另建 src/Shop.Worker。两事件共享根，取消首个不影响第二个。独立发布按 [W8](wasm.md) 验收 |
+| jobs | 引入 Execution、Messaging、Reliability、Resilience 和所需持久化端口替身，注册一步作业。重复投递同键只完成一次 |
+| ai | 引入 AI、Harness、Streaming，提供脚本 IModelClient，调用 ChatClient 和 Assistant，断言确定性应答及零外网访问 |
 
 各模板以自身选定的可调用导出进行 app 验收，按直接使用的签名补齐显式包引用。业务扩展示例在各自领域验收。未绑定的真实存储、认证和供应商不得在生产中静默改成本地替身。
+
+### BT12 模板依赖和数据库命令的所有者
+
+希望手工装配的现有应用只引 Core。需要手动管理启动和停机时增加 Boot，直接调用下方公开的 KxApplicationHost.StartAsync。选择声明式装配时才给声明项目加私有 Generators。标准模板为及早报告误用同时直接选入私有 Analyzers，删除它不应改变正确声明的代码、默认值和生命周期。独立手写路径不能依赖任一插件。CLI 安装在工具清单，测试包留在切片项目。两者都不随应用或 Boot 运行库交付。
+
+模板表每一行只在标准应用引用之上做所列增量，包名统一补 `Kx.`。SDK 和 BCL 自带资产除外，所有 Kx 依赖传递闭包按 [包表](packages.tsv) 逐项递归构造。应用、Schema、Worker 和切片分别核对。不得把全部候选包作为公共 PackageReference 写入 Directory.Build.props。领域的更大样例在独立副本加引用，禁止改大基础模板。特别区分下列路径。
+
+- data 的 `Shop.Schema` 只引用 Sqlite 和私有 Sqlite.Generator。应用显式引用该项目并按上表加入运行库。迁移工具、分片、路由和投影均需独立选入。Schema 生成不使用应用的编译插件。
+- worker 的 `Shop.Worker` 只在宿主项目增加 Cloudflare.Runtime.SharpFlare 及其上游依赖，按 W8 发布。普通事件不需要 Cloudflare.Abstractions、Cloudflare.SharpFlare、Sqlite 或驱动。D1 与 DO 数据库分别在领域副本显式加数据库桥和绑定。
+- jobs 只注册单步作业。需要 EX27 的完整调度和分块示例时加 Scheduler、Scheduler.Execution、Batch、Batch.Execution，在应用加 `[assembly: Kx.Scheduler.Execution.DurableSchedules]`。无该标记时持久桥即使传递可见也不能接管本地调度。ai 的脚本模型不引入远程适配器、MCP、检索或持久执行桥。
+
+`dotnet kx db <argv…>` 是可选本地工具的转发入口。命中 db 后先分流，不跑应用项目发现、模板解析、锁还原、报告或 Main。由 [Migrations](migrations.md) 独占 inspect、plan、apply、verify、restore-plan 的参数、协议和执行。Boot、Boot.Tool、所有模板项目和默认工具清单都不引用 Kx.Data.Migrations，Boot.Tool 不包含迁移实现。用户在适用的本地工具清单安装同版本 `dotnet tool install --local Kx.Data.Migrations --version <精确版本>`，即可单独执行 `dotnet tool run kx-db -- <argv…>`。
+
+1. 先按第 2 项检查参数，再在调用者的工作目录执行 `dotnet tool list --local --format json`，捕获并消费其输出。要求成功、JSON version=1，data 中 commands 含完整 `kx-db` 的项目恰有一个，packageId 按 OrdinalIgnoreCase 匹配 Kx.Data.Migrations，version 等于随工具固定的精确 NuGet 版本。兼容根目录和 .config 的 SDK 清单。无匹配、歧义、同名异包或版本不符均退出 2，stderr 给出上述带实际版本的安装提示，禁止自动安装、联网回退或尝试 PATH 上的同名程序。SDK 列表调用失败或 JSON 格式坏按 project 3 verify-sdk。
+2. SDK 11.0.101 会消费独立的 `--allow-roll-forward` 参数，即便它位于分隔符之后。Boot 在调用 SDK 前对任何与该字符串 OrdinalIgnoreCase 相等的单个参数返回 2，stderr 为 `kx db 2 reserved-sdk-option`。其余参数包含空串、重复键、空格、第二个分隔符和 --help 均原样顺序转送。不得给 db 添加 Boot 专用参数。
+3. 用 ProcessStartInfo.ArgumentList 构造 `dotnet` 的参数数组 `["tool","run","kx-db","--",…argv]`，UseShellExecute=false，工作目录、标准输入输出和错误流均继承。只启动一次，等待并原样返回实际进程退出码，不能重试迁移、解释 SQL、反序列化业务输出或追加 Boot 终态行。无法启动 SDK 时按 project 3 verify-sdk。进程已启动但本地工具尚未还原的错误由 SDK 原样返回，用户在本地运行 dotnet tool restore 后重试。
 
 ### BT11 给已有工程增加装配而保留原入口
 
@@ -108,7 +124,7 @@ dotnet kx build --project "Legacy Shop/Consumer.csproj"
 dotnet kx explain --project "Legacy Shop/Consumer.csproj" --format json
 ```
 
-4. 工具错误在 stderr 追加唯一终态行 `kx <phase> <exit> <action>`，action 仅为固定标识。参数选错用 `project 2 select-single-project`，清单损坏用 `slice 2 check-overrides`，还原错误用 `restore 3 verify-lock`，SDK 求值失败用 `project 3 verify-sdk`，构建错误用 `build 3 fix-build`，替换不符合用 `slice 3 compare-bindings`，运行器异常用 `runner 3 verify-host`，断言错误用 `runner 4 fix-assertion`，报告无效用 `report 5 verify-generated-output`，显式取消用 `cancel 130 rerun`。运行器日志保留实际进程退出码，能辨认时另记信号和宿主错误。不得把原始输出拼装到报告、终态行或 telemetry。禁止从上次成功文件推断本次结果。恢复时撤下该入口绑定，保留旧宿主和通过旧测试的依赖清单。
+4. 除 BT12 的数据库委托外，工具错误在 stderr 追加唯一终态行 `kx <phase> <exit> <action>`，action 仅为固定标识。参数选错用 `project 2 select-single-project`，清单损坏用 `slice 2 check-overrides`，还原错误用 `restore 3 verify-lock`，SDK 求值失败用 `project 3 verify-sdk`，构建错误用 `build 3 fix-build`，替换不符合用 `slice 3 compare-bindings`，运行器异常用 `runner 3 verify-host`，断言错误用 `runner 4 fix-assertion`，报告无效用 `report 5 verify-generated-output`，显式取消用 `cancel 130 rerun`。运行器日志保留实际进程退出码，能辨认时另记信号和宿主错误。不得把原始输出拼装到报告、终态行或 telemetry。禁止从上次成功文件推断本次结果。恢复时撤下该入口绑定，保留旧宿主和通过旧测试的依赖清单。
 
 **已有应用的切片。** 在调用工具的根目录增加 `tests/app/Slice.csproj`、Program.cs 和 overrides.json。以本页切片 XML 为基准，按应用的程序集简单名替换 Shop，将 ProjectReference 指向原工程。应用按同名规则引入切片友元。现有 Directory.Build.props 加入本页输出、锁、常量和通配隔离设置，保留原有非测试逻辑。两工程均必须导入这些设置。先显式还原 `dotnet restore tests/app/Slice.csproj --use-lock-file -p:KxSlice=app` 并审阅独立锁，再执行 `dotnet kx test-slice app --project "Legacy Shop/Consumer.csproj"`。切片根相对当前目录固定为 `tests/<slice>`，只认六个已登记名称，缺失即返回 2。用 `dotnet msbuild tests/app/Slice.csproj -nologo -getItem:ProjectReference -p:KxSlice=app` 的 FullPath 确认直接引用恰好一次且规范路径等于目标应用。应用在所选切片的求值结果须与生产的 TargetFramework、AssemblyName 相同。目标不匹配返回 2，不执行运行器。对 Consumer，测试入口明确为 Consumer.Tests.app.Runner。
 
@@ -124,7 +140,7 @@ dotnet kx explain --project "Legacy Shop/Consumer.csproj" --format json
     <AssemblyName>Shop.Tests.app.Runner</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Kx.Testing" />
+    <PackageReference Include="Kx.Testing" PrivateAssets="all" />
     <ProjectReference Include="../../src/Shop/Shop.csproj" />
   </ItemGroup>
   <Target Name="CheckSliceHost" BeforeTargets="CoreCompile">
@@ -181,7 +197,7 @@ public sealed class KxApplicationHost : IAsyncDisposable {
 
 1. Boot 与 Core 共享规范化值模型。仅显式标记激活。先收齐本 profile 的用户 KxBind、KxProvide、UseService 与 [Configuration](configuration.md) 的 UseSettings，后处理所有 Starter。声明类型、键、ID 依 [Generators](generators.md) 比较。重复导入同一类型幂等，同 id 指向不同类型失败。Profile 不匹配的候选不进入图。取消导入即取消整组默认值。
 2. 对每个精确闭合类型和 Key，出现任何显式绑定时，该组所有默认项退让。多个用户项按 [G15](generators.md) 解析单值和集合，若有唯一 Primary 只改变单值选择。无显式项则仅允许一个有效默认。选中后统一校验 id、图和寿命。用户工厂抛错、校验失败、服务不可用时均不回落。例中增加 `[KxBind("testClock",typeof(IClock),typeof(DemoClock),KxLife.Singleton)]` （应用自有无参 DemoClock 实现 IClock）即令 clock 退让，加 `Key="backup"` 则不影响无键时钟。属性或源文件次序不参与选择。
-3. UseService 自动提供具体目标与接口代理，具体目标不导出。代理依赖目标、IClock、显式策略和各领域原始标记推导的策略。已有同服务用户绑定视为冲突，不把直接目标静默冒充代理。自动绑定 id 按服务的完整元数据名 Ordinal 升序从 0 编号为 `service.N`、`target.N`，被用户占用按 KXDI006 拒绝。共享目标类型只生成首个目标槽。UseSettings 提供 scoped 快照，其单例预热 hook 按配置 Name 排序进入生命周期，按领域协议验证，导出须 KxExport。手写声明无需 Boot。
+3. UseService 自动提供具体目标与接口代理，具体目标不导出。代理依赖目标、IClock、显式策略和各领域原始标记推导的策略。[CA11](cache.md) 的缓存策略按 Region 要求 ICache 绑定。仅应用显式安装 Kx.Cache.Memory 并标记 `[assembly: Kx.Cache.UseMemoryCache]` 才引入该 Region 的内存默认项，用户同键绑定优先。未选内存默认且没有用户绑定时报 KXDI001，普通 Boot 使用者不需要缓存包。已有同服务用户绑定视为冲突，不把直接目标静默冒充代理。自动绑定 id 按服务的完整元数据名 Ordinal 升序从 0 编号为 `service.N`、`target.N`，被用户占用按 KXDI006 拒绝。共享目标类型只生成首个目标槽。UseSettings 提供 scoped 快照，其单例预热 hook 按配置 Name 排序进入生命周期，按领域协议验证，导出须 KxExport。手写声明无需 Boot。
 4. 追加无键 IClock、所有无键 IKxLifecycle 为内部可达根，不产生公开导出，均须 Singleton。所有运行库调用按使用到的 v1 签名核对。Core 发槽和导出，Boot 的 Application 角色只发启动成员与报告注释，直接引用同一 partial 根的嵌套槽。编译失败即撤销联动输出。生成器不监听配置变化。新增业务模块通过应用侧 Starter、明确的包引用与用户源码声明完成。
 5. 仓库见 [Repositories](repositories.md)。在 App 上导出 `[KxExport("Request",typeof(RequestResources))]`，以 `[KxProvide("request",KxLife.Scoped)] internal static RequestResources Missing() => throw new KxException(new KxError("core.input_missing","Request resources required."));` 声明缺省关闭的槽。事件入口创建只读、不可释放的 RequestResources，向调用级 HTTP、Hub 等入口传 `ctx => host.OpenScope(ctx, App.RequestSlot, resources)`。核验成功才以当前身份注入门面。仓库的 scoped 工厂经构造参数取该门面，物理连接或宿主句柄由事件持有人在流、scope 全部结束后释放。禁止在根上缓存请求门面、凭证或首个请求的委托。
 

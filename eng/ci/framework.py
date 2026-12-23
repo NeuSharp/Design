@@ -1,5 +1,8 @@
 """Validate the portable package graph and select affected cross-module contracts."""
 import argparse
+import json
+
+from boundaries import enforce, selection
 import registry
 import csv
 from graphlib import TopologicalSorter
@@ -15,6 +18,7 @@ MODULES = set("""
 core aop generators analyzers configuration validation security cache sqlite cloudflare
 providers http rpc signalr streaming messaging resilience reliability execution integration
 diagnostics usage ai harness testing wasm ci serialization boot data repositories
+routing sharding projection migrations scheduler batch mcp management
 """.split())
 ROLES = {"portable", "compiler", "bridge", "host", "tool", "testing", "service"}
 
@@ -33,7 +37,7 @@ def catalog(packages, gates):
     require({p["module"] for p in packages} == MODULES - {"ci", "wasm"}, "Module coverage")
     by_name = {p["package"]: p for p in packages}
     roles = {name: p["role"] for name, p in by_name.items()}
-    require(len(names) == 59 and set(roles.values()) == ROLES, "Package coverage or roles")
+    require(len(names) == 76 and set(roles.values()) == ROLES, "Package coverage or roles")
     refs = {}
     for name, p in by_name.items():
         require(re.fullmatch(r"[A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)*", name), name)
@@ -51,7 +55,8 @@ def catalog(packages, gates):
             {"Generators", "Analyzers", "Sqlite.Generator"}, "Compiler leakage")
     require({k for k, v in roles.items() if v == "host"} ==
             {"Cloudflare.SharpFlare", "Cloudflare.Runtime.SharpFlare"}, "Host isolation")
-    require(all(n in names for n in MODULES - {"ci", "wasm", "cloudflare"}), "Missing primary project")
+    require(all(n in names for n in MODULES - {"ci", "wasm", "cloudflare", "routing", "sharding",
+                                                  "projection", "migrations", "management", "mcp"}), "Missing primary project")
     for name, row in by_name.items():
         if name.lower() in MODULES:
             require(row["module"] == name.lower(), "Wrong primary owner " + name)
@@ -64,20 +69,9 @@ def catalog(packages, gates):
                 for name in by_name if by_name[name]["module"] == "sqlite"
                 for target in refs[name]), "SQL slice must not import upper modules")
     require(all(by_name[name]["module"] == "sqlite" or "Sqlite" not in edges
-                or name in {"Reliability.Sqlite", "Data", "Data.Cloudflare", "Data.Reliable", "Repositories"}
+                or name in {"Reliability.Sqlite", "Data", "Data.Projection", "Data.Cloudflare", "Data.Reliable", "Repositories"}
                 for name, edges in refs.items()), "SQL adapter leakage")
-    for name, owner, role, deps in [
-        ("Boot", "boot", "portable", {"Core"}),
-        ("Boot.Tool", "boot", "tool", set()),
-        ("Data", "data", "portable", {"Core", "Sqlite"}),
-        ("Data.Cloudflare", "data", "bridge", {"Core", "Data", "Sqlite", "Sqlite.Cloudflare", "Cloudflare.Abstractions"}),
-        ("Data.Reliable", "data", "bridge", {"Core", "Data", "Sqlite", "Reliability", "Reliability.Sqlite"}),
-        ("Repositories", "repositories", "portable", {"Core", "Data", "Sqlite"}),
-    ]:
-        require(roles.get(name) == role and by_name[name]["module"] == owner and refs[name] == deps,
-                "Application boundary " + name)
-    require(all(not (edges & {"Boot", "Data", "Repositories"}) for name, edges in refs.items()
-                if name not in {"Data.Cloudflare", "Data.Reliable", "Repositories"}), "Starter leakage")
+    enforce(by_name, refs)
     tuple(TopologicalSorter(refs).static_order())
     require(distinct([g["owner"] for g in gates], "gate owners") == MODULES, "Gate coverage")
     require(distinct([g["id"] for g in gates], "gate IDs") ==
@@ -112,7 +106,7 @@ def impact(changed, data):
 
 def flows(gates):
     rows = table("flows.tsv", "id gates name fixture cut assertion recovery")
-    require(distinct([r["id"] for r in rows], "flows") == {f"E{i:02}" for i in range(1, 18)},
+    require(distinct([r["id"] for r in rows], "flows") == {f"E{i:02}" for i in range(1, 23)},
             "Scenario roster")
     covered = set()
     for row in rows:
@@ -126,12 +120,17 @@ def flows(gates):
     for flow, required in {
         "E10": "29 01 02 03 04 12 13 21 25 28",
         "E11": "31 29 30 06 09 10 16 17",
-        "E12": "30 09 10 17 19 24 31",
+        "E12": "30 09 10 17 19 24 31 35",
         "E13": "29 16 17 19 20 21 22 23 24 25 26",
-        "E14": "30 31 09 10 16 17 06 19",
+        "E14": "30 31 09 10 16 17 06 19 32 33 34",
         "E15": "29 01 02 03 04 05 07 08 21 25 26",
         "E16": "12 11 10 05 06 15 18 28 13 14",
         "E17": "17 16 19 20 21 22 23 24 05 18",
+        "E18": "32 33 34 30 31 09 10 17 35",
+        "E19": "36 37 19 20 16 17 18",
+        "E20": "38 21",
+        "E21": "39",
+        "E22": "35",
     }.items():
         require(["F" + step for step in required.split()] ==
                 next(r["gates"].split(",") for r in rows if r["id"] == flow), "Missing application path " + flow)
@@ -155,7 +154,9 @@ PRODUCT = (
     reliability/REL22/E17/P0 resilience/RS15/E16/P0 execution/EX28/E17/P1 integration/IN24/E17/P1
     diagnostics/DG-10/E15/P0 usage/US-11/E17/P1 ai/AI-17/E17/P1 harness/HA-17/E17/P1
     testing/T11/E15/P0 wasm/W8/E07/P0 ci/DX02/E09/P0 serialization/J-Product/E16/P0
-    boot/BT11/E15/P0 data/DA14/E14/P1 repositories/RP17/E14/P1
+    boot/BT11/E15/P0 data/DA14/E14/P1 repositories/RP17/E14/P1 routing/RT01/E18/P0
+    sharding/SH01/E18/P1 projection/PJ01/E14/P1 migrations/MG01/E22/P0 scheduler/SC01/E19/P1
+    batch/BA01/E19/P1 mcp/MC01/E20/P1 management/CM01/E21/P1
     """
 ).split()
 
@@ -267,8 +268,12 @@ def sqlite_edges(packages, refs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--impact", nargs="+", choices=sorted(MODULES))
+    parser.add_argument("--package", nargs="+", help="List exactly the selected project closure as JSON")
     args = parser.parse_args()
     data = read_catalog()
+    if args.package:
+        print(json.dumps(selection(distinct(args.package, "roots"), data), indent=2))
+        return
     sqlite_edges(data[0], data[1])
     changes = args.impact or os.environ.get("KX_CHANGED_MODULES", "").split() or MODULES
     modules, gates = impact(set(changes), data)

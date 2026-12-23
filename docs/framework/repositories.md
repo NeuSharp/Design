@@ -157,9 +157,11 @@ var result = await work.CommitAsync(new DataOperation("order.pay", key, request)
 
 **角色和边界。** 用户付款成功后刷新详情，最少要看到刚提交的版本。客服按买家翻页，投影未就绪应得到明确可重试的等待状态。参考 [Spring Data 聚合事件](https://docs.spring.io/spring-data/relational/reference/repositories/core-domain-events.html) 在仓库写入边界登记事件的用法。这里显式使用同一写集，保存时登记一次，读、按键查重及失败回滚不派发。`DeleteAsync(id,version)` 没有完整实体，禁止据此推导删除事件。启用投影的命令只使用 Stage 和已授权的同版本快照。此例需用带 DeletedAt 的软删表。
 
-`Kx.Repositories` 额外提供以下可直接构造的普通类型，无新生成器、标记或包。`sealed class ProjectedRepository<T> where T:class` 构造器 `(ProjectionStore store,Func<ProjectionImage,T> decode)` 只接查询角色。`Task<ProjectedHit<T>> GetAsync(string id,ProjectionStamp? minimum=null)` 和 `Task<ProjectedPage<T>> ListAsync(string group,int size=32,ProjectionAnchor? after=null,ProjectionStamp? minimum=null)` 把原参数交给 Data 同名方法。公开 sealed record 为 `ProjectedHit<T>(ProjectionSource Source,T? Item)`、`ProjectedPage<T>(ProjectionSource Source,IReadOnlyList<T> Items,ProjectionAnchor? Next)`，两者均约束 `where T:class`。只对可见项解码，每项一次，失败整页报 data.mapping，不能交付半页或推进锚点。
+**选择方式。** `Kx.Repositories` 的程序集只引用 Core、Data 和 Sqlite 三个框架项目。普通查询中的 OrderCard 是同库列映射，开关 DTO、DAO 和生成仓库都不需要异步投影。仅选择跨库读模型的消费者直接安装 `Kx.Data.Projection`，引入同名命名空间，在应用的 `Shop.ReadModels` 中交付以下包装和记录。删除该目录及其注册即可撤销此选项。路由、分片、迁移工具各自按需组合。生成器不得探测已安装包自动绑定，也不得在普通仓库暴露以下类型。
 
-订单消费者把 `IOrderRepository`、来源 ProjectionStore 及 IDataSession 一起注入命令服务。先校验目标买家和旧版本，应用预编码完整投影。下例 `order` 来自已加载的付款前快照，`key` 为可信原命令键。`plan` 取 Data 的订单配置，`request` 固定主体分区、订单号、期望版本、目标状态和版本化命令体，重投不得根据当前行改写。`reply` 依次为投影代际与版本，各 8 字节大端有符号整数，先按本次 plan 及预定新版本编码。同键恢复先以原请求查重，已命中不得先校验已变化的当前版本。变量 `view` 为 scoped 来源实例。
+[Spring Data 的片段组合](https://docs.spring.io/spring-data/relational/reference/repositories/custom-implementations.html)允许分别实现领域接口。这里显式注入两个具体角色，命令与查询注册互不覆盖，给同一角色提供两项时构建应用失败，不依赖扫描顺序。组合消费者公开 `public sealed class ProjectedRepository<T> where T:class` 构造器 `(ProjectionStore store,Func<ProjectionImage,T> decode)` 只接查询角色。`Task<ProjectedHit<T>> GetAsync(string id,ProjectionStamp? minimum=null)` 和 `Task<ProjectedPage<T>> ListAsync(string group,int size=32,ProjectionAnchor? after=null,ProjectionStamp? minimum=null)` 把原参数交给 [Projection](projection.md) 的 ProjectionStore 同名方法。公开 sealed record 为 `ProjectedHit<T>(ProjectionSource Source,T? Item)`、`ProjectedPage<T>(ProjectionSource Source,IReadOnlyList<T> Items,ProjectionAnchor? Next)`，两者均约束 `where T:class`。只对可见项解码，每项一次，失败整页报 data.mapping，不能交付半页或推进锚点。
+
+订单消费者把 `IOrderRepository`、来源 ProjectionStore 及 IDataSession 一起注入命令服务。先校验目标买家和旧版本，应用预编码完整投影。下例 `order` 来自已加载的付款前快照，`key` 为可信原命令键，样例 `c1.2.o1.01` 用 ASCII 字节数 2 绑定 Id=o1，末段为调用方保存的票号 01。仅在组合消费者显式启用分片时才由路由层校验绑定，普通仓库不解析该键。`plan` 取 Projection 的订单配置，`request` 固定主体分区、订单号、期望版本、目标状态和版本化命令体，重投不得根据当前行改写。`reply` 依次为投影代际与版本，各 8 字节大端有符号整数，先按本次 plan 及预定新版本编码。同键恢复先以原请求查重，已命中不得先校验已变化的当前版本。变量 `view` 为 scoped 来源实例。
 
 ```csharp
 var paid = order with { Status = "paid" };
@@ -175,6 +177,8 @@ var result = await session.Work.CommitAsync(new DataOperation("order.pay", key, 
 示例将状态作为严格 UTF-8 投影，合法值仅 new、paid，Id 从 image.Id 读取，组成 OrderCard。删除用同一命令形状，StageDelete 后登记 Deleted=true、空 Value，保留原组、排序列和递增版本。写入方的状态转换要求 buyer 和 CreatedMs 不变。只对已确认的返回解码版本。首次成功把当前代、订单号及已确认版本作为受保护的查询水位，确认重投用原回执的代际，禁止把旧版本票直接换成当前代。
 
 在后续已授权请求中，把 `ProjectedRepository<OrderCard> cards` 注入查询服务。`await cards.GetAsync("o1",minimum)` 的来源为 Index、Origin 或 Pending。来源为 Pending 时 UI 显示“正在同步”，不展示旧记录，不再次发起付款。`await cards.ListAsync("u1",2,null,minimum)` 未达到水位返回空等待结果，无游标。无 minimum 表示显式接受最终一致。列表的 Next 仅供同一授权查询续用。查询视图和直接 CRUD 仓库分开注入，后者无权选择全局查询索引。
+
+**换版。** 旧提案中的投影符号从 `Kx.Data` 移至 `Kx.Data.Projection`，普通会话仍用 `Kx.Data`。曾依赖旧提案包装的调用方改为 `using Shop.ReadModels` 并重编译。保留构造器、两种查询、记录、错误、等待语义与原字节。禁止在主包放转发类重新牵入投影。发布时发现旧二进制仍指向主包中的包装类或缺少投影依赖，拒绝激活，保留通过门禁的原组合和水位。
 
 ## 映射、预算和失效
 

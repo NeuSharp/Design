@@ -27,6 +27,10 @@ OrderDraft copy = OrderDraft.JsonCodec.Decode(body);
 
 ## 公共 API 与所有权
 
+**J-Isolation · 共享编译规则和运行代码的归属。** Serialization 包只依赖 BCL，手写消费者不要求生成器。字段模型由 [Generators 的 G09](generators.md) 在 `Kx.Generators/Pipeline/DtoShape.cs` 维护，只有编译期值。Serialization 的 JsonModel 校验标记、线名、版本和闭合类型，生成声明方独有的 JsonCodec。Rpc 的 DtoGraph、Http 的 Routes、SignalR 的 HubMethods 分别消费字段模型和所选 codec，不相互引用 Features 目录，不引入其他传输。生成器未安装时不得通过程序集扫描补全标记根。第三方协议使用手写 IJsonCodec 只能在显式绑定的边界调用。
+
+对未标记 DTO，消费端独立发射同规则的私有读写逻辑，公开运行包和应用均可没有 Serialization。标记 DTO 的声明程序集直接引用 Serialization，生成器保持私有。应用引用此 DTO 包后应还原 Serialization 以满足公开 JsonCodec 签名，仍不还原声明方的生成器或其他领域依赖。包间调用按真实引用元数据校验，缺失 codec 不生成第二份。信封、签名、授权、重试、压缩和分页均由各协议处理，禁止对协议外壳再套 DTO 生成。
+
 DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其派生类型，包含自定义的 KxException 子类。仅通过本模块的静态失败投影返回允许的字段，禁止序列化异常对象。由当前声明的编译单元报 KXSERIALIZATION004。
 
 ```csharp
@@ -92,7 +96,7 @@ public sealed partial record AuditReceipt(long Id, decimal Amount, string Note);
 
 ## 读写算法、错误与生成诊断
 
-1. 生成器在 Features/Serialization 读取直接标记和引用元数据，复用 Rpc 的 DTO 值模型，角色 JsonCodec。先验证根、成员绑定、名称、类型图、可空注解和版本。Ordinal 排序，按闭合类型生成私有静态读写方法，复用重复形状。用静态调用共享已知声明，不读取本轮其他生成器输出、不把 DTO 注册进全局字典。更改一个字段只失效其可达根。
+1. 生成器在 Features/Serialization 读取直接标记和引用元数据，读取 Generators 的 G09 字段模型，角色 JsonCodec。先验证根、成员绑定、名称、类型图、可空注解和版本。Ordinal 排序，按闭合类型生成私有静态读写方法，复用重复形状。用静态调用共享已知声明，不读取本轮其他生成器输出、不把 DTO 注册进全局字典。更改一个字段只失效其可达根。
 2. 读取先检查总长和 BOM。Utf8JsonReader 按顺序处理 Token。属性名解码成有效文本，当前对象独立记录全部名称，已知字段用出现位图，未知子树逐 token 扫描，不得直接 Skip 从而漏掉重名键。已知值在暂存区按类型转换；遇 EndObject 检查缺失字段，多个缺失按线名顺序只报第一项。先确认单一根和无尾项再向上层交付。禁止先绑定到 Dictionary 再检查重名。跨分片交由有界帧读取器合并，切片不完整不得试图交付半个 DTO。
 3. 依次处理每个属性。先写属性名并核对预算，再调用一次 getter，就地验证形状、可空性和字符串后写值。使用 Utf8JsonWriter，Indented=false、SkipValidation=false、默认转义器。由受限私有缓冲分段承接，写入值达到字节上限仍合法，超出则丢弃全部，不暴露半个结果。允许 writer 为下一个 token 请求超过剩余空间的暂存区，不能把所请求的容量当成实际长度。每个属性名、标量、开始或结束定界符写完即以 long 检查 `BytesCommitted + BytesPending`，包括尚未 Advance 的字节。恰等上限合法，超过即在切换 Path、访问下一元素或 getter 之前报 serialization.limit。属性名与值归该属性，数组元素归该索引，定界符归对应容器，根结束符归空路径，分隔符计入本次写入的 token，ByteOffset=null。缓冲的 Advance 也按实际累计字节做硬检查，超限归当前 token。失败时丢弃整个私有结果，清理期间重复 Flush 不能掩盖首错。单字符串最坏临时区按每 UTF-16 单元 6 字节加标点保留，禁为每个字段都分配 1 MiB。复杂度随输入字节和已验证键数线性增长，成员排序在编译期完成。无每次调用 JSON DOM。
 4. 失败统一 CodecException。Message 固定为 Code，Path 为已知声明的 JSON Pointer，根为空，数字索引从 0 起，`~` 与 `/` 依次转义为 `~0` 与 `~1`。未知字段内部只留最近已知父路径。ByteOffset 为输入 token 起点的零基 UTF-8 字节偏移；词法异常使用 JsonException 的行号和行内字节位置换算，写出或不可定位为 null。异常不包含值、未受信键或原始底层消息。RPC 请求解码失败映射 rpc.payload，结果编码失败按内部错误处理。缓存读失败 cache.corrupt、写失败 cache.codec。消息适配器只在 Decode 边界将坏正文的 CodecException 换成无原始内容的 FormatException，由消息层按 messaging.malformed 隔离。用户构造失败属于处理故障，保留外层重试规则。授权、业务校验和重试不在本包。

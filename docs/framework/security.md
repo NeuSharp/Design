@@ -149,6 +149,10 @@ return await App.Documents(scope).Read(input, verified);
 * AccessEntry 进入后的最终错误分别为 security.unauthenticated、security.forbidden、security.unavailable 时投递一次，顺序对应三个枚举值。只读原匿名父上下文的 TraceId。Operation 取已登记清单中的规范名字，未命中为 null。ElapsedMs 从入场前读钟到清理、停止与版本判断结束，逆行、溢出或观察专用读钟失败记 0。任何情况下不得记录使用的凭据、租户、主体、资源、权限名、决定顺序、异常文本或用户提供的未知操作名。AccessRejection 在声明处标 `[SecuritySensitive]`，不属于线 DTO。
 * 只在绑定已释放且终态已确定后通知，调用一次后按原错退出。短时、同步、无 I/O，sink 只允许进程内计数或有界入队。返回 false 或抛错均丢弃一次，无重试、无次级事件、无重入授权。不得把观察回调放在准入成功与新建 scope 之间。成功、真实取消、截止、语法拒绝、尚未进入 AccessEntry 的资源提取失败、入场后分发器的再次检查均无此事件。原始 Gate 和其他入口不隐式订阅，统计口径只包含受监测的 AccessEntry。
 
+## SEC12 · 身份来源与执行入口独立替换
+
+身份核验服务实现 IIdentityVerifier，权限来源实现 IPermissionEvaluator，宿主适配只做凭据引用与资源选择，应用根显式传入这两个端口。规则与拒绝决策只依赖 Core。Web 认证挑战、连接关闭、作业暂停、审计存储分别归调用者。切换宿主只替换适配器，不能跳过新请求或恢复时的授权。缺少受保护入口的任一必需端口在创建该入口前失败，禁止变成匿名或改用公共规则。
+
 ## 宿主适配与上游证据 · 2026-12-23
 
 - 主包不解析 JWT。[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/) 入口由宿主经受信配置和成熟验证组件核验签名、明确允许的方法、发行者、受众、类型、有效期与当前会话状态。只接受配置的密钥来源，验证失败拒绝，轮换期间须通过真实绑定测试。[RFC 8725](https://datatracker.ietf.org/doc/html/rfc8725#section-3) 与 [RFC 6750](https://datatracker.ietf.org/doc/html/rfc6750#section-3.1) 对应 SEC04。未具备验证能力时整个受保护入口禁止上线，不能改为信任转发字段。普通 .NET、当前 NetWasm 的宿主资格分别验收。

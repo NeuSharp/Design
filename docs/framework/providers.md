@@ -41,6 +41,10 @@ if (saved.Status == WriteStatus.Committed)
 
 ## 公共签名
 
+**P-Isolation · 存储能力与宿主分开。** Kx.Providers 拥有下列逻辑键、选择表、对象读写和能力判定。可直接注入已经限定租户与用途的 IObjectStore 并构造 ObjectClient，只有同一入口需要按租户或用途选择时才建立 ProviderMap。该表只匹配闭合 T，不调用 DI、扫描实现或协调跨资源事务。可替换存储独立声明能力，R2Store 的包装、前缀、条件比较与上传泵只在 Kx.Providers.Cloudflare。宿主绑定、薄桥和 JS 由 Runtime 适配包管理。列账户下所有桶归 [Management](management.md)，列已授权桶内的对象归本模块，二者的游标、错误与权限不能互换。业务未选择云存储时不加载任何云类型。
+
+对象接口只描述可调用的形状。注册前校验每个用例要求的 Features，调用前仍复核能力、身份和上下文。CreateOnly 和 Section 还须具备各自的扩展接口。自定义实现声称能力但不满足接口时拒绝相应操作，抛出编码为 providers.unsupported 的 KxException，禁止尝试无条件覆盖或全量下载。能力缺失不影响其它已通过的读取。应用在同一请求内借用 store，适配器不得把绑定缓存到下一请求。
+
 ```csharp
 namespace Kx.Providers;
 
@@ -90,9 +94,9 @@ public interface IProviderMap<T> where T : class {
 
 ## 云端边界
 
-[Runtime 对象端口与能力键](cloudflare.md#可移植签名) 是 ICfR2、ICfR2Create、ICfUpload、CfObject、CfRead、CfPage 的唯一声明，须随本模块公开依赖交付。Providers 枚举未显式编号时从零递增。以下 providers.* 错误统一抛 KxException，Error.Code 取对应码，Message 只用固定安全文本，Retryable=false。
+[Runtime 对象端口与能力键](cloudflare.md#可移植签名) 是 ICfR2、ICfR2Create、ICfUpload、CfObject、CfRead、CfPage 及 ICfR2Section 的唯一声明，随 Cloudflare 适配包公开依赖交付。Providers 枚举未显式编号时从零递增。以下 providers.* 错误统一抛 KxException，Error.Code 取对应码，Message 只用固定安全文本，Retryable=false。
 
-1. Supports 的键依次为 `range`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，按位映射。缺少所需能力直接报 `providers.unsupported`，禁止以先 HEAD 再 PUT 模拟 CAS。云端 GET 返回 null 表示缺失，返回 metadata 但无 body 表示条件失败，非空 body 即使零字节也是命中。只有 Found 包含由消费者释放的 body，异步读取不可并发。元数据 Size 为对象全长，范围读取按实际 EOF 结算。合法范围仅发一次 Get。先判缺失、再判条件失败，二者都不按起点报错。只有确证无交集的 `CfPortException("cloudflare.range", Submission.NotSubmitted)` 映射 providers.range，普通 invalid、transport 分别映射 providers.invalid、providers.transport。范围命中返回有 body 却 Size≤offset 属于矛盾响应，关闭并报 providers.malformed。无法区分结果则关闭 range，零 Head，零全量回退。
+1. Supports 的键依次为 `range`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，按位映射。第八位 section 独立核对 ICfR2Section 和 conditional_read。缺少所需能力直接报 `providers.unsupported`，禁止以先 HEAD 再 PUT 模拟 CAS。云端 GET 返回 null 表示缺失，返回 metadata 但无 body 表示条件失败，非空 body 即使零字节也是命中。只有 Found 包含由消费者释放的 body，异步读取不可并发。元数据 Size 为对象全长，范围读取按实际 EOF 结算。合法范围仅发一次 Get。先判缺失、再判条件失败，二者都不按起点报错。只有确证无交集的 `CfPortException("cloudflare.range", Submission.NotSubmitted)` 映射 providers.range，普通 invalid、transport 分别映射 providers.invalid、providers.transport。范围命中返回有 body 却 Size≤offset 属于矛盾响应，关闭并报 providers.malformed。无法区分结果则关闭 range，零 Head，零全量回退。
 2. PUT 使用固定长度的宿主写流，最多一个在途 64 KiB 缓冲，长度 0 也必须读出 EOF。调用方拥有 source，桥只释放 upload。Begin 后循环检查停止条件，读取一片、验证累计长度、等待对应 WriteAsync，再读取下一片。实际长度不匹配报 `providers.length`。EOF 后确认未停止才允许 Complete。AbortBeforeCommit 要求发出 Complete 之前宿主不得暴露新结果。若实现不能保证，关闭该位并拒绝这类上传。按声明长度保留最后一片到 Complete，空对象只在 Complete 时提交。严禁先发全部字节再试图撤销可见对象。
 3. 正常提交为 Open → Completing → Committed / PreconditionFailed / Unknown。提前拒绝走 Open → PreconditionFailed，缺少确证走 Open → Unknown。Open 期间失败、取消或 Dispose 只发一次 Abort，等待其结算并释放。Abort 失败须保留原始错误与辅助观察；无法证明未提交时返回 Unknown。Complete 返回 null 只在附条件且确认失败时表示 PreconditionFailed，成功含 metadata；已发送后失联、错误响应无法解析或提交确认丢失均为 Unknown。未知写入不重放，留给调用者用独立证据核对。Delete 未附条件，已确认缺失也算完成，超时后保持 Unknown。绝不补发删除来“回滚”。
 4. List 的 limit 为 1..1000，按单页拉取。Truncated 必须有非空新 cursor，结束时 Cursor=null，不以返回条数判断终止。单页相同 token 报 `providers.cursor`。公开静态 `ObjectListings.Pages(IObjectStore store, string prefix, int limit, KxContext context)` 返回 `IAsyncEnumerable<ObjectPage>`，从空 token 开始，保存本次序列的已见 token，拒绝环和超过 1024 页的继续读取，退出时释放集合。游标仅由原调用在同租户、资源和查询范围内复用。跨页不提供并发写入时的快照保证。

@@ -55,6 +55,36 @@ class Framework(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaises(ValueError):
                 fw.check_worker_lock(source.replace(flag, ""))
 
+    def test_each_reference_and_owner_is_required(self):
+        for row in self.projects:
+            name = row["package"]
+            refs = [] if row["references"] == "-" else row["references"].split(",")
+            for dep in refs:
+                changed = ",".join(x for x in refs if x != dep) or "-"
+                with self.subTest(name=name, deleted=dep), self.assertRaises(ValueError):
+                    fw.catalog(self.changed(name, references=changed), self.gates)
+            for mutation in ({"module": "aop" if name != "Aop" else "core"},
+                             {"references": ",".join(refs + ["Http" if name != "Http" else "Rpc"])}):
+                with self.subTest(name=name, mutation=mutation), self.assertRaises(ValueError):
+                    fw.catalog(self.changed(name, **mutation), self.gates)
+
+    def test_opt_in_closures(self):
+        data = fw.read_catalog()
+        for root, included in {
+            "Rpc.Http": "Core Rpc Http", "Rpc.SignalR": "Core Rpc SignalR",
+            "Data": "Core Sqlite", "Data.Sharding": "Core Sqlite Data Data.Routing",
+            "Data.Projection": "Core Sqlite Data", "Integration.Reliable": "Core Integration Messaging Reliability Resilience",
+            "Scheduler": "Core", "Batch": "Core", "Data.Migrations": "", "Usage": "Core",
+            "AI.Retrieval": "Core", "Cloudflare.Runtime.SharpFlare": "Cloudflare.Runtime",
+            "Cloudflare.Management": "Core", "AI.Mcp": "AI Streaming Core",
+        }.items():
+            with self.subTest(root=root):
+                self.assertEqual(fw.selection({root}, data)["included"], sorted([root, *included.split()]))
+        self.assertEqual(fw.selection({"Core", "Cache", "Security"}, data)["included"], ["Cache", "Core", "Security"])
+        for wrong in (set(), {"unknown"}):
+            with self.assertRaises(ValueError):
+                fw.selection(wrong, data)
+
     def test_layers_cycles_and_missing_edges(self):
         for name, ref in (("Core", "Http"), ("AI", "Cloudflare.SharpFlare"),
                           ("AI", "AI.Mcp"), ("Rpc", "Testing"), ("Rpc", "Generators"),
@@ -66,7 +96,7 @@ class Framework(unittest.TestCase):
     def test_acyclic_imports_can_still_violate_contracts(self):
         for name, ref in [("Rpc", "Core,Serialization"), ("Sqlite", "Core"),
                           ("Cloudflare.Abstractions", "Streaming"), ("Testing", "Core,Rpc"),
-                          ("Cache", "Core,Sqlite"), ("Sqlite.Local", "Sqlite,Security")]:
+                          ("Cache", "Core,Sqlite"), ("Cache", "Core,Security"), ("Sqlite.Local", "Sqlite,Security")]:
             with self.subTest(name=name), self.assertRaises(ValueError):
                 fw.catalog(self.changed(name, references=ref), self.gates)
 

@@ -5,8 +5,8 @@ F03	configuration	configuration,validation,security	refresh snapshot 8 contains 
 F04	validation	validation,rpc,http,signalr	send nested key a/b~c with invalid element 2 over both bindings	same JSON Pointer /a~1b~0c/2 and rule code, zero service calls
 F05	security	security,signalr,execution	after connection sleep revoke subject before hub invocation and queued resume, separately replace the protected policy with Public	recheck revoked access, refuse Public downgrade before Gate, stop stream and pause protected job without stale identity
 F06	cache	cache,security,configuration	same key in two tenants, A invalidates during fill, B has partial provider outage	A stale value cannot become authoritative, B never returns A data, declared consistency recorded
-F07	generators	generators,core,aop,configuration,validation,security,cache,serialization,http,signalr,rpc,messaging,integration,execution,ai,harness,boot,repositories,reliability	install all 17 generation features separately and together, change trivia then a shared DTO and export a slot to HTTP and Hub	one owner per output, only affected emitters invalidate, both consumers compile and run without Roslyn runtime
-F08	analyzers	analyzers,generators,aop,security,serialization,rpc,core,resilience,reliability,data,repositories	reference service via alias, add unsupported method and a generated file with same signature	one located source diagnostic, no generated duplicate, fixed edit clears it
+F07	generators	generators,core,aop,configuration,validation,security,cache,serialization,http,signalr,rpc,messaging,integration,execution,ai,harness,boot,repositories,reliability,scheduler,batch	install all 17 generation features separately and together, change trivia then a shared DTO and export a slot to HTTP and Hub	one owner per output, only affected emitters invalidate, both consumers compile and run without Roslyn runtime
+F08	analyzers	analyzers,generators,aop,security,serialization,rpc,core,resilience,reliability,data,repositories,projection	reference service via alias, add unsupported method and a generated file with same signature	one located source diagnostic, no generated duplicate, fixed edit clears it
 F09	sqlite	sqlite,reliability	stale conditional write and outbox insert, then precision probe 9007199254740993	zero stale event after guarded operation, exact round trip or typed rejection before loss
 F10	cloudflare	cloudflare,sqlite,wasm	use a DO handle in the next invocation and inject throw after sync write	no stale I/O, no committed write on throw, rerun in fresh instance reads prior state
 F11	providers	providers,cloudflare,streaming	cancel after chunk two for 196609 bytes and after receiving the tail before EOF for 65537 bytes, then repeat a list cursor	abort once, no completed object, repeated cursor terminates as error
@@ -30,3 +30,11 @@ F28	serialization	serialization,generators,rpc,messaging,cache,http,signalr	same
 F29	boot	boot,core,generators,analyzers,aop,testing	创建 Shop，替换时钟，再制造两个同名手工候选，重建并停止两次	唯一手工项覆盖缺省，冲突编译拒绝，作用域清空，测试替身不进入生产
 F30	data	data,core,sqlite,cloudflare,reliability,cache	同键分租户，按 v1 写两次并跨请求读回，暂停写入再恢复	单次扣减和单事件，失败不发布缓存或新书签，恢复后对账才准开写
 F31	repositories	repositories,data,sqlite,generators,boot,reliability	从独立 schema 编译订单仓库，跨仓提交后以相同时间戳翻页	只提交一次，游标无重漏，异租户与失效版本拒绝，冲突不留订单或事件
+F32	routing	routing,core,data	注册 A 和 B 的 orders 后分别解析。删除租户或在已绑定工作单元中换代	正常请求各命中唯一资源，缺少租户与混代请求新增写入均为零
+F33	sharding	sharding,routing,data	按同一订单标识解析分片，再迁移其所在桶。在切换后递交旧代写入	同一代定位稳定，旧代不能跨越写屏障，新代只写一个权威槽
+F34	projection	projection,data,sqlite,reliability,messaging,cache	向独立查询库投递版本 2、1、2、删除 3。重投旧帧并在换代前中断复制	新版本不倒退，墓碑未复活，断点期间不发布未核对的新代
+F35	migrations	migrations,sqlite	用本地工具检查两份有序迁移和历史账本。改写已应用脚本后重跑	同一输入计划可复核，已应用脚本摘要变化时不再派发 DDL
+F36	scheduler	scheduler,execution,reliability	从 UTC 声明算出到期槽并触发一次。在持久夹具对相同槽重送并撤换租约	本地只交付到期槽，持久组合对同一逻辑槽只接受一次提交
+F37	batch	batch,execution,reliability	读入 101 条，按 50 条一页执行变换与写入。在持久组合第二页提交前中断进程	正常页长为 50、50、1，中断只承认首批 50 条，旧持有人不能修改进度
+F38	mcp	mcp,ai,harness	读取分页工具目录并批准一次固定调用。替换已批准 schema，或追加一页同名工具	漂移和重名均零调用，同一授权和定义只发一次，拒绝隐式续调
+F39	management	management,cloudflare	安装只读管理客户端并通过受控传输读取清单。令下一页重复游标，再尝试装配至 Worker	分页循环终止，写请求为零，Worker 清单没有管理端依赖

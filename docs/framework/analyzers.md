@@ -36,7 +36,7 @@ SDK 11.0.101、Roslyn 5.12.0.0 本地语义探针在两个方法分别写 `_ = G
 
 ### v1 符号表与独立输入
 
-独立材料须含 [Core](core.md) 的公开签名、[Aop](aop.md) 的稳定签名及编译期声明、[Reliability](reliability.md) 的公开 API（含 Sqlite 叶包）、[Resilience](resilience.md) 的公开 API 及带 evidence 构造器、[Data](data.md) 的提交和事务声明、[Repositories](repositories.md) 的 CRUD 和 Stage 声明、[Generators](generators.md) 的 v1 诊断清单。每个运行库用自有程序集简单名，唯一的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Generation","1")]` 指定协议。缺失、重复、值非 1 时停用该程序集对应项。某个类型或成员缺失、歧义、签名不符只停用依赖它的分支，不能按短名兜底。插件不引用这些程序集。
+独立材料须含 [Core](core.md) 的公开签名、[Aop](aop.md) 的稳定签名及编译期声明、[Reliability](reliability.md) 的公开 API（含 Sqlite 叶包）、[Resilience](resilience.md) 的公开 API 及带 evidence 构造器、[Data](data.md) 的提交和事务声明、[Projection](projection.md) 的可选写入声明、[Repositories](repositories.md) 的 CRUD 和 Stage 声明、[Generators](generators.md) 的 v1 诊断清单。每个运行库用自有程序集简单名，唯一的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Generation","1")]` 指定协议。缺失、重复、值非 1 时停用该程序集对应项。某个类型或成员缺失、歧义、签名不符只停用依赖它的分支，不能按短名兜底。插件不引用这些程序集。
 
 下表首列同时是程序集简单名和类型命名空间。将其与第二列的类型用点连接即完整元数据名。泛型后缀是反引号和元数，如 ``Kx.Aop.KxNextAsync`1``。成员须为 public，未注明 static 即实例，参数按值、按所列顺序和类型，方法类型参数按位置匹配。BCL 类型按标准命名空间解析。接口方法含具体实现映射。只在对应分支用到跨库类型时要求其绑定成功。
 
@@ -48,13 +48,21 @@ SDK 11.0.101、Roslyn 5.12.0.0 本地语义探针在两个方法分别写 `_ = G
 | Kx.Aop | ``KxNext`1``、``KxNextAsync`1`` 的 `Invoke(CancellationToken additional = default, long? deadlineUnixMs = null)`，返回 R、Task<R> | 两者各自的 KXANA004，后者的 005 |
 | Kx.Aop | KxPipeline 的 `static Task<R> InvokeAsync<T,R>(string operation,T input,IClock clock,IReadOnlyList<KxStep<IKxAsyncAdvice<T,R>>> steps,Func<T,KxContext,Task<R>> target,bool replaySafe,KxContext context)`。KxStep、IKxAsyncAdvice 元数分别为 1、2，IClock、KxContext 来自 Kx.Core | KXANA005 管道调用 |
 | Kx.Data | IDataWork 的 `Task<DataCommit> CommitAsync(DataOperation operation,Action<IWriteSet> stage,ReadOnlyMemory<byte> response)`、`T Transaction<T>(Func<IDataSession,T> body)` 及首参追加 DataPropagation 的重载 | KXDATA001–003 按使用的入口 |
-| Kx.Data | ProjectionStore 的实例方法 `ProjectionStamp Stage(IWriteSet writes,ProjectionImage image)`，三个领域类型均为 Kx.Data 同一协议程序集 | N10 的同步投影写入。缺该成员时不影响其他分析分支 |
+| Kx.Data.Projection | ProjectionStore 的实例方法 `ProjectionStamp Stage(Kx.Data.IWriteSet writes,ProjectionImage image)`，仅形参 0 取自 Kx.Data | N10 的同步投影写入。缺该成员时不影响其他分析分支 |
 | Kx.Repositories | `ICrudRepository<T,K>` 的 StageInsert、StageUpdate、StageDelete，首参是 Kx.Data.IWriteSet，其余参数按仓库声明 | N10 合法写者用法。缺该包仍独立分析 IDataWork |
 | Kx.Reliability | IAtomicStore 的 `Task<CommitResult> CommitAsync(Operation operation,Action<IAtomicWriter> stage,byte[] response,KxContext context)` | KXRELIABILITY001–003 基础入口 |
 | Kx.Reliability.Sqlite | ISqliteAtomicStore 的 `Task<CommitResult> CommitSqliteAsync(Operation operation,Action<ISqliteAtomicWriter> stage,byte[] response,KxContext context)`。Operation、CommitResult 属主包，两个入口的 KxContext 属 Core | KXRELIABILITY001–003 叶入口 |
 | Kx.Resilience | IResiliencePipeline 的 `Task<Attempt<T>> RunAsync<T>(CallSpec spec,Func<int,KxContext,Task<Attempt<T>>> invoke,KxContext context)`，Attempt 元数 1，KxContext 属 Core | 两条 KXRESILIENCE 共同入口 |
 | Kx.Resilience | `ResiliencePipeline(Options options,IClock clock,IResilienceTimer timer,IJitter jitter)` 及追加 `IReplayEvidence evidence` 的重载。IClock 属 Core。Options 以公开 API 中 13 个 int 参数构造，首参 MaxAttempts 默认 3 | KXRESILIENCE001 按所用重载 |
 | Kx.Resilience | `CallSpec(ReplaySafety Safety,string? StableKey)`、ReplaySafety.Never、`Attempt<T>.Observation` 的 Observation getter、Observation.Unknown | KXRESILIENCE002 |
+
+### N15 按可用签名安装规则
+
+PriceBook 不使用生成器，只给本项目安装分析器和 Core。对 `_ = scope.DisposeAsync()` 仍在 DisposeAsync 上报告 KXANA006。插件只携带规则，不提供任何领域实现。SupportedDiagnostics 是发布时已登记描述符的并集，不能因当前引用集改变。每次 CompilationStart 按上表独立绑定，只有满足当前分支条件才注册该分支的操作回调。共用回调只分派至已绑定规则。无 Kx 类型时允许有编译开始检查，不注册领域操作检查。未加载某个桥时禁止让同领域的基础规则一起失效。
+
+[Projection](projection.md) 是 Data 分支可选的同步消费者。`Kx.Data.Projection.ProjectionStore` 必须是该程序集的 public sealed class，返回与第二形参分别为同一程序集的 `Kx.Data.Projection.ProjectionStamp`、`Kx.Data.Projection.ProjectionImage`，第一形参精确等于当前 Data 的 IWriteSet。两程序集分别核对协议。认定对象仅为该实例方法的形参序号 0，具名实参换序仍按参数绑定。旧命名空间、同名异包、静态扩展、错返回值或 ref 参数都不能进入这个集合。没有绑定成功不等于已证明逃逸，KXDATA002 仍只在已规定的逃逸位置报告。测试必须同时观察绑定集合与实际诊断。
+
+分析器只作为 C# 编译资产直接安装。使用者打包后，下一层使用者要自行选择是否安装。局部移除一个领域包或分析器不能撤销协议在运行时的检查。发布方以同一份真实违规程序在启用和未启用插件时各编译一次，核对 SDK 载入、诊断和修复后输出。
 
 ## 首批规则
 

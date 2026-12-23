@@ -22,6 +22,7 @@ public interface IDataSession : IDisposable {
     string Tenant { get; }
     string Subject { get; }
     string SchemaFingerprint { get; }
+    long Generation { get; }
     long NowUnixMs { get; }
     IDataWork Work { get; }
     void RequireSchema(string fingerprint);
@@ -53,7 +54,7 @@ public interface IDataWork {
 
 ## 数据源、装配与资源归属
 
-静态输入为 `DataRoute(string Database,string Tenant,string Resource,long Generation,DataEngine Engine,string Fingerprint,IReadOnlyList<string> Compatible)`。Resource 只取部署内注册的逻辑槽。Generation 为正 long，每次重绑、迁移切换或恢复严格递增。每次构造复制全部列表与键，重复、非法名称、未知默认库、同租户同名多项均拒绝。不同租户可映射到同一个有租户约束的物理库。多库必须指明逻辑名，不按注册顺序回退。
+静态输入为 `public sealed record DataRoute(string Database,string Tenant,string Resource,long Generation,DataEngine Engine,string Fingerprint,IReadOnlyList<string> Compatible)`。Resource 只取部署内注册的逻辑槽。IDataSession.Generation 是开租约时捕获的同一 Generation，只读。子会话继承原值。Generation 为正 long，每次重绑、迁移切换或恢复严格递增。每次构造复制全部列表与键，重复、非法名称、同租户同名多项均拒绝。Resource 与 Database 采用相同格式，Tenant 非空，Engine 必须是已声明值，Fingerprint 与 Compatible 各项均为 64 位小写十六进制。空引用抛 ArgumentNullException，其余配置错误抛 ArgumentException。不同租户可映射到同一个有租户约束的物理库。多库必须指明逻辑名，不按注册顺序回退。
 
 ```csharp
 public interface IDataEndpoint {
@@ -92,54 +93,9 @@ public sealed record DataCompletion(IReadOnlyList<string> PrimaryNext);
 - 强读、带书签读和幂等核对绕过最终一致缓存。提交后数据库缓存失效由持久意图驱动，失效失败不能把成功改写为失败。 [Sessions 上游](https://developers.cloudflare.com/d1/best-practices/read-replication/)
 - 资源绑定、分区、提交器与指纹的部署表属于应用组合根。单库的 `orders` 逻辑名在不同 profile 可以指向 Local、D1 或 DO，禁止在同一作用域中切换。版本变更只影响新请求，撤销旧资源时将 active 置 false。
 
-### DA14 · 一个订单只有一个写入方，列表可跨对象查询
+### 静态绑定的边界
 
-**产品需求。** 订单服务需要并发修改不同订单，客服需要按买家跨对象翻页，刚完成付款的用户不能看到旧状态。单库能同时满足这些条件时保持现有单库装配。显式启用组合模式后，每个订单的唯一权威记录在一个 DO，D1 只保留可重建的查询投影。提交成功只确认 DO 内的业务行、恢复记录和发布意图。队列接受、D1 可见和回执核销分别取证。参考 [Spring Modulith 的发布登记与恢复](https://docs.spring.io/spring-modulith/reference/events.html)，将待办和来源变更落在同一个事务。按 [DO 私有存储](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)、[队列至少一次投递](https://developers.cloudflare.com/queues/reference/delivery-guarantees/) 和 [D1 单批事务](https://developers.cloudflare.com/d1/worker-api/d1-database/) 分设边界。
-
-以下公开契约由 Kx.Data 提供。record 均为 public sealed record class，枚举从零起。视图为可选实例，未启用时不分配队列或索引。每个来源逻辑库首版只绑定一个投影，一个物理表组只服务一对来源和索引。存量应用首次启用先停写，按当前聚合版本和删除记录初始化来源快照与空票表，再按重建流程构造目标，验证前禁止同时启用旧直写入口与新命令入口。订单实例 `new ProjectionPlan("orders","order_view","orders.snapshot",7)`。
-
-```csharp
-public sealed record ProjectionPlan(string Origin,string Index,string Destination,long Generation);
-public sealed record ProjectionStamp(long Generation,string Id,long Version);
-public sealed record ProjectionImage(string Id,long Version,string Group,long Sort,
-    bool Deleted,ReadOnlyMemory<byte> Value);
-public sealed record ProjectionAnchor(long Sort,string Id);
-public enum ProjectionSource { Index, Origin, Pending }
-public sealed record ProjectionHit(ProjectionSource Source,ProjectionImage? Item);
-public sealed record ProjectionPage(ProjectionSource Source,
-    IReadOnlyList<ProjectionImage> Items,ProjectionAnchor? Next);
-public interface IProjectionOrigin {
-    Task<ProjectionImage?> ReadAsync(string id,long generation,KxContext context);
-}
-```
-
-`public sealed class ProjectionStore` 的构造器为 `(ProjectionPlan plan,IDataSession session,IProjectionOrigin? origin=null)`。构造与每次使用检查会话、授权、Primary、声明库名、当前部署代际及表版本。索引端角色只允许查询或持受信消费权限的处理器应用事件，来源端角色只允许同一写集登记和核销。生产角色由组合根分开注入，不将索引写能力注入业务。下列成员均 public。
-
-| 入口 | 合同 |
-| --- | --- |
-| `ProjectionStamp Stage(IWriteSet writes,ProjectionImage image)` | 来源端只冻结同会话变更，必须与本次业务写共用 CommitAsync。返回的版本只在 Committed 或同请求 Duplicate 时对外可见。删除也递增版本并发布墓碑，禁止复用业务键 |
-| `Task<ProjectionHit> GetAsync(string id,ProjectionStamp? minimum)` | 先验权，再读 D1 Primary 的含墓碑记录。无 minimum 明确接受最终一致。带 minimum 要求同 ID、同代且版本足够，缺行或落后只回源同一个 DO 一次。回源仍低、无行、无端口或已证实暂时不可用则 Pending/null。达到水位的墓碑给实际来源与 null。拒绝、取消、过期均保持原错误。强制最新或权限判断只用来源，绝不根据 D1 决定写权限 |
-| `Task<ProjectionPage> ListAsync(string group,int size,ProjectionAnchor? after,ProjectionStamp? minimum)` | 每次重新授权组与水位键。带水位先查同一代 D1 主库该键含墓碑版本，未达到返回 Pending、空列表、无游标。已达或无水位才查询可见行，按 Sort DESC、Id DESC 严格续页，size=1..32，多取一条，下一锚点来自最后交付行。最多两次有序主库读，期间同代版本单调且租约保持有效。列表永不跨对象扇出，不承诺跨页快照 |
-| `Task<DataCommit> ApplyAsync(string key,ReadOnlyMemory<byte> original,ReadOnlyMemory<byte> payload)` | 只供索引消费入口，原帧与已验证 payload 来自同一个 Delivery。以 Scope=`projection.apply`、原消息 ID 和原帧原字节进入 Work。原子写入接收记录、核销凭据及目标行。无回复用空字节。确认冲突进入隔离，不擅自确认未知结果 |
-| `Task<DataCommit> ConfirmAsync(string key,ReadOnlyMemory<byte> payload)` | 仅允许受信核销任务在读到 D1 已提交的同租户、同代、同键、同内容凭据后调用。以 Scope=`projection.confirm`、原键及同一载荷进入来源 Work，精确删一张未核票并将待办减一，重复核销不再扣减。未取得凭据时禁止调用 |
-
-**固定路由与编码。** 两个库名不同。来源和索引分别开独立请求，禁止把 D1 绑定移交给 DO 写集。租户来自已验证上下文，受信资源目录按租户和来源逻辑名维护 256 个虚拟桶到对象逻辑槽的完整映射。对业务 Id 的 ASCII 字节做 FNV-1a 32，初始 2166136261，每字节先异或再乘 16777619，按 32 位无符号回绕，低八位为桶。`o1` 落桶 125。该算法仅用于分布。相同 Id 在不同租户映射不同对象。每个对象只服务同租户的登记桶，到达时再次检查桶、代际、授权和 Ready。路由选择在打开 DataRequest 前完成，本次仍只提交一条精确 DataRoute。应用不能把物理对象名当参数传入。D1 以租户为路由单元，每个租户一个索引目标。索引不能容纳单个租户时停止新增分配并报告容量，不进行无界多库扫描。
-
-* `Id`、`Group` 为 1..64 个 ASCII 字母、数字、`_.~-`。Generation 与 Version 为正 long，Sort 为非负 UTC 毫秒。Value 是应用已编码的完整只读快照，最多 2048 字节。投影 v1 按 `01, i64 Generation, u8 Id长度, Id, i64 Version, u8 Group长度, Group, i64 Sort, u8 Deleted, u16 Value长度, Value` 顺序，大端，Deleted 仅 0 或 1，墓碑保留键和排序元数据，Value 为空。拒绝截断、多余字节、未知版本、溢出。各入口立即复制可变字节。返回列表和行不借用数据库游标。
-* 消息键为 `p1.<代>.<版本>.<Id>`，前两个数用无前导零正十进制，余下全部字符是 Id。租户通过受信投递入口验证，禁止仅靠载荷恢复身份。A、B 的入口与投递物理队列分别为 orders-a、orders-b。发布侧在已验证的单租户作用域创建独立 QueueBus，逻辑目的 orders.snapshot 只绑定本租户队列。每条队列只能由该租户的授权生产者写入。接收侧按实际队列名静态登记 Source 和唯一租户，两个输入均为 reliability.effect v1。部署先核对写入权限及实际资源映射，错绑或同一源映射两租户禁止启用。运行时未知来源、批次身份与绑定不一致或者无法证明整批同租户时，在解码、查询、派发、Ack 或 Retry 前拒绝整批。同名业务键与消息键可以跨租户重复，故不靠帧或 ID 猜测租户。受保护的水位和列表锚点绑定来源、租户、主体、索引、代际、查询组、过滤条件和排序，撤权或换代即失效。裸记录只用于进程内。水位只能在发布响应前由受信层从已提交回执生成。带水位的详情和列表强制绕过缓存。若买家变更会影响可见性，先向权威授权源复核，禁止按旧索引列授权。不同命令重用同一键或同版本不同内容必须检出，绝不按到达次序覆盖。
-
-**交付协议。** 沿用现有 Data.Reliable 的操作表、直接计数守卫与 Outbox。领域事件包含完整投影，新版本可以跳过缺失的旧投影版本。增量事件禁止走本协议。
-
-1. 来源同一同步 stage 先登记业务 CAS，随后 Stage 依次预占一份在途容量、插入未核票、更新可重建来源快照、调用 `Publish(key,plan.Destination,payload,true)`。来源快照首次必须为 v1，之后严格递增一，所有 DML 必须直接影响一行。每笔只改一项业务聚合。只对已证明持久去重的目标开放。来源表、票、意图、操作和业务行共同回滚。SOFT DELETE 对应版本化墓碑。普通 CRUD 不隐式发布，开启投影的服务只导出显式命令入口，不再暴露绕行写仓库。
-2. Relay 用普通 `reliability.effect` v1 字节封套，复用首次 ID、时间和原载荷。队列接受不释放容量。接收端在已授权作用域核对 source、租户、代际、键和帧，再应用。目标单批先登记同键原帧，再写受目标代际约束的凭据，最后按版本 UPSERT。较旧行保留原值且登记旧消息已消费。同版本异文拒绝，所有权和冲突检查先于 Ack。Committed、同请求 Duplicate 才 Ack。Unknown 按原键、原帧在主库核对。输入非法、已证明冲突、旧代转持久隔离，隔离未确认不得 Ack。每次只处理一项。
-3. 经授权的核销任务按 (创建时间,键) 正序从来源分页取票，一次至多 8 项，读 D1 主库凭据后在新来源事件中逐项核销。缺凭据的票保留，下一轮从游标之后起查，到尾后回绕。每个来源事件处理一键。到达队列保留边界仍无消费凭据时查死信和原始投递记录。仅在复核授权、同键去重有效期和所有既往尝试后，按原消息键及完全相同的原帧由受审恢复流程重投。无法证明时进入人工核对，不复原为新命令。单个对象默认上限 256 份未核票，可下调至 1。满额时新命令有条件更新零行，直接守卫回滚，已提交的重复操作仍可查重。达到上限的 80% 向上取整或最老未核票达到 60 秒即报告滞后。观察项为未核票数、最老秒数、回源次数、Pending 次数、冲突数和重建位置，不带实体、租户或队列正文。未知、死信及恢复仅凭已验证回执消账，不按年龄删票。
-4. 运行时拒绝用 `data.stale`、`data.identity`、`data.schema`、`data.budget` 或 `data.unsupported`。只有强读和明确回滚证据足以确认容量用尽时返回 `data.projection_full`，其他失败保留原结果。损坏载荷报 `data.projection_format`，同版本异文报 `data.projection_conflict`，均不自动重试。Pending 是查询结果，不影响已经成功的命令。
-
-**分片与重建。** 容量以受信配置的每资源字节预算和实际更低的宿主上限为准。使用量达到 80% 或经核实的持续热点时由部署器生成迁移建议，禁止自动改变映射。热点定义为连续三个一分钟窗口内该桶对本对象的已准入命令占比 ≥80%，且每个窗口所有来源写命令数均 ≥100。缺测不推算命中。初始每租户的桶可共用对象。分裂以整桶迁移到另一个已登记对象，禁止把一个热点键拆给多个并行写者。共享对象要按桶导出完整业务、投影及恢复记录。若技术表缺少可靠的桶归属，先迁移整个对象，禁止猜测拆分。
-
-1. `Freeze → Drain → Copy → Compare → Activate → Verify` 由目标之外的部署日志按租户排他推进。阻断新写，排空在途与 Relay，逐项核对所有票、未知提交和外部回执，未决则停在 Drain。冻结旧写者后按桶、Id 升序从权威来源重新读取完整快照和墓碑。禁止由 D1 旧列表反建来源。
-2. 新索引以空库和新代际开始，按每批最多 64 行及共同字节和宿主限额的最小值写入，单批数据与批次检查点同一目标事务。检查点含来源快照标识、桶、末键、累计数、批号、内容摘要及目标代际。进程重启只认目标强读确认的连续前缀。若遇绑定变化或无法确认提交，按部署日志隔离。重新编码新代际，不发布任何新业务事件。旧代接收和核销记录作为只读对账材料保留。
-3. 逐租户逐键比对业务版本、完整投影字节与墓碑，验证权限和查询索引后才允许资源目录原子切换。切换前必须同步核验来源聚合与快照，来源继续写入时按新代编码，未变更的旧快照只供已核验的迁移读取和按新代重新封装，旧代载荷不得作为新事件。旧写者、书签、锚点、缓存和迟到消息全部失效。新读取及新写各验证一次。切换前失败可废弃隔离副本，旧代重新核验后恢复。切换后旧代保持只读，若新代已写，回退也要重新冻结、对账、以新代迁移，禁止直接切旧指针。
+Data 只负责把预先确定的 `(Database,Tenant)` 绑定到一个已登记目标，并为每次请求守住身份、代际、租约、预算和事务。主包不维护候选策略，不解释业务键或 SQL 表名，不执行部署，也不创建投影。`DataSources`、`DataRequest`、`LocalData` 的公开方法和类型名固定，前两个是 public sealed class，后者是 public static class。会话模拟、包装器和真实端口统一实现只读 Generation。禁止给未实现代际的适配器填默认值。领域包现有错误码 data.projection_full、data.projection_format、data.projection_conflict 仅在异常代码表中保留，主包不触发其处理逻辑。
 
 ## 事务、恢复与异常
 
@@ -170,9 +126,21 @@ SetRollbackOnly 在当前物理事务登记一次，只能置位；Nested 归独
 
 ## 生命周期与运维交接
 
-`dotnet kx db` 由 Boot.Tool 读取编译前部署清单与已经生成的 schema 快照，不引用应用程序集。`inspect` 只读历史、版本、结构漂移和资源资格；`plan` 生成有序、不可变的单资源尝试与批次清单；`apply` 只消费已经审核且摘要一致的 plan，逐资源落实 [SQL 部署日志](sqlite.md)；`verify` 强读历史、指纹及数据不变量；`restore-plan` 仅生成恢复对账清单，绝不发起平台回档。真实资源切换由部署方独立授权。具体字段和失败决策由下游实施表固定。
+运行应用只读取已批准的部署结果。采用工具管理的资源必须读取受信部署作业的最新 `verify` 输出。比对 `database、resource、engine、generation、bindingVersion、head、fingerprint` 与受信目录、目标版本、应用快照及已授权租户，只有 `action=verify、state=Ready、head=target` 且无未决冲突时才发布 DataRoute。部署方校验 bindingVersion 并在同一绑定的 active 回调中持续检查。仅靠 plan、inspect、apply 或历史 verify 不能放行。手工装配仍可直接提供等价的已验证路由，无工具运行依赖。未创建、Pending 或隔离状态在入口拒绝 data.provisioning，旧代或已失效的绑定版本拒绝 data.stale。独立 [Migrations](migrations.md) 工具持有 inspect、plan、apply、verify 和 restore-plan。应用只拿公开结果，启动、Open 与首次查询都不得执行迁移或擅自恢复。
 
 新 DO 在单独的受信供应操作注册资源，建库与验证完成才标记 Ready，未完成时请求拒绝 data.provisioning。旧 DO 唤醒先验资源代际和版本，只允许兼容读写；暂停或落后者隔离并由部署任务处理。恢复时在目标库之外先保留未决键、已终局副作用与当前授权版本，隔离写入和 Relay，切换资源代际并废止旧书签。恢复数据库后，按原键逐条比对外部终局与入站确认。无法证明的操作只能进入人工核对。禁止仅凭恢复后的空表重新付款、发送、调用工具或补发审批。复原不能撤销已经发生的外部效果。参见 [D1 时间点恢复](https://developers.cloudflare.com/d1/reference/time-travel/) 与 [DO 还原](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)。
+
+## 按需安装与旧提案迁移
+
+| 需求 | 唯一责任与交接 |
+|---|---|
+| 一座订单库，或多个逻辑名各绑定一个确定目标 | 直接安装 Data 及所选 SQL 提供方。仅使用原生 DSL 时连 Data 也可省去。Cloudflare 适配与可恢复提交分别按需安装 Data.Cloudflare 和 Data.Reliable |
+| 每租户有多个候选或从共享库切到专库 | [Routing](routing.md) 的 RouteDirectory 在开域前选择一个 DataRoute。静态单项调用方仍直接 new DataSources |
+| 同一租户按聚合键分库分表 | [Sharding](sharding.md) 的 ShardMap 先选桶、已登记资源与表组，交给 Data 的仍是一条 DataRoute。无按键分片的程序不安装 |
+| 跨对象订单查询 | [Projection](projection.md) 的 ProjectionStore 使用独立来源和索引会话。在授权完毕后按单资源提交和查询。投递、核销与查询回源彼此分开。单来源的投影可跳过路由和分片包 |
+| 业务仓库、迁移和测试宿主 | 分别在应用、部署和测试工程中引用。工具只在部署侧安装。仓库及其生成器不进入数据主包 |
+
+DA14 保留为组合应用的回归编号。对曾采用旧提案的调用方，原 ProjectionPlan、ProjectionStamp、ProjectionImage、ProjectionAnchor、ProjectionSource、ProjectionHit、ProjectionPage、IProjectionOrigin 与 ProjectionStore 移到 `Kx.Data.Projection` 命名空间和同名程序集。重编译消费端和分析器，删除指向旧程序集的类型假设。保持 v1 帧、业务键、SQL 表和未核票，不通过主包转发类型。未启用过投影的应用保持零表变更。已在用的部署先停写，导出并核对旧 256 桶映射、快照、历史操作、核销凭据与原帧。新映射、表槽或资源发生变化必须按新代搬迁和重建。仅程序集重编、持久定义完全相同时保留原代际，在预发布隔离环境重放完整回归后恢复。旧代未核对完毕禁止新旧写入口并存。
 
 ## 参考落点
 

@@ -2,6 +2,22 @@
 
 `Kx.Messaging` 仅引用 [Core](core.md)。`Kx.Messaging.Cloudflare` 直接引用 Core、Messaging、Kx.Cloudflare.Runtime，绑定队列名称、宿主提交状态和逐条确认。订阅在部署时声明。发布者不需要数据库、路由图或常驻消费者。持久去重和投递恢复见 [Reliability](reliability.md)。
 
+Kx.Messaging 各自声明唯一 `[assembly: AssemblyMetadata("Kx.Generation","1")]`。生成时只检查当前路径实际使用的运行库，未选桥不需安装或探测。
+
+## MSG20 · 最小发送路径
+
+仅由应用绑定已授权 transport、clock、ids 与下例 CountCodec。显式装配无需 worker、生成器、隔离库或消息处理器。保留 [Spring 发送模板](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-messaging/src/main/java/org/springframework/messaging/core/AbstractMessageSendingTemplate.java#L86-L107) 的目标选择和提交分离。默认目标来自静态契约，传输层仍须确认权限和实际配额。
+
+```csharp
+var codec = new CountCodec();
+var table = MessageTable.Create(b => b.Output<Counted>("stock","bin.counted",1,codec));
+var bus = new MessageBus(table,transport,clock);
+var counts = new MessageSender<Counted>(bus,"stock","bin.counted",1,clock,ids);
+var receipt = await counts.SendAsync(new Counted(7),verified);
+```
+
+`Kx.Messaging.MessageSender<T>(IMessageBus bus,string destination,string kind,int version,IClock clock,IIdSource ids)` 为 sealed，实现 IMessageSender&lt;T&gt;，参数按本页协议校验。普通 DTO 生成工厂返回此实现。与持久原帧共用目标时改由应用生成的适配器先编码，否则不得双重注册。只发消息的装配中 Input、Reason、IQuarantine、订阅者实例、Relay、策略、调度、SQL 与云队列适配均为零。只注册本地事件时也不构造 MessageTable 或 MessageBus。订阅消费与隔离是另一个入口，单条回执不证明消费成功。连接返回不明时向调用者保留原 Id 与 SubmittedUnknown，禁止自动提升级别或启用后台重试。
+
 ## 业务入口 · 发一条消息或通知本地订阅者
 
 在 worker 模板里加入以下声明即可生成收发端。例中货架号按一个无符号字节传输，0 是不参与盘点的占位值。外部真实队列、可信租户映射、死信和隔离库由部署提供。只需要进程内通知时，保留 EventListener 与 IEventPublisher 即可。

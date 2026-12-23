@@ -1,6 +1,6 @@
 # WASM · 编译器与宿主可替换契约
 
-2026-12-24。当前产品只有一个 Worker 编译目标 N，使用 [NetWasm.Sdk 0.17.1](https://www.nuget.org/packages/NetWasm.Sdk/0.17.1)、SharpFlare 0.2.1、SDK 11.0.101 和 net10.0-netwasm。C 是同一份 N 产物的真实部署验证。W1–W8 是测试编号。未来的运行时只在宿主适配边界考虑可替换性，不创建新目标、依赖或验收前置。没有 Kx.Wasm 运行时包。
+2026-12-24。当前产品只有一个 Worker 编译目标 N，使用 [NetWasm.Sdk 0.17.1](https://www.nuget.org/packages/NetWasm.Sdk/0.17.1)、SharpFlare 0.2.1、SDK 11.0.101 和 net10.0-netwasm。C 是同一份 N 产物的真实部署验证。W1–W9 是测试编号。未来的运行时只在宿主适配边界考虑可替换性，不创建新目标、依赖或验收前置。没有 Kx.Wasm 运行时包。
 
 ## 一份 Worker 业务源码和可替换的宿主 · W7
 
@@ -49,6 +49,12 @@ npm ci
 * manifest 以 `(module,operation,tfm,rid,sdk,compiler,adapter,compatibility_date,flags,environment)` 为精确键。保存 package/version、compile/runtime DLL 路径与 SHA-256、MVID、生成文件摘要、导入和导出名称及签名、桥协议版本、JS 资源、工具校验和、限制值、警告、观测来源。资格按下节完整候选身份查询，配置键本身不能放行。更换键的任一项创建新记录。
 * 每次宿主调用独立建立 context、作用域和句柄集合。取消发生在派发前则零次 I/O，派发后必须结算，提交结果不被取消覆盖。Promise 返回时匹配原 invocation 和未释放的 token，重复完成忽略且记录异常，过期回调不得操作新请求。实例被回收时丢弃内存作用域，恢复只读取经过验证的持久化状态。禁止假设线程、文件、定时器、网络套接字或 AsyncLocal 可用。
 * 主线先保持 N 的语义，变更按同编译器换 SDK、同宿主换编译器、同编译器换宿主三个独立对照执行。升级只在变更提案中以候选替换一个变量，成功后原子更新锁和唯一 N 定义。先比较同 TFM 的可移植 API，再比较实际被选中的 net10 与 net11 行为。差异追溯到相关模块和 [U01–U10](../sqlite/contracts/upgrades.tsv)。失败回退至上个通过的完整提交和工具清单。没有通过记录时保持未支持，禁止同一请求运行时切换后端。
+
+## W9 · 按入口比较实际构建资产
+
+`Cloudflare.Runtime` 和 `Cloudflare.Runtime.SharpFlare` 独立支持 CF16。前者无 Kx 项目依赖，后者只依赖前者及指定的上游实现。回执 Worker 不加载数据库 ABI。只有 D1 或 SQLite DO 消费者才显式安装 SQL 端口和 SQL 桥。一个入口同时需要两种能力时分别适配同一次调用的绑定，关闭后两侧都失效。禁止用一个同名端口模拟另一份 ABI。SQL 路径仍须 S3、S6、CF4、F10 和 F26 全部证明。
+
+每个入口的审核分开比较直接引用、还原的传递项目、实际编译与发布文件、生成绑定和宿主导入。恢复到工具缓存的 CLI、编译器服务及 SDK 文件不计为应用资源。产物中不允许有测试替身、管理客户端、迁移工具、通用编译器或 MCP 客户端。以审核通过的入口声明选择依赖，未授权能力即使未调用也阻断部署。升级只重建相应的适配器与宿主证据，对外契约保持版本化。
 
 ## 证据归属与不可测场景
 

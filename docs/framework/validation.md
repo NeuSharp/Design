@@ -136,6 +136,10 @@ try {
 * 仅代理拥有校验时对链的无效结果抛此异常。手工调用 ValidateAsync 仍直接得到 ValidationResult。业务侧通过显式 IViolationText 显示文字，找不到翻译回退 Code。异常或超时走原有 fault、unavailable、取消与截止路径，不生成虚构的问题。不得在捕获错误后再调验证器取字段。
 * HTTP、RPC 和 Hub 的入口所有权和既有投影不变。禁止序列化该派生异常或依据任意下游异常自动填充响应。仅验证步骤可将当前无效结果直接映射到协议允许的错误形状。并发请求即使 trace 相同也不能共享错误集。
 
+## VAL11 · 规则结果与展示分开
+
+Validation 持有规则、路径、错误预算和有序链。代码和路径属于可移植结果。应用在边界才查询 IViolationText，HTTP、RPC 和 Hub 各自构建传输错误。UI、文化包和配置来源均由消费者提供。同一封闭 T 只能选一个本地验证器，默认生成与显式替代遵循同键覆盖规则。静态绑定按声明类型，禁止根据值的运行时子类重新扫描验证器。
+
 ## 研究依据 · 2026-12-23
 
 - Spring Framework v7.1.1 的 [Validator](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/main/java/org/springframework/validation/Validator.java) 使用类型适用性与独立错误收集。[ValidationUtilsTests](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/test/java/org/springframework/validation/ValidationUtilsTests.java) 的 `validationUtilsNull`、`validationUtilsSunnyDay`、`validationUtilsEmptyOrWhitespace` 映射 VAL01，空白集合按 Kx 规则特化。主线 [6774ccd](https://github.com/spring-projects/spring-framework/commit/6774ccd8e29d35898ef2fa47073e86ade0fc0501) 所查文件一致。动态 DataBinder 的字段注入不适用，绑定由传输层生成。

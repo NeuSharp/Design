@@ -1,6 +1,6 @@
 # Kx.Rpc · 一个服务接口，两个标准入口
 
-`Kx.Rpc → Kx.Core` 只含服务标记、描述符和静态编解码端口。HTTP 映射在 `Kx.Rpc.Http → Core, Rpc, Http, Http.Sse, Streaming`，Hub 映射在 `Kx.Rpc.SignalR → Core, Rpc, SignalR, Streaming`。均指同名前缀 Kx 的包。服务接口程序集可独立发布，仅声明流方法才需引用 Streaming。生成按消费端显式选择。传输桥拥有 HTTP 或 Hub 的状态机，服务端不接受客户端序列化过来的 KxContext。
+`Kx.Rpc → Kx.Core` 只含服务标记、描述符和静态编解码端口。普通调用分别选 `Kx.Rpc.Http → Core, Rpc, Http` 和 `Kx.Rpc.SignalR → Core, Rpc, SignalR`。流式桥单独安装。均指同名前缀 Kx 的包。服务接口程序集可独立发布，仅声明流方法才需引用 Streaming。生成按消费端显式选择。传输桥拥有 HTTP 或 Hub 的状态机，服务端不接受客户端序列化过来的 KxContext。
 
 ## 订单客户端与服务端 · R-Orders
 
@@ -117,12 +117,47 @@ public interface ICatalog
 | 缺少目标桥、流程序集、请求的契约不可见或遗漏操作标记 | KXRPC005 |
 | Validation 的 FieldName 与 JsonPropertyName 或缺省线名不一致，或调用入口所需资源绑定与实际 DTO 名称不符 | KXRPC006 |
 
+### R-Isolation · 按选中接口的返回形状装配
+
+按每个 RpcGenerate 的接口和绑定生成。先完成接口与 DTO 检查，再对该接口全部 operation 求形状并集，不检查其他接口、项目里的任意 IAsyncEnumerable 或程序集加载顺序。RpcShape.Stream 枚举值本身不引入流依赖。没有自动探测或降级。
+
+| 返回形状 | 安装包与公开输入 | 成功产物 |
+| --- | --- | --- |
+| 仅 Task、Task&lt;T&gt;，HTTP | Rpc.Http，IRpcHttpChannel | 普通路由与客户端，ClientOnly 省略路由 |
+| 仅 Task、Task&lt;T&gt;，Hub | Rpc.SignalR，IRpcHubUnaryChannel | Invocation 与 Completion，调用方无 StreamAsync 实现义务 |
+| 含 Stream，HTTP | Rpc.Http.Sse，直接依赖 Core、Rpc、Http、Rpc.Http、Http.Sse、Streaming | 同一个 HTTP 客户端与路由表内增加 POST 和 SSE 映射 |
+| 含 Stream，Hub | Rpc.SignalR.Streaming，直接依赖 Core、Rpc、SignalR、Rpc.SignalR、Streaming | 同一个 Hub 客户端和方法表内增加 StreamInvocation 与 StreamItem |
+
+两列流包各自包含该传输的普通调用能力。对同一接口只为明确请求的绑定出代码。业务需要独立发布查询与订阅时，把两者声明为不同的服务接口并分别选择绑定。既有混合接口保持所有方法和路径。给同一 major 直接改变方法返回形状仍属破坏性变更。缺目标包或下列桥签名报 KXRPC005，定位请求该绑定的 RpcGenerate，不要求未选择的另一传输。遵守 [Generators](generators.md) 的单元规则，同编译同接口只有一个 UnitKey，任一请求失败则停发该接口全部角色，不能生成半份契约。其他独立接口的生成结果不变。手写路径可直接调用桥。
+
+下列 public static 方法归相应扩展包。命名空间与包名一致。T 为事件 Value，codec 使用 Rpc 已有闭合 IRpcJson，生成器仅选择调用位置。客户端参数 bodyJson 为 POST DTO，argumentsJson 为单元素数组。每个 WriteAsync 接收尚未 Guard 的源。
+
+```csharp
+// Kx.Rpc.Http.Sse
+public static class RpcSse {
+    public static IAsyncEnumerable<StreamEvent<T>> Read<T>(IRpcHttpChannel channel,
+        string target, string bodyJson, IRpcJson<T> codec, KxContext context);
+    public static Task WriteAsync<T>(IAsyncEnumerable<StreamEvent<T>> source,
+        IRpcJson<T> codec, IHttpOutput output, IClock clock, KxContext context,
+        Func<ValueTask> beforeEnd);
+}
+// Kx.Rpc.SignalR.Streaming
+public static class RpcHubStreams {
+    public static IAsyncEnumerable<StreamEvent<T>> Read<T>(IRpcHubChannel channel,
+        string target, string argumentsJson, IRpcJson<T> codec, KxContext context);
+    public static Task WriteAsync<T>(IAsyncEnumerable<StreamEvent<T>> source,
+        IRpcJson<T> codec, IHubExchange exchange, IClock clock, KxContext context);
+}
+```
+
+RpcSse.Read 和 RpcHubStreams.Read 按下文的状态与错误契约分别实现一次惰性订阅。HTTP 写委托 SseWriter 的六参重载。Hub 写包装一次 Guard，每项编码后等待 YieldAsync，只负责项及其枚举器。完成帧仍由 HubSession 在调用方关闭 scope 后写出。扩展包不自行开域或重试，取消、断线、游标与清理责任沿用下文。无流方法时不生成对这些类型的任何引用。即使应用因其他入口装有流包，也不改变单次调用的代码或 schema。
+
 ## 生成输出和数据
 
 1. Rpc 特性按完整接口元数据名和绑定类型分别增量处理。按 [Generators](generators.md) 角色 Contract、Codec、HttpClient、HttpServer、SignalRClient、SignalRServer 划分文件，每个角色的所有者均为接口完整元数据名，Codec 文件内类名以接口名作前缀。每个接口生成一份共用、按 operation ordinal 排列的只读 `RpcMethod` 清单及每个 DTO 的封闭 `IRpcJson<T>`。默认按绑定生成 `<Interface>HttpClient`、`<Interface>HttpServer`、`<Interface>SignalRClient`、`<Interface>SignalRServer`，位于接口命名空间下 `.KxGenerated`，类型均 internal sealed，方法 public。两绑定同时启用不能重复发射共用代码。生成和编译诊断不得读取其他生成器的输出。手写调用者可直接构造 RpcMethod、实现 IRpcJson、装配 HttpRoute 或 HubMethod。
 2. DTO 使用公开 sealed record class，单个公开构造器与同名可读 init 属性一一对应。闭合支持 string、bool、int、long、decimal、double、对应可空类型、嵌套 DTO、一维数组，不允许 object、反射多态或用户转换器。顶层 T 可为上述非空标量、数组或 DTO。字段名默认保持原名，显式重命名只接受 JsonPropertyName，配合 Validation 时须有相同 FieldName。名称为 1..48 个有效 UTF-16 单元，无控制字符。不依赖受运行时选项影响的命名规则。
 3. 直接生成 Utf8JsonReader 属性分支、构造器调用和 Utf8JsonWriter 代码，不反射，不依赖另一轮 JsonSerializable 扫描。每个属性单次取值，按线名 ordinal 输出。跨语言使用十进制字符串表示 Int64 与 decimal，long 最短有符号十进制，decimal 非指数、无多余尾零、小数点固定为点，零统一为 "0"。读取必须能无损转回并按同规则重写得到原串。int 用 JSON 整数，double 仅接受有限数。保持 null 与缺失语义，所有声明属性必须出现，可空属性允许显式 null。缺字段、重名、尾随字符、非法 UTF-8、孤立代理项、注释、溢出、非法标量形状一律拒绝 `rpc.payload`，未知附加字段在校验深度与重名后跳过，除非 GET 查询。默认最大深度 16、数组 1024、字符串 65536 UTF-16 单元，字节总量受更小的传输上限约束。整数测试比较精确文本与类型，不经 double。
-4. 生成服务器构造参数为 `KxRoot root, KxSlot<TService> slot, IClock clock, Func<string,object,KxContext,Task> validate`。此重载限无请求依赖。HTTP 与 Hub 另发末参为 `Func<string,object,KxScope,KxContext,Task> validate` 的重载，按 [VAL09](validation.md) 有请求级检查时只发此构造器。绑定后传固定 operation、DTO 引用、当前 scope 与 scope.Context，组合根按 operation 静态转型、从该 scope 取得链，禁止动态解析类型。无校验操作也须有显式空分支，未知操作拒绝。失败抛 validation.invalid 或 validation.unavailable，结构化错误通过调用级输出适配器提供，禁止静态共享。HTTP server 暴露 `HttpRoute[] Routes()`，SignalR server 暴露 `HubMethod[] Methods()`。传输入口先授权，生成层开 scope、绑定和验证、调用 scope.Get(slot)。验证时未触发服务构造。对流保持 scope 到最后一次 DisposeAsync。Aop 已有同名入口绑定时只执行一次。HTTP 将原始序列和关闭 scope 的回调交给 SseWriter。Hub 由生成 handler 枚举一次 Guard 并逐项 await YieldAsync，清理成功后才正常返回给 HubSession。显式保存首个调用、写入或取消错误，依次等待枚举器（含内部链接）、scope 关闭，再由入口释放调用 lease。每步均须尝试，有主错时清理错误单独诊断；仅清理失败时不得报告成功，已提交的输出遵守传输边界。
+4. 生成服务器构造参数为 `KxRoot root, KxSlot<TService> slot, IClock clock, Func<string,object,KxContext,Task> validate`。此重载限无请求依赖。HTTP 与 Hub 另发末参为 `Func<string,object,KxScope,KxContext,Task> validate` 的重载，按 [VAL09](validation.md) 有请求级检查时只发此构造器。绑定后传固定 operation、DTO 引用、当前 scope 与 scope.Context，组合根按 operation 静态转型、从该 scope 取得链，禁止动态解析类型。无校验操作也须有显式空分支，未知操作拒绝。失败抛 validation.invalid 或 validation.unavailable，结构化错误通过调用级输出适配器提供，禁止静态共享。HTTP server 暴露 `HttpRoute[] Routes()`，SignalR server 暴露 `HubMethod[] Methods()`。传输入口先授权，生成层开 scope、绑定和验证、调用 scope.Get(slot)。验证时未触发服务构造。对流保持 scope 到最后一次 DisposeAsync。Aop 已有同名入口绑定时只执行一次。HTTP 通过 RpcSse 把原始序列和关闭 scope 的回调交给 SseWriter。Hub 由生成 handler 调用 RpcHubStreams.WriteAsync，后者枚举一次 Guard 并逐项 await YieldAsync，清理成功后才正常返回给 HubSession。显式保存首个调用、写入或取消错误，依次等待枚举器（含内部链接）、scope 关闭，再由入口释放调用 lease。每步均须尝试，有主错时清理错误单独诊断；仅清理失败时不得报告成功，已提交的输出遵守传输边界。
 5. 服务器资源权限若依赖 DTO 字段，先检查大小和语法，用同一生成读取器提取规范 ID。HttpAdmission 在请求内接收可重读的有界字节副本，HubAdmission 接收 HubCall；最终方法复核资源和执行 DTO 一致性。跨租户入口禁止使用客户端提供的上下文或 TraceId 代替身份校验。重启订阅建立新入口，取消订阅不取消持久任务。
 
 ## 客户端与桥接
@@ -135,7 +170,8 @@ DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其�
 | --- | --- |
 | Kx.Rpc.Http.IRpcHttpChannel | `Task<RpcResponse> SendAsync(string verb, string target, string? bodyJson, string accept, KxContext context)` |
 | Kx.Rpc.Http.RpcResponse | `sealed record RpcResponse(int Status, string? ContentType, IHttpBody Body)` |
-| Kx.Rpc.SignalR.IRpcHubChannel | `Task<string?> InvokeAsync(string target, string argumentsJson, KxContext context)` 和 `IAsyncEnumerable<string> StreamAsync(string target, string argumentsJson, KxContext context)` |
+| Kx.Rpc.SignalR.IRpcHubUnaryChannel | `Task<string?> InvokeAsync(string target, string argumentsJson, KxContext context)` |
+| Kx.Rpc.SignalR.IRpcHubChannel | 继承 IRpcHubUnaryChannel 并增加 `IAsyncEnumerable<string> StreamAsync(string target, string argumentsJson, KxContext context)`。沿用 BCL 形状。采用显式接口实现时，把 Clock 和 InvokeAsync 的限定类型改为 IRpcHubUnaryChannel，StreamAsync 仍在 IRpcHubChannel |
 
 * GET 仅允许 Unary，request 必须是非空、扁平、不可空标量属性 DTO，无请求体。字段按线名 ordinal，键值均以 UTF-8 对 RFC3986 非 unreserved 字节做大写百分号编码。bool 为 true/false，double 为 invariant round-trip，string 保持原值。拒绝额外字段、重复键、缺失键与非法标量，禁止隐含 query/body 合并。POST 使用单一 JSON 对象，Content-Type application/json，禁止携带查询参数。无自动重试。响应为 Unary 200 JSON、Void 204、Stream 200 text/event-stream，Stream 只用 POST 加 fetch reader，浏览器原生 EventSource 仅用于普通 HTTP GET 流。SSE 映射见 [HTTP](http.md)。此版 RPC 恢复位置由请求 DTO 显式提供，不另接受 Last-Event-ID，避免双重位置。
 * Hub 调用使用标准 Invocation 或 StreamInvocation，arguments 为仅含一个 DTO 的数组，context 不计入参数。Completion 缺 result 表示 Void，有结果必须符合声明。流式走 StreamItem，item 形如 `{"sequence":"1","kind":"item","value":{},"cursor":null}`，Cursor 为 null 时也保留键。对应 SSE 的 sequence、event、value、id。跨两种映射共用 StreamPump.Guard，同一侧仅包一次。Kx.SignalR 的独立上传流和反向调用不伪装成 HTTP 操作。

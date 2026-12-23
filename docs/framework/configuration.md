@@ -187,6 +187,10 @@ ConfigInspection report = new ShopBinder().Inspect(candidate, clock, start);
 * Run 先检查与 Store 相同的匿名身份和时钟。复用 Store 的输入复制、完整合并、生成绑定、可选 check 和停止检查顺序，检查只接收绑定完成的同一强类型对象，其中 SecretRef 仅含声明名，不读秘密。校验组合与部署时一致，由发布器传入同一个同步校验链，不能用省略校验的记录放行要求校验的根。失败仅返回第一个固定码，Origins 为空。已知路径的 format 标最高胜出层，missing 标 Absent，已知列表的 index 标首次出错层，错误路径仅取声明中的规范字段或列表名。其他错误路径和层均空。传入非匿名上下文抛 configuration.scope，真实取消与截止原样传播，这三类均无报告。其他失败报告保留候选 Revision。完成正式校验次序后 Revision 非正报 configuration.stale，已发布版本的比较留给正式发布。
 * 预检不能改变线上版本、启动应用或代替正式刷新。失败先按 ErrorPath 和 ErrorLayer 修正对应声明或候选，重新检查所有可部署 profile。正式刷新仍按版本和输入规则重新核验。
 
+## CFG12 · 配置与宿主解耦
+
+配置根声明、顺序覆盖、绑定、不可变快照、秘密名称和开关由 Configuration 持有。宿主适配的所有 ICfEnvironment 签名及 WorkerSources 类型只在 Cloudflare.Configuration。应用以 IConfigSource、IConfigBinder 和可空检查器构造实例，手写转换无需生成器。检查器把 Validation 结果收敛成布尔，不把规则、语言或传输协议反向引到配置层。部署选择一个来源，缺必需变量时按原绑定规则拒绝，禁止自动切换到进程环境。
+
 ## 上游与测试映射 · 2026-12-23
 
 - [Spring Boot v4.2.1 Binder.findProperty](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/main/java/org/springframework/boot/context/properties/bind/Binder.java) 按既有优先顺序首次命中。[BinderTests](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/test/java/org/springframework/boot/context/properties/bind/BinderTests.java) 的 `bindToValueWhenMultipleCandidatesShouldReturnFirst` 对应 CFG01。Kx 低到高合并，测试最终值一致。[ValidationBindHandlerTests](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/test/java/org/springframework/boot/context/properties/bind/validation/ValidationBindHandlerTests.java) 的 `bindShouldValidateNestedProperties` 对应 CFG04。主线 [4f153f0](https://github.com/spring-projects/spring-boot/commit/4f153f065644f55e201867b43911c63b482cc8ea) 所查文件相同。刻意排除宽松别名和错误中的原值。

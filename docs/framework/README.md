@@ -1,6 +1,6 @@
 # Kx · 面向 C# WASM AOT 的模块化企业框架
 
-**先读[产品需求与交付条件](product.md)** · [31 项用户结果与验收追踪](requirements.tsv) · [17 条跨模块场景](flows.tsv)
+**先读[产品需求与交付条件](product.md)** · [39 项用户结果与验收追踪](requirements.tsv) · [22 条跨模块场景](flows.tsv)
 
 设计基线为 2026-12-23。目标是覆盖 Spring 企业生态的装配、应用入口、数据与事务、通信、可靠执行、集成、AI 与测试能力。首选 Cloudflare，运行时按需装配。标准协议、官方客户端和经验证的宿主实现优先。每个模块按下表独立审查。SQL 是优先验证的数据边界。租户与角色模型、计费、业务工作流和企业 Agent 产品由应用拥有。
 
@@ -29,7 +29,7 @@
 
 ## 决策与依赖边界
 
-[项目图](packages.tsv) 是 59 个拟议项目在 Kx 内部的**直接引用**清单，项目名统一补 `Kx.`。每行只属于一个工作单元，`-` 表示无内部依赖。三方包版本和条件按模块页。图只约束设计，尚未构建这些项目。图中包括编译期资产与工具，不能从行数推断发布包数。
+[项目图](packages.tsv) 是 76 个拟议项目在 Kx 内部的**直接引用**清单，项目名统一补 `Kx.`。每行只属于一个工作单元，`-` 表示无内部依赖。三方包版本和条件按模块页。图只约束设计，尚未构建这些项目。图中包括编译期资产与工具，不能从行数推断发布包数。
 
 ```mermaid
 flowchart BT
@@ -45,7 +45,16 @@ flowchart BT
   App --> Adapters[宿主与协议适配包]
   Adapters --> Services[Http / Rpc / SignalR]
   Adapters --> CF[Cloudflare.Runtime]
-  CF --> Ports[Cloudflare.Abstractions]
+  Host[Cloudflare.Runtime.SharpFlare] --> CF
+  DB[Sqlite.Cloudflare] --> Ports[Cloudflare.Abstractions]
+  Shard[Data.Sharding] --> Route[Data.Routing] --> Data
+  Proj[Data.Projection] --> Data
+  ScheduleJob[Scheduler.Execution] --> Scheduler --> Core
+  ScheduleJob --> Execution
+  Chunk[Batch.Execution] --> Batch --> Core
+  Chunk --> Execution
+  Remote[AI.Mcp] --> AI
+  Management[Cloudflare.Management] --> Core
   Gate --> Core
   Services --> Core
   Harness --> AI --> Streaming --> Core
@@ -54,7 +63,6 @@ flowchart BT
   Integration --> Messaging
   SqlStore[Reliability.Sqlite] --> Reliability
   SqlStore --> Sqlite
-  DB[Sqlite.Cloudflare] --> Ports
   DB --> Sqlite
   Testing -.测试引用.-> Core
 ```
@@ -75,8 +83,8 @@ flowchart BT
 | [Cache](cache.md) | 作用域、失效、并发填充、本地与 KV | F06 |
 | [Generators](generators.md) | 增量生成、DI 图、输出确定性、代码膨胀控制 | F07 |
 | [Analyzers](analyzers.md) | 静态误用诊断、错误定位与重复报告 | F08 |
-| [Sqlite](sqlite.md) | jOOQ 写法、类型与行为、三种执行环境、迁移 | F09 |
-| [Cloudflare](cloudflare.md) | 运行时绑定、休眠和管理客户端 | F10 |
+| [Sqlite](sqlite.md) | jOOQ 写法、类型与行为、三种执行环境和离线快照 | F09 |
+| [Cloudflare](cloudflare.md) | 运行时绑定、休眠和调用生命周期 | F10 |
 | [Providers](providers.md) | 对象存储、条件请求、多段上传、分页 | F11 |
 | [Http](http.md) | 路由、请求响应、内容协商、SSE | F12 |
 | [Rpc](rpc.md) | C# 契约、静态客户端、HTTP 与 Hub 分派 | F13 |
@@ -85,23 +93,33 @@ flowchart BT
 | [Messaging](messaging.md) | 消息标识、逐条确认、重投与隔离 | F16 |
 | [Reliability](reliability.md) | 单库原子域、幂等、Outbox、Inbox 和未知提交 | F17 |
 | [Resilience](resilience.md) | 重试、熔断、预算、公平性和准入 | F18 |
-| [Execution](execution.md) | 任务、定时、批处理、租约、恢复和补偿 | F19 |
+| [Execution](execution.md) | 持久任务、租约、恢复和补偿 | F19 |
 | [Integration](integration.md) | 路由、转换、拆分、聚合、可靠连接器 | F20 |
 | [Diagnostics](diagnostics.md) | 跟踪、指标、脱敏、故障隔离 | F21 |
 | [Usage](usage.md) | 用量、价格版本、估算与供应商结算 | F22 |
-| [AI](ai.md) | 模型、工具、MCP、检索、流和用量 | F23 |
+| [AI](ai.md) | 模型与工具接口，可选检索、供应商和用量适配 | F23 |
 | [Harness](harness.md) | 会话、状态机、工具预算、子任务与恢复 | F24 |
 | [Testing](testing.md) | 时钟、ID、故障脚本、独立消费者和测量标准 | F25 |
 | [WASM 兼容性](wasm.md) | 当前 NetWasm 的锁定构建、宿主运行与升级边界 | F26 |
 | [Python 文档 CI](ci.md) | Plan 和 Design 的选择、校验和跨仓一致性 | F27 |
 | [Serialization](serialization.md) | 可选静态 UTF-8 DTO 编解码、数值精度与版本互通 | F28 |
 | [Boot](boot.md) | 新建 Shop、静态装配、默认项让位、解释报告、启动与关停 | F29 |
-| [Data](data.md) | 请求级会话、数据源与事务、可靠写入、迁移和回档 | F30 |
+| [Data](data.md) | 请求级会话、单资源事务、可靠写入和恢复准入 | F30 |
 | [Repositories](repositories.md) | Schema 先编译，业务接口生成查询、投影、分页与并发控制 | F31 |
+| [Routing](routing.md) | 已授权租户到单资源的精确路由、代际和缺省拒绝 | F32 |
+| [Sharding](sharding.md) | 桶到库与受信表槽的映射、迁移、写屏障和核对 | F33 |
+| [Projection](projection.md) | 跨对象查询模型、重放、删除、确认、水位和重建 | F34 |
+| [Migrations](migrations.md) | 独立部署工具、历史核对、中断接管和开写准入 | F35 |
+| [Scheduler](scheduler.md) | UTC 触发、漏跑策略、单机回调与可选持久游标 | F36 |
+| [Batch](batch.md) | 内存分页、分区、跳过上限与可选原子检查点 | F37 |
+| [MCP](mcp.md) | 显式客户端、目录审核、调用授权与断线核对 | F38 |
+| [Management](management.md) | 独立运维宿主、只读清单与分页授权 | F39 |
 
 ## 端到端回归
 
-[十七条场景](flows.tsv) 逐条记录起始状态、故障插入点、持久结果与恢复。E01 覆盖授权读取，E02 验证条件更新和投递，E03 比较两种流式传输，E04 检查可靠聚合，E05 恢复工具调用，E06 校验对象存储与隔离，E07 替换工具链，E08 升级持久状态版本，E09 独立验证文档迁移。E10 验证模板到两个入口，E11 验证仓库、原子写与投递，E12 验证迁移中断及回档后的外部对账，E13 将三个独立应用的替身与恢复记录隔离。E14 复核跨对象查询，E15 接入已有工程，E16 覆盖回执读取与客户端，E17 检查值班查询是否带来新副作用。每条路径都引用 F 编号，覆盖全部 31 个工作单元。它们是联合消费者，不是生产引用。
+[二十二条场景](flows.tsv) 逐条记录起始状态、故障插入点、持久结果与恢复。E01 覆盖授权读取，E02 验证条件更新和投递，E03 比较两种流式传输，E04 检查可靠聚合，E05 恢复工具调用，E06 校验对象存储与隔离，E07 替换工具链，E08 升级持久状态版本，E09 独立验证文档迁移。E10 验证模板到两个入口，E11 验证仓库、原子写与投递，E12 验证迁移中断及回档后的外部对账，E13 将三个独立应用的替身与恢复记录隔离。E14 复核跨对象查询，E15 接入已有工程，E16 覆盖回执读取与客户端，E17 检查值班查询是否带来新副作用。每条路径都引用 F 编号，覆盖全部 31 个工作单元。它们是联合消费者，不是生产引用。
+
+[按需安装与功能交接](product.md#按需安装与功能交接)标出每项能力的最小组合和原验收去向。E18 验证整桶迁移，E19 验证定时导入和作业恢复。E20–E22 分别验证远程工具、管理清单与部署命令，独立验收 M 和 A。
 
 ## 真实组合的恢复边界
 

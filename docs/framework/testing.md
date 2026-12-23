@@ -6,6 +6,21 @@
 
 ## 公开契约与时序规则
 
+### T12 已有测试工程只验证时钟
+
+PriceBook.Tests 是已有的测试工程，只需可控时钟和可重复 ID。测试项目直接安装 `<PackageReference Include="Kx.Testing" PrivateAssets="all" />`，由中央版本表锁版本，应用依赖保持原样。包位于 `src/Kx.Testing/`，双目标 net10.0、net11.0，仅依赖 Kx.Core。可在普通控制台里调用下列断言，不需要 Boot、框架测试适配器、编译插件、友元或模板。
+
+```csharp
+var clock = new Kx.Testing.ManualClock(1000);
+var ids = new Kx.Testing.ScriptedIds(new[] { "p1", "p2" });
+clock.Advance(5);
+if (ids.NewId() != "p1" || ids.Remaining != 1 ||
+    clock.UtcNowUnixMs != 1005 || clock.ElapsedMs != 5)
+    throw new InvalidOperationException("price.fixture");
+```
+
+只在需要测试应用装配时才将这些对象接入 T09。切片入口、替身和进程脚本归具体应用测试项目。Boot.Tool 只负责选择、启动和验收，不把 CLI、数据库驱动、Worker 绑定或领域工厂封入 Testing。即使加入 PrivateAssets，生产项目仍不允许直接或间接引用 Testing，该属性只控制下游传播。生产包与发布目录、运行时图、编译期引用分别检查。撤掉整个测试项目后原应用仍能独立还原、编译和运行。
+
 ### T09 · 从空目录只运行一个业务切片
 
 按 [Boot](boot.md) 的工具约定，`dotnet kx new Shop --starter ai` 后进入 Shop，运行 `dotnet tool restore`、`dotnet kx build`，再运行 `dotnet kx test-slice app` 和 `dotnet kx test-slice ai`。每个模板提供 app 和下表相应切片，minimal 只有 app。下表所列跨模块链路按实际启用项验证，空白模板以 Boot 表中的最小功能为准。未生成的名称在访问项目文件前拒绝，禁止回退到全量测试。模板提供 tests/ai/Program.cs 的入口，用户只需增加用例与明确断言。
@@ -36,11 +51,11 @@ test.Complete();
 | jobs | 调度、检查点、Outbox、Relay | 独立存储和效果桩，提交丢确认恢复后业务效果一次 |
 | ai | 模型路由、工具目录、助手、会话 | ScriptedModel 和独立会话，核对 2 次模型、1 次工具、1 次提交，无真实调用 |
 
-空模板先独立跑 app 和自带切片。再从各自的新副本加入领域样例，重复 build、app 与同名切片，不把选配依赖加到所有模板。worker 的普通 Stock 和持久 Inventory 分两份副本，避免同一 stock 三元组被登记两次。可靠路由用独立 incoming 源。jobs 的 Health、Load 与提交后事件分别跑独立用例，后者显式接 Local、Reliability.Sqlite 和相应数据桥。ai 将单问 ChatClient 和购物会话分例计数，表中的 2、1、1 仅限一轮 HA-15，另跑 HA-16 的持久宿主。所有扩展从真实应用声明进入，只替换外层端口。测试夹具按本次 Namespace 隔离，生产默认缺失的远程能力由显式拒绝的产品端口占位，绝不能运行脚本或读取测试常量。
+模板先独立跑 app 和自带切片。基线以 [Boot 的六组引用](boot.md) 为准。上表中数据迁移、RPC 或 Hub、消息集成、作业调度、Relay 和持久助手均为扩展验收，不能成为切片运行器的强制安装项。再从各自的新副本加入领域样例，重复 build、app 与同名切片，不把选配依赖加到所有模板。worker 的普通 Stock 和持久 Inventory 分两份副本，避免同一 stock 三元组被登记两次。可靠路由用独立 incoming 源。jobs 的 Health、Load 与提交后事件分别跑独立用例，持久调度需显式选择 Scheduler.Execution 和 DurableSchedules，持久分块另加 Batch.Execution，后者显式接 Local、Reliability.Sqlite 和相应数据桥。ai 将单问 ChatClient 和购物会话分例计数，表中的 2、1、1 仅限一轮 HA-15，另跑 HA-16 的持久宿主。所有扩展从真实应用声明进入，只替换外层端口。测试夹具按本次 Namespace 隔离，生产默认缺失的远程能力由显式拒绝的产品端口占位，绝不能运行脚本或读取测试常量。
 
 ### T10 · 构建隔离和替换规则
 
-与 [WebMvcTypeExcludeFilter](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-webmvc-test/src/main/java/org/springframework/boot/webmvc/test/autoconfigure/WebMvcTypeExcludeFilter.java#L82-L98) 和[指定控制器的测试](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-webmvc-test/src/test/java/org/springframework/boot/webmvc/test/autoconfigure/WebMvcTypeExcludeFilterTests.java#L41-L74) 对照，只激活切片指定入口，保留其生产依赖。每个切片是 `tests/<slice>/Slice.csproj` 的 net11.0 自检控制台，保留 SDK 默认 `UseAppHost=true`，直接引用 Testing 和 `src/Shop/Shop.csproj`。应用只在该次构建向 `Shop.Tests.<slice>.Runner` 授予 InternalsVisibleTo。测试项目可调用内部 App。每个应用替换点用 `#if KX_SLICE_AI` 等条件明确二选一的 KxBind 或 KxProvide。需要编进应用的专用端口放在 tests/ai/Ports 下，由应用条件包含，Slice 项目排除这部分源码。端口只引用产品接口，禁止应用引用 Testing。ai 切片专用的 `SlicePorts.Bind(IClock clock)` 返回 IDisposable，单用例进程内只允许一个活动绑定，二次绑定拒绝。应用在该构建通过 `[KxProvide("testClock", KxLife.Singleton)] internal static IClock TestClock() => SlicePorts.Clock;` 使默认时钟退让。未绑定即取值失败。先释放 host 再释放 binding 并清空引用。禁止跨用例、跨租户共享状态。
+与 [WebMvcTypeExcludeFilter](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-webmvc-test/src/main/java/org/springframework/boot/webmvc/test/autoconfigure/WebMvcTypeExcludeFilter.java#L82-L98) 和[指定控制器的测试](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-webmvc-test/src/test/java/org/springframework/boot/webmvc/test/autoconfigure/WebMvcTypeExcludeFilterTests.java#L41-L74) 对照，只激活切片指定入口，保留其生产依赖。每个切片是 `tests/<slice>/Slice.csproj` 的 net11.0 自检控制台，保留 SDK 默认 `UseAppHost=true`，直接引用 Testing（PrivateAssets=all）和 `src/Shop/Shop.csproj`。应用只在该次构建向 `Shop.Tests.<slice>.Runner` 授予 InternalsVisibleTo。测试项目可调用内部 App。每个应用替换点用 `#if KX_SLICE_AI` 等条件明确二选一的 KxBind 或 KxProvide。需要编进应用的专用端口放在 tests/ai/Ports 下，由应用条件包含，Slice 项目排除这部分源码。端口只引用产品接口，禁止应用引用 Testing。ai 切片专用的 `SlicePorts.Bind(IClock clock)` 返回 IDisposable，单用例进程内只允许一个活动绑定，二次绑定拒绝。应用在该构建通过 `[KxProvide("testClock", KxLife.Singleton)] internal static IClock TestClock() => SlicePorts.Clock;` 使默认时钟退让。未绑定即取值失败。先释放 host 再释放 binding 并清空引用。禁止跨用例、跨租户共享状态。
 
 工具只接受上表枚举，向切片还原、构建和运行传递 `-p:KxSlice=ai` 等全局属性。保留 default profile，隔离生产目录与 obj、bin 下的 app、ai 等切片目录，排除全部 obj/** 和 bin/** 源码通配。未参与切片的入口不得预热，未替换的远程端口拒绝调用。切片构建禁止 pack/publish。T10 交替构建后检查产物和真实负例，不能靠改测试结果标记隔离。
 

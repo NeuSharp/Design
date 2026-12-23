@@ -31,7 +31,7 @@
 | --- | --- | --- |
 | Core | Kx.Generated.KxComposition | Composition，根类。只处理该根的 KxBind、KxProvide、KxDecorate、KxExport、KxFrom |
 | Aop | KxProxy | Proxy，接口。KxUse 和 UseService 选中的策略只生成到该代理。读取 Kx.Cache.Cacheable、Kx.Cache.CacheEvict、Kx.Resilience.Resilient 及验证标记，不另立根 |
-| Boot | KxApplication，根内 UseStarter、UseService 和 Kx.Configuration.UseSettings，按显式引用读取 KxStarter、StarterDefault | Application，Kx.Generated.App，须同标 KxComposition |
+| Boot | KxApplication，根内 UseStarter、UseService 和 Kx.Configuration.UseSettings，按显式引用读取 KxStarter、StarterDefault，Kx.Cache.UseMemoryCache 只影响有缓存请求的根 | Application，Kx.Generated.App，须同标 KxComposition |
 | Repositories | Repository，方法上的 RepositoryQuery 仅随接口读取 | Implementation，仓库接口。完整选择器 Kx.Repositories.RepositoryAttribute、Kx.Repositories.RepositoryQueryAttribute |
 | Configuration | ConfigRoot | Binder，配置类型 |
 | Validation | ValidateObject、ValidateCall | Validator，DTO。CallValidator，方法所属接口 |
@@ -43,9 +43,23 @@
 | Rpc | 程序集上的 RpcGenerate | Contract、Codec 及选中的 HttpClient、HttpServer、SignalRClient、SignalRServer，所有者均取契约接口 |
 | Messaging | MessageBinding、MessageOutput、MessageContract、MessageListener、EventListener、Kx.Reliability.InboxListener、Kx.Reliability.AfterCommit、Kx.Reliability.AfterCommitTo、Kx.Reliability.Sqlite.SqliteInboxListener | MessageDispatch，@assembly |
 | Integration | RouteGraph、IntegrationFlow | RoutePlan，声明图的类型，RouteStage 只在所属根内查找。IntegrationFlow 唯一例外是读取直接标记类 Build 的表达式体 IOperation 静态调用链，禁止执行或追入其他方法 |
-| Execution | JobStep、CompensationStep、Job、Scheduled、Step、Chunk | JobTable，@assembly |
+| Execution | JobStep、CompensationStep、Job、Step、Kx.Scheduler.Scheduled、Kx.Batch.Execution.Chunk，程序集标记 Kx.Scheduler.Execution.DurableSchedules 只修改已有 Scheduled | JobTable，@assembly |
 | AI | KxTool | ToolInvoker，静态声明类。ToolCatalog，@assembly |
 | Harness | KxAgent | AgentTable，@assembly |
+
+### G09 共享字段模型
+
+`src/Kx.Generators/Pipeline/DtoShape.cs` 由生成器模块维护。按本页 Change DTO 的字段约定，将用户声明或已编译引用投影为含类型身份与有序字段的不可变值，每字段保留成员身份、字段名、类型、可空性、顺序和原始特性常量。位置另走诊断支路。Rpc、Http、SignalR、Serialization 分别调用这个公共读取器，独立校验各自协议，不跨领域目录调用，也不等待另一域发射。已声明 KxJson 的字节定义归 Serialization。共享读取器不生成 codec、不决定传输、不引用任何 Kx 运行库。
+
+### G16 一个驱动，按用户声明选择输出
+
+应用直接引用一个 `Kx.Generators` 即获得上述 17 个特性的编译能力。保留单个 DLL 是为了让跨域名称、依赖失效与组合根只仲裁一次。程序集包含各特性编译逻辑，不能据此声称没有装入这些逻辑。按需指应用挑选运行库、输入和输出，禁止运行时传递或额外插件发现。每个领域维护自己目录内的声明读取、签名核对、值模型、输出和最小夹具。跨目录只通过驱动的不可变输入和输出约定交换数据。构建驱动本身不还原领域包，登记和空输入的成本也要测。
+
+1. 使用者在消费项目直接指定 `<PackageReference Include="Kx.Generators" PrivateAssets="all" />`。由中央版本表锁定版本。空工程只允许协议要求的 PostInit 标记和 Roslyn 的嵌入定义，不得为未命中的模块解析可选签名、登记输出或报缺包。对 `PriceBook` 只声明普通 KxComposition、一个 KxBind 和一个 KxExport 时，只增加一份 Core/Composition。间接引用程序集、额外 SDK 内置生成器和目录中碰巧存在的配置不能开启其他功能。
+2. 运行库以声明的实际符号及其程序集识别。Roslyn 的元数据引用不能证明 NuGet 引用是直接的。包安装面由 SDK 消费测试核对，语义选择只看显式标记与所需的完整签名。不要预先对整张表做版本检查。普通 HTTP、Hub、RPC 调用没有流依赖。只有声明响应流的 HTTP 需要 Http.Sse 和 Streaming，Hub 需要 Streaming，缺失按 KXGEN002。RPC 为声明了 Stream 的目标绑定分别追加 Rpc.Http.Sse 或 Rpc.SignalR.Streaming，缺桥按 KXRPC005 撤销本接口的整个 UnitKey，包括同一接口的其他角色。其他独立接口照常生成。
+3. [Scheduler](scheduler.md) 拥有 `Kx.Scheduler.ScheduledAttribute` 和 `Kx.Scheduler.Execution.DurableSchedulesAttribute` 的可选输入。[Batch](batch.md) 拥有 `Kx.Batch.Execution.ChunkAttribute` 的可选输入。对应目录为 `Features/Execution/Scheduler/`、`Features/Execution/Batch/`，由领域各自维护并返回本域规范值和已有 KXEXECUTION 诊断，不独自 Register 或提交 OutputClaim。Execution 持有唯一 JobTable、按需合并声明并处理跨输入冲突。本地 Scheduled 单独出现只发 CreateLocal，签名和实现不触碰 Kx.Execution。持久标记只改变当前程序集已声明的 Scheduled，不凭桥的存在启用。Chunk 仅随所在 Job 进入持久定义。无关领域不必为本地时钟或分页安装执行引擎。
+4. CA11 的内存实现只在应用显式给出 `[assembly: Kx.Cache.UseMemoryCache]` 且缺少相应显式绑定时参与。命名空间 Kx.Cache，UseMemoryCacheAttribute 及内存实现的程序集是 Kx.Cache.Memory。仅引用该实现不会自动选它。无标记且无所需的 ICache 绑定时按 KXDI001 处理，已有用户绑定则优先。该选择进入组合输入，不增加新的生成角色。
+5. 编译器包在 `analyzers/dotnet/cs/` 只放自己的 DLL。按 [NuGet 私有资产规则](https://learn.microsoft.com/en-us/nuget/consume-packages/package-references-in-project-files#controlling-dependency-assets) 同时查直接编译和打包后的下游消费。不得用目标工程的 bin 目录为空代替对包依赖和实际 Analyzer 项的检查。独立 SQLite 插件即使同时安装也只读取其自有输入。
 
 ### 领域注册接口
 
