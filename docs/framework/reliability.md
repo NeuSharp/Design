@@ -29,6 +29,7 @@ public interface IEffectSink {
 public interface IRelay {
     Task<int> PumpAsync(int limit, KxContext context);
     Task<EffectReply?> LookupAsync(string key, KxContext context);
+    Task<long?> ReadReviewFenceAsync(string key, KxContext context);
     Task ResolveAsync(string key, long fence, EffectReply proof, KxContext context);
 }
 ```
@@ -61,6 +62,8 @@ Sqlite 叶包增加 `ISqliteAtomicWriter : IAtomicWriter` 的 `void ExpectOne(IQ
 | Leased | 明确永久拒绝或确定未提交且用尽次数 | Dead，保留错误码与原载荷，仅人工授权纠正 |
 | Leased | 提交未知、回执丢失、租约到期 | 只有 ReusableKey 与已登记目标能力均为真且仍在去重有效期内，才允许同键重投。超过 8 次或任一条件不满足转 NeedsReview |
 | NeedsReview | ResolveAsync 提交可核对的 Accepted 或已明确未提交证明 | 重新验权并核对当前 fence，记录授权主体、时间与结果，成功转 Done，确认未发转 Dead；未知证明拒绝 |
+
+核对者先调用 ReadReviewFenceAsync。宿主组合根按当前身份与租户分别要求 `reliability.review.read`、`reliability.review.resolve` 许可，两个入口独立验权，未授权在查库前拒绝。仅强读该租户下处于 NeedsReview 的记录，返回当前 fence 数值。其他状态、租户外和不存在统一返回 null。读取不续租、不修改状态，不泄露正文，fence 不能作为凭证。ResolveAsync 在同一事务条件更新租户、键、NeedsReview 和原 fence 并写 kx_resolution，零行或并发冲突时回滚，返回 `reliability.stale`。此时重新 LookupAsync 核实终态，仍需核对才重新取 fence 和业务证明，不得直接套用先前决定。
 
 每次落库都校验状态和 fence，过期写者不能覆盖新结果。重复提交效果由目标按稳定键去重，fence 只防止本地过期写入。`IEffectSink` 按静态 Destination 分发，队列用 `IMessageBus.SendAsync<byte[]>` 且 Envelope.Id=Effect.Key。普通意图按固定 Kind=`reliability.effect`、Version=1、空关联与父 ID 和持久化 created_ms 封装，重发复用全部原值。Integration 的帧意图按单独静态登记的目的地解码原帧（必须 ID=Effect.Key），直接转发，禁止双重封套。仅在已配 Inbox 的目标声明可重用键。外部请求由适配器保存供应商原生幂等能力、截止时刻与最终响应，默认不支持。LookupAsync 对未找到返回 null，Ready/Leased/NeedsReview 返回 SubmittedUnknown 并附区分状态的错误码，Dead 返回 NotSubmitted，Done 返回 Accepted。队列接受只证明已入队，不能据此唤醒等待业务回执的 Job。配合 [Execution](execution.md) 由宿主事件驱动 Pump，运行时无常驻线程。
 

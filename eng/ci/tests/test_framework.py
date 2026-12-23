@@ -64,7 +64,7 @@ class Framework(unittest.TestCase):
         self.assertFalse(refs["Serialization"])
         self.assertFalse(any("Serialization" in direct for direct in refs.values()))
         _, gates = fw.impact({"serialization"}, fw.read_catalog())
-        self.assertEqual(gates, ["F28"])
+        self.assertEqual(gates, ["F07", "F08", "F28"])
         self.assertEqual(fw.selected_flows(fw.flows(self.gates), gates),
                          ["E01", "E02", "E03", "E07", "E08"])
 

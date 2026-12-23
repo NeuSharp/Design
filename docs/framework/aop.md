@@ -42,7 +42,7 @@ public static class KxPipeline {
 
 使用 `Kx.Aop` 中的三个 sealed Attribute，Inherited=false。每个构造参数对应同名首字母大写的 public 只读属性。类名下列均省略 Attribute 后缀。
 
-- `[KxProxy(string operationPrefix)]` 作用于顶层非泛型接口，一次。前缀匹配 ASCII `[a-z][a-z0-9.]*`，不得有空段或尾点。独立方法的 Operation 为前缀、点、C# 方法名，区分大小写。拼接后须匹配 Security 使用的 ASCII `[A-Za-z][A-Za-z0-9_.-]{0,127}`。该代理不决定 HTTP 路由和 Hub 名。一个编译单元内标识不能重复。若接口同时标有 RpcService，前缀必须为 `{service}.v{major}`，后缀取该方法 RpcOperation 的 name。例如 FindAsync 标记 find 时使用 catalog.v1.find。若存在 PublicAccess 或 RequireAccess，标记的 Operation 必须一致。跨域标记只读原始声明的构造参数，不引用其他特性输出。
+- `[KxProxy(string operationPrefix)]` 作用于顶层非泛型接口，一次。前缀匹配 ASCII `[a-z][a-z0-9_.]*`，不得有空段或尾点。独立方法的 Operation 为前缀、点、C# 方法名，区分大小写。拼接后须匹配 Security 使用的 ASCII `[A-Za-z][A-Za-z0-9_.-]{0,127}`。该代理不决定 HTTP 路由和 Hub 名。一个编译单元内标识不能重复。若接口同时标有 RpcService，前缀必须为 `{service}.v{major}`，后缀取该方法 RpcOperation 的 name。按 [RPC](rpc.md) 的原始声明逐字比较，保留服务名和操作名中的下划线。例如 `order_api` 版本 1 的 FindAsync 标记 find 时使用 `order_api.v1.find`。若存在 PublicAccess 或 RequireAccess，标记的 Operation 必须一致。跨域标记只读原始声明的构造参数，不引用其他特性输出。
 - `[KxUse(KxPhase phase, Type advice, int order = 0)]` 可多次标在方法，指定实现对应闭合策略接口的可见、非抽象类。校验可空性、请求和返回类型，无隐式转换。无特性的成员仍由代理转发并检查停止条件。属性在构建时解析，运行时不读取 Type。
 - `[KxReplaySafe]` 标在已具备幂等证明的单值方法。它只允许一次调用中发起多个串行尝试。重放仍由 Resilience 策略依据运行时请求和副作用证据决定。领域适配器将 RunAsync 每次提供的子上下文的 Cancellation 和 DeadlineUnixMs 传给 next，已确认结果保持 Confirmed；未知外部副作用无重放证据时禁止再调。没有该属性时第一次调用后禁止再次进入。
 
@@ -87,6 +87,14 @@ public interface ILookup {
 | User | 内层业务装饰后调目标，成功或抛错均逆序退出 |
 
 应用入口先开请求 Trace，再由 SecurityGate 核验匿名上下文，获得授权后打开 scope。此路径下外层已消费 Trace、Security 两阶段，代理直接从 Validate 开始，不在带身份的上下文上重复 EnterAsync。独立调用方若使用全部阶段，Security 步骤核对的是当前授权决定，不能在 advice 内替换身份。
+
+### 审计和用量
+
+组合根给最外层 Trace 的所有者注入技术审计回调 `Action<string, string, KxEnd>`，参数依次为 Operation、TraceId 和终态。入口与独立代理二选一挂载，回调独立于诊断采样。每次进入该层后在 finally 或流的 ExitAsync 调用一次。授权拒绝和校验错误记 Failed，幂等复用和缓存命中记 Completed，内部重试只报最终状态。尚未进入任何步骤即释放的独立流无回调。回调抛错只向诊断端报告固定分类，不重调、不覆盖主结果。此钩子不提供持久审计保证，需要随提交持久保存的业务事实由应用在真实事务中写入。
+
+组合根另在实际资源适配器上接 [Usage](usage.md) 的 `IUsageSink.RecordAsync`。同一次调用可有多次派发。每次物理派发由适配器分配独立 EventId，同一观测重送保留 EventId、时间和全部字段。多个计量维度按 Meter 分开。未触及目标供应商时该供应商无派发观测，认证与缓存自身的资源另计。已派发但供应商用量缺测时 Quantity 为 null。禁止把 Trace、审计回调、Attempt 次数或返回成功当作计费依据。记录失败标记来源快照不完整，禁止因此重试业务操作。同步事务中不得等待异步采集。两种钩子均不增加 Aop 的 NuGet 依赖或阶段。
+
+### 调用和流终态
 
 每次进入步骤、调用 next 和目标前检查 ThrowIfStopped。拒绝访问时抛相应领域错误，正常短路只允许 Idempotency 和 Cache。其他步骤正常返回却未调 next 抛 `aop.missing_next`。策略是受信任的应用代码，管道不能抵御策略自行调用目标。目标异常保持原始异常对象，异步等待到实际终态，不在目标成功后以超时重写已提交结果。
 

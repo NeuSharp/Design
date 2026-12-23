@@ -69,6 +69,45 @@ public interface ITokenObserver {
 
 MCP 使用 [2026-07-28 版本](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) 的 Streamable HTTP，客户端显式选版，先 server/discover 验证 tools 能力。请求逐条带 protocolVersion、clientInfo、clientCapabilities 元数据，核对 HTTP 版本头。禁止隐式降级、stdio 子进程和任意回调，协商版本不符拒绝。关闭响应只能表示客户端取消。适配包若在 NetWasm 或 .NET 12 WASI 上不能通过运行测试，只关闭该组合，主包不得引入 SDK。离线测试用录制协议或假传输。[Workers AI 绑定](https://developers.cloudflare.com/workers-ai/configuration/bindings/) 在开发模式仍可能远程收费，默认不发起真实请求。
 
+## Cloudflare AI Search · 只读文本检索
+
+| 能力 | 调用与返回 | 可用边界 |
+| --- | --- | --- |
+| [Vectorize](https://developers.cloudflare.com/vectorize/) | `IRetriever.SearchAsync` 接收已生成向量，`ICfAi.QueryAsync` 按索引与 namespace 读 matches | 调用方选择已授权的索引别名，维度、距离语义按索引锁定。没有文本查询或原文保证 |
+| [AI Search](https://developers.cloudflare.com/ai-search/) | `ITextRetriever` 接收自然语言，托管实例执行 hybrid 检索，返回带分数的文本块 | 只开放单实例 search。禁止 chatCompletions、跨实例组合、图片、文件、写入、建索引和自定义检索选项。索引更新可滞后，不用于权限判定 |
+| [AI Gateway](https://developers.cloudflare.com/ai-gateway/) | 模型调用的治理入口，`ICfAi.RunAsync` 只接受已批准的 gateway 别名 | 无检索端口。宿主缺少 Gateway 参数或不能核对重试及回退策略时保持关闭，不能悄悄直连。AI Search 实例自身的上游配置单独核对 |
+
+**可移植 API** 在 Kx.AI 增加以下类型。已有向量 Hit 不变，文本块不隐式触发 embedding、推理、调用工具或读源文件。
+
+```csharp
+public sealed record TextQuery(string Source, string Text, int Limit);
+public sealed record TextChunk(string Id, double Score, string Text, string? SourceKey);
+public interface ITextRetriever {
+    Task<IReadOnlyList<TextChunk>> SearchAsync(TextQuery query, KxContext context);
+}
+public interface ITextSearchAccess {
+    Task<bool> CanReadAsync(string source, KxContext context);
+}
+```
+
+Kx.AI.Cloudflare 增加 `public sealed record SearchBinding(string TenantId, string Source, string Audience, ICfService Service)` 和 `public sealed class CloudflareTextRetriever : ITextRetriever`，构造签名为 `CloudflareTextRetriever(IReadOnlyList<SearchBinding> bindings, ITextSearchAccess access, IClock clock)`。按请求创建，只借用当前 [Runtime](cloudflare.md) 的服务句柄。能力清单 `ai.search.text.v1` 由宿主组合根在已验证的编译目标、Service 绑定、私有 Worker 版本、AI Search 实例和 compatibility date 全部匹配时才登记。默认传空表；不依赖任何 Cloudflare 管理 SDK、模型绑定或新增包。测试用桩在测试组合根显式登记，不能赋予实际部署能力。
+
+1. 装配时复制注册表，键为 `(TenantId,Source)`，Ordinal 区分。TenantId 非空，Source 与 Audience 均为 `[a-z][a-z0-9_-]{0,47}`。每个键独占一个 Audience、服务绑定与检索实例，部署清单验证资源唯一性，构造器拒绝重键、重复 Audience 和同一服务对象。不同租户允许同名 Source。禁止共享语料后依赖客户端过滤，同一语料内若有文档级权限差异必须拆为不同授权 Source。实例按[单实例绑定](https://developers.cloudflare.com/ai-search/api/search/workers-binding/)配置在 default namespace，compatibility date 至少 2026-03-27。V1 不接受多实例 namespace 绑定。
+2. `ThrowIfStopped` 后检查已验证的 SubjectId 和 TenantId，再用当前上下文调用 CanReadAsync，按键选择唯一服务。空能力表报 `ai.unsupported`。缺身份、授权拒绝或不可判定、未知来源、跨租户均报 `ai.denied`，禁止出网。返回前再验同一权限，撤权丢弃整批。取消和截止按 Core 原语处理。查询非空且不能全为空白，严格 UTF-8 最长 4096 字节，不剪裁或归一化；Limit=1..50。形状非法报 `ai.invalid`，超限报 `ai.limit`。
+3. 仅通过 `ICfService.FetchAsync` 向固定虚拟源提交 `POST /v1/search`。只发送 `content-type: application/json`、`accept: application/json` 和 `x-kx-search-audience`。不转发用户 HTTP 头、凭证或租户字段。服务端是只接受部署白名单 Service Binding 的私有 Worker，关闭公网入口、预览 URL 与公开路由，没有任意转发接口。身份授权由入口完成，Service Binding 隔离服务调用者，Audience 只用于检测配置错接，不能单独授权。私有 Worker 严格匹配固定路径、方法、Audience 与下方唯一请求结构，以保留重复键的流式词法扫描拒绝多余键和重名，在本地重建同形参数，仅调用固定 `env.MY_SEARCH.search(...)` 一次。无需接收 REST Bearer 或网关令牌。缺 Service 或实例绑定不得回退到公网 REST、Vectorize、Gateway 或第二个来源。
+4. 内部 DTO 固定为 `SearchMessage(string Role,string Content)`、`Retrieval(string RetrievalType,int MaxNumResults,int ContextExpansion,bool ReturnOnFailure)`、`Switch(bool Enabled)`、`SearchOptions(Retrieval Retrieval,Switch QueryRewrite,Switch Reranking,Switch Cache)`、`SearchRequest(SearchMessage[] Messages,SearchOptions AiSearchOptions)`。响应投影为 `SearchResult(string QueryKind,Chunk[] Chunks)`、`Chunk(string Id,string Type,double Score,string Text,Item? Item)`、`Item(string Key)`。均为 internal sealed record，使用静态 UTF-8 读写器，字段映射与顺序见下方样本。仅替换请求中 content、max_num_results 两个值；字符串转义遵循下节规则。请求编码后上限 32 KiB。禁止同时提交 query 与 messages。
+5. Worker 校验单实例返回并丢弃 search_query、metadata、评分细项与其他无关信息，不转发上游错误正文。出现非空 errors、多实例标识或非文本候选时整批拒绝。成功响应 `200 application/json` 回显唯一相同 Audience，直接输出投影，不带 REST 的 result 包装。读取时以 8192 字节为块、总计最多 1 MiB，拒绝未知投影字段。query_kind 和各 type 均为 text，块数不能超过 Limit，空数组成功。Id 非空、唯一、最多 256 字节，Score 有限且在 [0,1]，Text 非空且每块≤64 KiB。Item 缺省映射 SourceKey=null，存在时 key 非空且≤2048 字节。分数降序，平局按 Id ordinal 升序；只在全部检查通过后返回。Text 和 SourceKey 是不受信内容，禁止用作指令、工具参数、自动拉取的 URL 或鉴权依据。不得持久化原始查询和回复到日志、追踪或计量事件，不从块数推算模型 Token。
+6. 私有桥仅将能证明的错误分类。桥在各状态码回显自己的固定 Audience，调用端优先核验该值。401/403、Audience 不符或缺失映射 `ai.denied`，413 为 `ai.limit`，429 为 `ai.rate_limited`，服务缺能力 501 为 `ai.unsupported`。无有效结构的成功响应、重定向和其他 4xx 为 `ai.protocol`；5xx 其余情况、断线或无明确结论的远端错误为 `ai.unknown`。本地 CfPortException 的 unsupported/denied/malformed 分别映射 unsupported/denied/protocol，其他为 unknown。全程零自动重试、不补发查询。每次 I/O 前后检查取消与截止，取得 CfReply 后立即用 finally 管理 ICfBody，错误状态或已取消也恰好释放一次。
+
+以下两行是 TextQuery(docs,你,2) 的字节对照，首行为发给私有 Worker 的正文，次行为排序前的投影样本。Source 与 Audience 不进入正文。框架在应用侧按序返回 a、b。
+
+```jsonl
+{"messages":[{"role":"user","content":"你"}],"ai_search_options":{"retrieval":{"retrieval_type":"hybrid","max_num_results":2,"context_expansion":0,"return_on_failure":false},"query_rewrite":{"enabled":false},"reranking":{"enabled":false},"cache":{"enabled":false}}}
+{"query_kind":"text","chunks":[{"id":"b","type":"text","score":0.5,"text":"乙","item":{"key":"docs/b"}},{"id":"a","type":"text","score":0.5,"text":"甲"}]}
+```
+
+2026-12-23 对照 [Workers search()](https://developers.cloudflare.com/ai-search/api/search/workers-binding/#search)、[REST Search](https://developers.cloudflare.com/ai-search/api/search/rest-api/#search) 和 cloudflare-typescript [v7.5.0 的 search 方法](https://github.com/cloudflare/cloudflare-typescript/blob/a676afa514671711518f0d45421f65f9091d26a2/src/resources/aisearch/namespaces/instances/instances.ts#L276-L287)、[请求类型](https://github.com/cloudflare/cloudflare-typescript/blob/a676afa514671711518f0d45421f65f9091d26a2/src/resources/aisearch/namespaces/instances/instances.ts#L4113-L4143)、[响应类型](https://github.com/cloudflare/cloudflare-typescript/blob/a676afa514671711518f0d45421f65f9091d26a2/src/resources/aisearch/namespaces/instances/instances.ts#L2663-L2681) 与[生成的 API 测试](https://github.com/cloudflare/cloudflare-typescript/blob/a676afa514671711518f0d45421f65f9091d26a2/tests/api-resources/aisearch/namespaces/instances/instances.test.ts#L370-L416)。SDK 的可选参数测试同时填写 messages 和 query，文档与类型说明规定二选一；该样本只验证 SDK 参数覆盖，Kx 以互斥约束为准。REST 客户端解包 result，Workers 绑定直接返回对象。两者的证据不能互代。离线环境禁开 remote，实际云端检索单独计费验证。
+
 ## 编码与适配器版本
 
 * 模型协议与工具 DTO 分层。供应商字段按固定适配器版本解码，不对外发送内部 Request。Cloudflare 文本子集仅接受 System、User、Assistant 的单个 Text，出站 body 固定为 messages（逐项小写 role 与 content）、max_tokens、stream。禁止把其他内容拼入文本。非流式 response 对应一条 Assistant Text。流式仅接受 event-stream 的 data，允许 LF/CRLF、冒号注释、空行分隔，同行只去冒号后一个空格，多行 data 用 LF 连接。增量 UTF-8 解码器必须跨块保存未完成字符，EOF 时冲刷并校验。每个事件上限 65536 字节，终止标记后除注释和空行外只允许 EOF。每个有效 response 非空值按 Index=0 追加，唯一 [DONE] 后要求干净 EOF；工具和结构化输出使用独立能力位。

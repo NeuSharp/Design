@@ -1,6 +1,6 @@
 # Cloudflare · 运行时绑定和管理客户端
 
-运行时只接收当前调用可使用的绑定。管理端单独处理有权限的 REST 请求。两者互不回退。不存在必须加载所有宿主资源的 Kx.Cloudflare 总包。
+运行时只接收当前调用可使用的绑定。管理端单独处理有权限的只读 REST 和固定 GraphQL 查询。两者互不回退。不存在必须加载所有宿主资源的 Kx.Cloudflare 总包。
 
 ## 包与入口
 
@@ -108,7 +108,7 @@ public sealed class CfPortException(string code, Submission submission) : Except
 
 ## 管理端
 
-`Kx.Cloudflare.Management` 首批固定 R2 bucket 分页清单。其余 API 按同一公开 schema 生成机制逐个加入，不发布“所有 API 已支持”的总开关。
+`Kx.Cloudflare.Management` 收录 R2、DNS、Workers Routes、Access、WAF、Workers 指标与受限的账户用量读取。其余 API 按同一公开 schema 生成机制逐个加入，不发布“所有 API 已支持”的总开关。
 
 ```csharp
 public sealed record Bucket(string Name, string? Location, string? StorageClass);
@@ -132,6 +132,58 @@ public sealed record ManagementReply(int Status, string? RetryAfter, ReadOnlyMem
 2. 传输端在解压后限 1,048,576 字节，在超过上限的首字节立即关闭响应，不能无上界缓冲后判长。用严格 UTF-8 的 Utf8JsonReader 单次前向读取，深度上限 32，不接受 BOM、注释、末尾逗号、尾部第二个值、无效代理项和相同对象内任何解码后重名的键。每个对象最多 128 键，键区分大小写并按 ordinal 比较。未知字段消费完整嵌套值并执行同等结构限制，不保存未知内容。无动态字典映射 DTO、运行时类型名或反射。
 3. 根必须是对象，success 必须是布尔 true，errors 若存在必须为空数组，messages 若存在必须是数组，不读取其中内容到诊断。success=false 或 errors 非空固定 cloudflare.provider，不交付局部结果。result 必须是对象，buckets 为 0..limit 个对象。按响应顺序产生只读数组，name 为非空、无控制字符、最多 256 UTF-8 字节的字符串，重复名称拒绝整页。location 与 storage_class 缺失或 null 映射 null，其他仅允许长度 1..128 字节的字符串，未知枚举值逐字保留。creation_date 和 jurisdiction 不进入此版 DTO。只认 [storage_class 线字段](https://github.com/cloudflare/cloudflare-typescript/blob/a676afa514671711518f0d45421f65f9091d26a2/src/resources/r2/buckets/buckets.ts#L263-L295)，不做 camelCase 猜测。
 4. 可选 result_info 必须为对象。cursor 缺失、null 或空字符串表示结束，其余必须是不含控制字符的 1..4096 UTF-8 字节字符串，不做预解码。不允许与本次输入相同。若出现 is_truncated 布尔标记，必须与游标是否存在一致。分页客户端 `BucketAdmin.Pages(string accountId, int limit, KxContext context)` 返回 `IAsyncEnumerable<BucketPage>`，按需拉下一页，拒绝任一已见游标及第 1025 次请求。枚举器取消与 context 通过 Core.Link 合并，退出即释放。回环和超限报 cloudflare.cursor，其他结构违规为 cloudflare.malformed。
+
+### 只读资源目录与观测
+
+`Kx.Cloudflare.Management` 内独立的 `ResourceAdmin(IManagementTransport transport, IClock clock)` 实现 IResourceAdmin，`WorkerAnalytics(IAnalyticsTransport transport, IClock clock)` 实现 IWorkerAnalytics。管理入口由受信操作员身份授权，组合根按账号、zone 和操作绑定独立凭据；每次派发前复核授权与截止时间，不能使用公网请求 DTO 直接选择资源。端口限定 `https://api.cloudflare.com/client/v4`，不得注入完整 URL、任意 GraphQL、Cloudflare 全局密钥或 Worker 的运行时 env。所有读取默认为禁用，经对应账号真实只读请求验证后逐项开放。
+
+```csharp
+public sealed record NumberPage<T>(IReadOnlyList<T> Items, int? NextPage);
+public sealed record DnsEntry(string Id, string Name, string Type, int Ttl, bool? Proxied);
+public sealed record WorkerRoute(string Id, string Pattern, string? Script);
+public sealed record AccessApp(string Id, string Type, string? Name, string? Domain);
+public sealed record Ruleset(string Id, string Name, string Kind, string Phase, string Version);
+public sealed record RulesetPage(IReadOnlyList<Ruleset> Items, string? After);
+public sealed record UsageLine(string MetricId, string Unit, string? QuantityText,
+    string PeriodStart, string PeriodEnd, string? Region, string? ChargeClass);
+public interface IResourceAdmin {
+    Task<NumberPage<DnsEntry>> DnsAsync(string zoneId, int page, KxContext context);
+    Task<IReadOnlyList<WorkerRoute>> RoutesAsync(string zoneId, KxContext context);
+    Task<NumberPage<AccessApp>> AccessAsync(string accountId, int page, KxContext context);
+    Task<RulesetPage> RulesetsAsync(string zoneId, string? after, KxContext context);
+    Task<IReadOnlyList<UsageLine>> UsageAsync(string accountId, DateOnly from, DateOnly to,
+        KxContext context);
+}
+public sealed record WorkerSample(long AtUnixMs, string Script, string Status,
+    long Requests, long Errors, long Subrequests);
+public interface IAnalyticsTransport {
+    Task<ManagementReply> QueryWorkersAsync(string accountId, string script,
+        long startUnixMs, long endExclusiveUnixMs, KxContext context);
+}
+public interface IWorkerAnalytics {
+    Task<IReadOnlyList<WorkerSample>> ReadAsync(string accountId, string script,
+        long startUnixMs, long endExclusiveUnixMs, KxContext context);
+}
+```
+
+下列 REST 端点均为 GET，账号与 zone 统一使用前述 32 位十六进制约束。复用 R2 的严格 UTF-8、响应上限、HTTP 错误和根 success/errors 规则，但此处 result 为数组。字段按下表所列顺序映射，非空引用字段要求非空字符串，缺失可空字段映射 null，重复键和错误类型拒绝整页。资源 id 是不透明字符串，不能强转 GUID。下列是按[权限目录](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)限定的只读配置，不自动申请更高权限。403 仅表示当前凭据无法读取，不证明资源不存在。
+
+| 方法和官方依据 | 固定路径与授权范围 | 返回与语义 |
+| --- | --- | --- |
+| [DnsAsync](https://developers.cloudflare.com/api/dns/records/methods/list/) | `/zones/{z}/dns_records?page={p}&per_page=50`，该 zone 的 DNS Read | id、name、type、ttl、proxied。ttl=1 保持自动模式的原始值。忽略记录内容、备注与标签。 |
+| [RoutesAsync](https://developers.cloudflare.com/api/workers/routes/methods/list/) | `/zones/{z}/workers/routes`，该 zone 的 Workers Routes Read | id、pattern、script。单次全表，无 script 仍保留路由。不能据此推断运行中 Worker 的健康。 |
+| [AccessAsync](https://developers.cloudflare.com/api/zero-trust/access/applications/methods/list/) | `/accounts/{a}/access/apps?page={p}&per_page=50`，该账号的 Access: Apps Read | id、type、name、domain。仅应用清单，不访问用户、策略或秘密，也不据此给请求授权。 |
+| [RulesetsAsync](https://developers.cloudflare.com/api/rulesets/methods/list/) | `/zones/{z}/rulesets?per_page=50`，可附加 `&cursor={after}`，该 zone 的 Zone WAF Read | id、name、kind、phase、version。WAF 视图只选 http_request_firewall_custom 和 http_request_firewall_managed，保留其余可见 phase 元数据。不能证明规则实际启用或具有账号级完整权限。 |
+| [UsageAsync](https://developers.cloudflare.com/api/billing/usage/methods/get-account-usage-v2/) | `/accounts/{a}/billable/usage?from=yyyy-MM-dd&to=yyyy-MM-dd`，账号 Billing Read，v2 Alpha Restricted，默认不支持未获准账户 | x_BillableMetricId、ConsumedUnit、ConsumedQuantity、ChargePeriodStart、ChargePeriodEnd、RegionId、ChargeClass。只导入 ChargeCategory=Usage，不读取价格、发票或支付资料。 |
+
+* 页码从 1 到 1024。DNS、Access 每次只取一页，result_info.page、per_page、count 存在时与请求及实际数组核对；total_pages 存在则按其判定，空结果允许第一页 total_pages=0。缺失时满 50 条才请求下一页。Rulesets 使用 result_info.cursors.after，禁止误用 R2 的 result_info.cursor。空值结束，非空游标沿用 R2 编码限制。单页最多 50 条。目录扫描调用方按操作和资源保存已见 token 及 ID，重复、页数超界、宣称后续页却无进展均报 cloudflare.cursor。不可把失败前的半份清单当完整结果。Routes 和 Usage 不拼接未知分页格式，出现后续页指示即拒绝。
+* 用量要求两个日期均显式传入，0 ≤ to.DayNumber−from.DayNumber ≤ 30；原样发送，不猜日期端点的闭合规则。以返回的 RFC 3339 计量时段为准，必须起点早于终点，按左闭右开导入。数量保留原 JSON 数字词法，禁止经 double。缺失为 null，显式 0 是已知用量。修正项或未知类别进入独立复核，不覆盖旧值。只有组合根具备稳定行标识、确定单位与无损整数换算时才能交给 [Usage](usage.md)，否则仅保留查询结果。不支持 POST 成本查询。
+* Workers 使用[官方查询](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-workers-metrics/)和[账号级 Account Analytics Read](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)。仅固定 POST `/graphql`，Content-Type application/json。query 操作名 GetWorkersAnalytics，四个 string 变量 accountTag、scriptName、datetimeStart 和 datetimeEnd 分别来自已授权账号、脚本、UTC 起点和排他终点减 1 毫秒。时间格式为 UTC 毫秒 ISO 8601、窗口 1..3600000 毫秒，禁止脚本插值。只请求 viewer.accounts 按 accountTag 过滤后 workersInvocationsAdaptive，limit=100，filter 为 scriptName、datetime_geq、datetime_leq。dimensions 只取 datetime、scriptName、status，sum 只取 requests、errors、subrequests。
+* GraphQL 不使用 REST success 外层。HTTP 成功仍检查 errors，非空时丢弃部分 data 并报 cloudflare.provider。只接受 data.viewer.accounts 恰有一项且包含上述数组；空数组仅表示没有样本。校验脚本完全匹配、时刻在窗口内，计数为非负且不超过 9007199254740991 的整数。达到 100 条时不直接交付，按毫秒中点二分窗口后顺序查询，最多 63 次，仍饱和或同一毫秒不可分时报 cloudflare.cursor。按时刻、脚本、状态排序，重复维度拒绝。未知 status、type、kind 和 phase 原样保存，不赋予成功、放行或激活语义。自适应统计不作为可结算用量。
+
+### 未开放的绑定与职责
+
+[AI Search](ai.md) 的检索请求和返回契约归 AI，ICfAi.QueryAsync 仅处理 Vectorize。Workflows 只通过 ICfWorkflow 接入已部署定义，调度和恢复归 [Execution](execution.md)。Hyperdrive 只记录部署能力缺口，不读取连接串、不提供数据库驱动、不让 Sqlite 模拟远程 SQL。邮件、媒体、转码、图像和文档处理属于独立外部提供者，当前不开放调用，Integration 只路由显式注册的连接器。上述未实现能力在派发前报 cloudflare.unsupported，管理端不得代替运行绑定。不得以云平台存在某产品推断当前 SDK、账号或 WASI 已可使用。
 
 ### 薄桥计量
 
