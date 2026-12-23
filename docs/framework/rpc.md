@@ -127,6 +127,8 @@ public interface ICatalog
 
 ## 客户端与桥接
 
+DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其派生类型，包含自定义的 KxException 子类。仅通过本模块的静态失败投影返回允许的字段，禁止序列化异常对象。由当前声明的编译单元报 KXRPC004。
+
 两个 client 均实现原接口，构造参数分别为下表的唯一 channel。每个命名空间下接口均 public。channel 在应用边缘实现，HTTP 采用目标宿主 fetch 或托管 HttpClient，Hub 采用官方 HubConnection。生成客户端只依赖以下端口，协议中不增加通用信封。channel 显式暴露 `IClock Clock { get; }`，用于请求停止检查以及客户端 StreamPump.Guard。
 
 | 命名空间与类型 | 公开成员 |
@@ -140,6 +142,14 @@ public interface ICatalog
 * 客户端先验证 HTTP 状态与媒体类型。错误响应读取有界 problem code，白名单之外按 `rpc.remote` 处理；缺方法 HTTP 404 http.not_found/Hub signalr.unknown 统一为 `rpc.unknown`。绑定错误 HTTP 400（code=rpc.payload）或 Hub error=rpc.payload；验证失败 HTTP 400 或 Hub error=validation.invalid。授权与可用性遵循 [Security](security.md)。服务端响应已提交的中断归 `rpc.interrupted`，不得误报普通成功。HTTP 正文由客户端 finally 释放，流体所有权转给 SseReader；提前停止必须取消底层请求或 Hub 订阅。取消与截止沿用 Core，未知结果禁止自动重试。
 * 生成的静态 `<Interface>Contract` 除 `IReadOnlyList<RpcMethod> Methods` 还提供 `string OpenApiJson()` 和 `string TypeScript()`，只在消费程序集显式请求 HTTP 绑定时发射后两项。OpenAPI 3.1.0 固定 operationId、参数、body、媒体类型、上述响应与 JSON Schema，Int64/decimal 使用 string，流使用 text/event-stream 并提供事件值 schema 扩展 x-kx-event。TS 生成 DTO 类型与 fetch 方法签名，Hub 客户端使用官方 SDK。生成器只添加 C# 源，文档消费程序调用这两个方法导出 UTF-8 LF 文件，不在编译期间写任意文件。
 * 更名、改类型、增加必需字段、改变权限与动词、修改返回形状均需提升 major。新旧客户端在迁移期分别引用旧路径与旧 Hub target，双方都通过后才停旧入口。不修改 Core 来承载协议细节。
+
+### R-Product 在订单表单中定位远程字段错误
+
+浏览器保存失败时需要精确标记 Note 输入框，不能依赖远端异常文字。保留所有服务接口和双参数调用。对 HTTP 的非流式方法，生成的具体 HttpClient 另发同名三参重载。前两个参数、返回值与原方法相同，末参为必需的 `Action<IReadOnlyList<RpcValidationIssue>> onInvalid`。示例为 `await client.SubmitAsync(order,context,issues => form.Show(issues))`。这里的 client 是 IOrderServiceHttpClient 的实例。原接口方法与重载共用一次请求实现，不改 Operation、OpenAPI 或 SignalR 方法表。明确传 null 在派发前抛 ArgumentNullException。回调只保存在本次调用中，禁止在共享 channel 或客户端实例中写入最后一次错误。
+
+1. HTTP 失败只读一次受限 problem，按原有 status/code 白名单分类。只有 400、application/problem+json、status=400、code=validation.invalid 且 errors 合法非空才通知。外层必需字段缺失或错配、超限、非法 JSON 或任意对象解码后重名一律 rpc.remote，不通知。缺 errors 合法，此时仍报 validation.invalid。未知合法顶层扩展完整消费并丢弃，禁止转交 title、detail、原值或 traceId。
+2. errors 若存在必须是 1..32 个仅含字符串 path 和 code 的对象，按 本页的 RPC 校验规则 与 RFC 6901 逐一复核。生成器以请求 DTO 的最终线名检查路径。根允许空，数组索引只收 0 或无前导零的十进制数 1..1023，禁止越过标量继续。句法非法或形状错误整份 rpc.remote。句法正确但路径不属本次声明时整份不通知，仍保留 validation.invalid，不暴露未识别的字段。错误条目按序复制到只读集合，不暗示服务端未截断。
+3. 完成解码并在 finally 释放 Body 后复查停止。未停止则同步通知一次，再抛原 validation.invalid。释放失败仅记受控诊断并保留已确定的失败，回调异常只记受控诊断，不能改写失败、再通知或重发。并发提交互相隔离。Hub 错误 Completion 只能给错误码，不能合成字段列表。
 
 ## 参考与取舍 · 2026-12-23
 

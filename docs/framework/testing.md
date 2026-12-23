@@ -2,6 +2,8 @@
 
 框架测试分成两个边界。`Kx.Testing` 是仅供测试消费者引用的小包，只依赖 [Core](core.md)。每个领域的 Fake、编译失败输入、协议驱动和宿主资源工厂与该模块的测试一起维护。产品代码不能反向引用 Testing，测试辅助 API 也不能把 Cloudflare、数据库、MSTest、Roslyn 或上层 DTO 传入 Core。文档 CI 的职责见 [ci.md](ci.md)。
 
+**使用者与交付条件**　应用开发者用一个命令验证指定入口，维护者能判断失败发生在装配、进程启动、断言还是清理。CI 必须证明命中了指定替身、未选入口没有被调用、生产构建没有测试授权。用例成功需要进程回执、实际断言、清理与隔离证据同时满足。测试工具只在开发机运行，发布目标的业务行为另取实际产物复验。
+
 ## 公开契约与时序规则
 
 ### T09 · 从空目录只运行一个业务切片
@@ -38,9 +40,36 @@ test.Complete();
 
 ### T10 · 构建隔离和替换规则
 
-与 [WebMvcTypeExcludeFilter](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-webmvc-test/src/main/java/org/springframework/boot/webmvc/test/autoconfigure/WebMvcTypeExcludeFilter.java#L82-L98) 和[指定控制器的测试](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-webmvc-test/src/test/java/org/springframework/boot/webmvc/test/autoconfigure/WebMvcTypeExcludeFilterTests.java#L41-L74) 对照，只激活切片指定入口，保留其生产依赖。每个切片是 `tests/<slice>/Slice.csproj` 的 net11.0 自检控制台，UseAppHost=false，直接引用 Testing 和 `src/Shop/Shop.csproj`。应用只在该次构建向 `Shop.Tests.<slice>` 授予 InternalsVisibleTo。测试项目可调用内部 App。每个应用替换点用 `#if KX_SLICE_AI` 等条件明确二选一的 KxBind 或 KxProvide。需要编进应用的专用端口放在 tests/ai/Ports 下，由应用条件包含，Slice 项目排除这部分源码。端口只引用产品接口，禁止应用引用 Testing。ai 切片专用的 `SlicePorts.Bind(IClock clock)` 返回 IDisposable，单用例进程内只允许一个活动绑定，二次绑定拒绝。应用在该构建通过 `[KxProvide("testClock", KxLife.Singleton)] internal static IClock TestClock() => SlicePorts.Clock;` 使默认时钟退让。未绑定即取值失败。先释放 host 再释放 binding 并清空引用。禁止跨用例、跨租户共享状态。
+与 [WebMvcTypeExcludeFilter](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-webmvc-test/src/main/java/org/springframework/boot/webmvc/test/autoconfigure/WebMvcTypeExcludeFilter.java#L82-L98) 和[指定控制器的测试](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-webmvc-test/src/test/java/org/springframework/boot/webmvc/test/autoconfigure/WebMvcTypeExcludeFilterTests.java#L41-L74) 对照，只激活切片指定入口，保留其生产依赖。每个切片是 `tests/<slice>/Slice.csproj` 的 net11.0 自检控制台，保留 SDK 默认 `UseAppHost=true`，直接引用 Testing 和 `src/Shop/Shop.csproj`。应用只在该次构建向 `Shop.Tests.<slice>.Runner` 授予 InternalsVisibleTo。测试项目可调用内部 App。每个应用替换点用 `#if KX_SLICE_AI` 等条件明确二选一的 KxBind 或 KxProvide。需要编进应用的专用端口放在 tests/ai/Ports 下，由应用条件包含，Slice 项目排除这部分源码。端口只引用产品接口，禁止应用引用 Testing。ai 切片专用的 `SlicePorts.Bind(IClock clock)` 返回 IDisposable，单用例进程内只允许一个活动绑定，二次绑定拒绝。应用在该构建通过 `[KxProvide("testClock", KxLife.Singleton)] internal static IClock TestClock() => SlicePorts.Clock;` 使默认时钟退让。未绑定即取值失败。先释放 host 再释放 binding 并清空引用。禁止跨用例、跨租户共享状态。
 
-工具只接受上表枚举，向恢复与运行同时传递 `-p:KxSlice=ai` 等全局属性。保留 default profile，隔离生产目录与 obj、bin 下的 app、ai 等切片目录，排除全部 obj/** 和 bin/** 源码通配。未参与切片的入口不得预热，未替换的远程端口拒绝调用。切片构建禁止 pack/publish。T10 交替构建后检查产物和真实负例，不能靠改测试结果标记隔离。
+工具只接受上表枚举，向切片还原、构建和运行传递 `-p:KxSlice=ai` 等全局属性。保留 default profile，隔离生产目录与 obj、bin 下的 app、ai 等切片目录，排除全部 obj/** 和 bin/** 源码通配。未参与切片的入口不得预热，未替换的远程端口拒绝调用。切片构建禁止 pack/publish。T10 交替构建后检查产物和真实负例，不能靠改测试结果标记隔离。
+
+**生产替换的准入**　参考 Spring TestContext 的 [严格替换](https://docs.spring.io/spring-framework/reference/testing/annotations/integration-spring/annotation-testbean.html) 和 [处理器的缺失与歧义拒绝](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-test/src/main/java/org/springframework/test/context/bean/override/BeanOverrideBeanFactoryPostProcessor.java#L300-L315)。由应用声明希望替换的已注册对象。Boot.Tool 在启动前静态核对，无运行期重绑定或反射。
+
+每个生成的 `tests/<slice>/overrides.json` 初值为 `{"schema":1,"replacements":[]}`。给上述 AI 例加入测试时钟时，在 ai 文件写入如下内容，并用条件编译添加 testClock 绑定。其他切片不改。
+
+```json
+{"schema":1,"replacements":[{"service":"Kx.Core/Kx.Core.IClock","key":null,"before":"clock","after":"testClock"}]}
+```
+
+1. 工具按逻辑切片读取本次清单。UTF-8 无 BOM，根和各项只接受上例字段，顺序任意，schema 是整数 1，service 按 Boot 报告的闭合类型文法，key 为 null 或 DI 键，两 id 合法且不同。缺文件、坏格式、未知字段、重名字段或重复的服务与键组合都返回 2。
+2. 即使清单为空，也先以同一源码、default profile 编译生产应用，再独立编译切片，分别读该应用根的 v1 报告。生产构建不传 KxSlice，不运行入口。核对本次输入摘要、根名和 profile，拒绝过期、缺失、损坏、多份或错根报告，返回 5。只取 decision 为 selected 的项目，以 (service,key) 分组，null 与字符串不同，所有字符串按 Ordinal 比较。
+3. 每条声明在两侧必须各命中一项。id 依次等于 before 和 after，lifetime 不得改变。多项集合即使指定了 Primary 也不能整体替换。对两侧共有的未声明组，(id,lifetime) 多重集合必须相等。只出现在一侧且没有声明的组允许用于测试专用服务或未激活入口。替换不符返回 3，指出切片、组和差异，应用启动次数为零。静态比对无法判断同一 id 工厂体内的行为，真实切片仍须用绑定实例和调用次数证明选择正确。
+
+### T11 · 启动、完成与故障归属
+
+切片名仍为 app、web、data、worker、jobs、ai。每个模板测试项目明确输出 `<Name>.Tests.<slice>.Runner`，例如 `Shop.Tests.app.Runner`。主项目只向该变体的精确名称授予内部访问。SDK [生成文件名](https://github.com/dotnet/sdk/blob/2b2b3b81a48ded73d2583c6eb1682ab6a5eb8790/src/Tasks/Microsoft.NET.Build.Tasks/targets/Microsoft.NET.Sdk.targets#L1043)与[启动路径](https://github.com/dotnet/sdk/blob/2b2b3b81a48ded73d2583c6eb1682ab6a5eb8790/src/Tasks/Microsoft.NET.Build.Tasks/targets/Microsoft.NET.Sdk.targets#L1444)都使用 AssemblyName。在 macOS，`.app` 是[应用包扩展名](https://developer.apple.com/library/archive/documentation/CoreFoundation/Conceptual/CFBundles/AboutBundles/AboutBundles.html)。这里生成普通命令行宿主，固定以 Runner 结尾。切片项目于 CoreCompile 前验证 UseAppHost 为 true、程序集名与 KxSlice 分别与模板常量精确相同。三处失败依次对应 `slice.apphost_required`、`slice.invalid_name`、`slice.invalid_slice`。不得以其他入口代跑失败的测试。
+
+入口逐个执行已登记用例，外层捕获断言和清理失败，保留首个错误与后续清理错误。待所有 DisposeAsync 结束后，向 stdout 只写一条保留完成记录并立即退出。允许此前有普通日志。stdout 为 UTF-8，接受 LF 或 CRLF，禁止裸 CR。以 `KX-SLICE-V1` 开头的行仅一条，必须处于最后，词间单个 ASCII 空格，保留结尾换行。其余诊断写 stderr。测试内容不得输出该保留前缀。
+
+| 观察值 | Boot.Tool 返回 | 归属 |
+| --- | --- | --- |
+| `KX-SLICE-V1 app passed` 且子进程退出 0 | 0 | 每项非空检查都成功并完成清理 |
+| `KX-SLICE-V1 app failed` 且子进程退出 1 | 4 | 断言、用例、遗漏或清理失败 |
+| 无法启动、收到终止信号、非法 UTF-8、缺失或重复记录、切片不符、输出截断、尾随内容、退出码矛盾 | 3 | 启动或执行协议失败，保留原码及可取得的信号 |
+| 调用方已明确取消 | 130 | 优先于上面各项，收尾并等待子进程结束 |
+
+上述 app 按原样换为本次请求切片。工具从不凭 137 猜测原因。记录失败阶段、SDK/OS/架构、切片、相对文件名、构建指纹、原始退出码或信号及完成记录状态。不能因重试成功覆盖原始失败。开发机验证不计为目标宿主的运行证明。
 
 ### 基础类型与规则
 
@@ -98,9 +127,9 @@ public sealed class Scenario : IAsyncDisposable {
 
 ## 证据分层与性能裁定
 
-按 [WASM 能力键](wasm.md) 分开记录普通托管、NativeAOT、NetWasm N/N+、官方 WASI W、workerd、真实供应商。每行包含仓库提交、Design 锁、用例 ID、输入指纹、前置状态、期望、观察值、事件顺序、目标和工具链、清理结果、产物指纹。未运行、环境阻塞、预期拒绝命中、通过、失败、语义不适用分开；负例通过不把目标改为可用。任何版本或输入漂移都产生新行。云端实验只在专用隔离资源和明确预算下执行，未配置时保持未验证。默认所有文档检查零外部服务消费。
+按 [WASM 能力键](wasm.md) 分开记录普通托管、NativeAOT、当前 NetWasm N、workerd、真实供应商。每行包含仓库提交、Design 锁、用例 ID、输入指纹、前置状态、期望、观察值、事件顺序、目标和工具链、清理结果、产物指纹。未运行、环境阻塞、预期拒绝命中、通过、失败、语义不适用分开；负例通过不把目标改为可用。任何版本或输入漂移都产生新行。云端实验只在专用隔离资源和明确预算下执行，未配置时保持未验证。默认所有文档检查零外部服务消费。
 
-F25 每个目标同时要求 T03、T04、T05、T07、T08。T04 在同一宿主复用同一份编译产物，A/B 两条独立轨迹绑定相同产物指纹，核对相同局部键的交错读写和清理后读值。仅按局部键共享字典的变体必须暴露串租户，缺少该证据或用新进程空读替代均不通过。另由 T08 检出同进程复用连接的伪重启。
+T09–T11 的开发机启动、替换与隔离证明在 F25 中单独归档，F29 再接真实模板与工具。F25 每个目标同时要求 T03、T04、T05、T07、T08。T04 在同一宿主复用同一份编译产物，A/B 两条独立轨迹绑定相同产物指纹，核对相同局部键的交错读写和清理后读值。仅按局部键共享字典的变体必须暴露串租户，缺少该证据或用新进程空读替代均不通过。另由 T08 检出同进程复用连接的伪重启。
 
 性能比较只在正确性全部匹配后进行。固定同硬件、宿主、区域、版本、输入、并发数和 I/O，手写直调与模块实现交替 AB/BA，另与最近获准的同配置模块版本比较。独立消费者包括空入口、仅主包、主包与单桥、完整使用。每组 5 对，冷启动每对 30 个新实例，热路径每对预热 100 次再记录 1000 次，模块更大的固定批次以模块值为准。吞吐按有效完成数，延迟用升序 nearest-rank 的 p50/p95/p99，CPU 与等待分列。报告每对原始样本及中位相对变化，不能把不可观测的 GC 或内存填成 0。
 

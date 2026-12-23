@@ -6,6 +6,7 @@ from graphlib import TopologicalSorter
 import os
 from pathlib import Path
 import re
+from xml.etree import ElementTree
 
 from checks import check_links, distinct, require
 
@@ -111,7 +112,7 @@ def impact(changed, data):
 
 def flows(gates):
     rows = table("flows.tsv", "id gates name fixture cut assertion recovery")
-    require(distinct([r["id"] for r in rows], "flows") == {f"E{i:02}" for i in range(1, 14)},
+    require(distinct([r["id"] for r in rows], "flows") == {f"E{i:02}" for i in range(1, 18)},
             "Scenario roster")
     covered = set()
     for row in rows:
@@ -127,6 +128,10 @@ def flows(gates):
         "E11": "31 29 30 06 09 10 16 17",
         "E12": "30 09 10 17 19 24 31",
         "E13": "29 16 17 19 20 21 22 23 24 25 26",
+        "E14": "30 31 09 10 16 17 06 19",
+        "E15": "29 01 02 03 04 05 07 08 21 25 26",
+        "E16": "12 11 10 05 06 15 18 28 13 14",
+        "E17": "17 16 19 20 21 22 23 24 05 18",
     }.items():
         require(["F" + step for step in required.split()] ==
                 next(r["gates"].split(",") for r in rows if r["id"] == flow), "Missing application path " + flow)
@@ -140,11 +145,84 @@ def selected_flows(rows, selected):
     return [r["id"] for r in rows if set(selected).intersection(r["gates"].split(","))]
 
 
+# Independent product baseline. Renumbering or dropping a promise must be an explicit change.
+PRODUCT = (
+    """
+    core/C14/E15/P0 aop/A16/E15/P0 configuration/CFG11/E15/P0 validation/VAL10/E15/P0
+    security/SEC11/E15/P0 cache/CA12/E16/P0 generators/G15/E15/P0 analyzers/N14/E15/P0
+    sqlite/S9/E14/P0 cloudflare/CF17/E16/P1 providers/P10/E16/P1 http/H-Product/E16/P1
+    rpc/R-Product/E16/P1 signalr/H18/E16/P1 streaming/S-Product/E16/P1 messaging/MSG19/E17/P0
+    reliability/REL22/E17/P0 resilience/RS15/E16/P0 execution/EX28/E17/P1 integration/IN24/E17/P1
+    diagnostics/DG-10/E15/P0 usage/US-11/E17/P1 ai/AI-17/E17/P1 harness/HA-17/E17/P1
+    testing/T11/E15/P0 wasm/W8/E07/P0 ci/DX02/E09/P0 serialization/J-Product/E16/P0
+    boot/BT11/E15/P0 data/DA14/E14/P1 repositories/RP17/E14/P1
+    """
+).split()
+
+
+def requirements(gates, modules, spec=None):
+    rows = table("requirements.tsv", "requirement module gate case priority scenario user need outcome recovery")
+    paths = {r["id"]: r["gates"].split(",") for r in flows(gates)}
+    require(len(rows) == len(gates) == len(PRODUCT), "Incomplete product requirements")
+    distinct([r["need"] for r in rows], "customer jobs")
+    result = {}
+    for i, (row, gate, baseline) in enumerate(zip(rows, gates, PRODUCT), 1):
+        module = row["module"]
+        rid = f"PRD{i:02}"
+        key = gate["id"]
+        require(row["requirement"] == rid and row["gate"] == key and gate["owner"] == module and
+                "/".join(row[k] for k in ("module", "case", "scenario", "priority")) == baseline,
+                "Product contract drift " + rid)
+        require(key in paths[row["scenario"]], "Unreachable customer outcome " + rid)
+        require(len({row[k] for k in ("user", "need", "outcome", "recovery")}) == 4, "Missing oracle " + rid)
+        if spec is not None:
+            actors = dict(part.split("=") for part in spec[key]["cases"].split(","))
+            require(row["case"] in actors[module].split("+"), "Unbound product proof " + rid)
+        if module in modules:
+            content = (ROOT / (module + ".md")).read_text().split("## 上游行为与实施映射")[0]
+            require(re.search(r"(?<![\w.-])" + re.escape(row["case"]) + r"(?![a-zA-Z0-9_-])",
+                              content, re.ASCII), "Missing product case " + rid)
+        result[module] = row
+    return result
+
+
 def changed_modules(paths):
     changed = {Path(p).stem for p in paths}
-    if not paths or any(Path(p).parent != ROOT or not p.endswith(".md") for p in paths) or "README" in changed:
+    if not paths or any(Path(p).parent != ROOT or not p.endswith(".md") for p in paths) or changed & {"README", "product"}:
         changed = MODULES
     return sorted(changed)
+
+
+def check_slice_template(content):
+    """Inspect the actual XML snippets. The native macOS process check runs separately."""
+    projects = [ElementTree.fromstring(block) for block in re.findall(
+        r"```xml\n(<Project Sdk=.*?</Project>)\n```", content, re.S)]
+    require(len(projects) == 2, "Expected production and app slice projects")
+    app, runner = projects
+    friends = app.findall(".//InternalsVisibleTo")
+    require(len(friends) == 1 and friends[0].attrib ==
+            {"Include": "Shop.Tests.$(KxSlice).Runner", "Condition": "'$(KxSlice)' != ''"},
+            "Incorrect slice friend")
+    require([n.text for n in runner.findall(".//AssemblyName")] == ["Shop.Tests.app.Runner"] and
+            runner.findtext(".//OutputType") == "Exe" and not runner.findall(".//UseAppHost"),
+            "Use the default native host and a non-bundle name")
+    guards = runner.findall("./Target[@Name='CheckSliceHost'][@BeforeTargets='CoreCompile']/Error")
+    expected = [
+        ("slice.apphost_required", "'$(UseAppHost)' != 'true'"),
+        ("slice.invalid_name", "!$([System.String]::Equals('$(AssemblyName)', 'Shop.Tests.app.Runner'))"),
+        ("slice.invalid_slice", "!$([System.String]::Equals('$(KxSlice)', 'app'))"),
+    ]
+    require([(g.get("Text"), g.get("Condition")) for g in guards] == expected, "Missing slice guard")
+
+
+def check_worker_lock(content):
+    lines = [line.split() for line in content.splitlines() if line.startswith(
+        ("dotnet restore Shop.Worker.csproj ", "dotnet build Shop.Worker.csproj "))]
+    require(len(lines) == 2, "Expected Worker restore and build")
+    restore, build = lines
+    require("--use-lock-file" in restore and "--locked-mode" in restore and "--no-restore" in build and
+            all([a for a in line if a.startswith("-p:SharpFlareNetWasmSdkVersion=")] ==
+                ["-p:SharpFlareNetWasmSdkVersion=0.17.1"] for line in lines), "Unpinned NetWasm build")
 
 
 def documents(modules, gates):
@@ -152,15 +230,22 @@ def documents(modules, gates):
         expected_routes = "```text\n" + registry.routing_contract() + "\n```"
         require((ROOT / "ci.md").read_text().count(expected_routes) == 1, "CI route table drift")
     require(modules and modules <= MODULES, "Empty or unknown module selection")
-    expected = {f"{m}.md" for m in MODULES} | {"README.md", "packages.tsv", "gates.tsv", "flows.tsv"}
+    expected = {f"{m}.md" for m in MODULES} | {"README.md", "packages.tsv", "gates.tsv", "flows.tsv",
+                                                        "product.md", "requirements.tsv"}
     require({p.name for p in ROOT.iterdir() if p.name != ".DS_Store"} == expected, "Framework file roster")
     nav = (ROOT / "README.md").read_text()
     for name in MODULES:
         require(f"]({name}.md)" in nav, "Missing module link " + name)
     paths = [ROOT / f"{m}.md" for m in sorted(modules)]
-    check_links([ROOT / "README.md", *paths])
+    require("](product.md)" in nav and "](requirements.tsv)" in nav, "Missing product navigation")
+    check_links([ROOT / "README.md", ROOT / "product.md", *paths])
+    requirements(gates, modules)
     for path in paths:
         content = path.read_text()
+        if path.stem == "boot":
+            check_slice_template(content)
+        if path.stem == "wasm":
+            check_worker_lock(content)
         require(content.count("\n```") % 2 == 0, f"Unclosed code block in {path}")
         require("https://" in content and re.search(r"[0-9a-f]{40}", content),
                 "Missing pinned evidence " + str(path))

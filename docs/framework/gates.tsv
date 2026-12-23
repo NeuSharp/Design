@@ -24,7 +24,7 @@ F22	usage	usage,ai,diagnostics	duplicate observation across price boundary then 
 F23	ai	ai,streaming,usage,cloudflare	split multibyte tool arguments, complete once then repeat with truncated JSON	one explicit call on complete input, no partial call or fabricated token count, cancellation disposes reader
 F24	harness	harness,ai,execution,reliability,security,streaming	disconnect after dispatch then crash before acknowledgment, separately confirm approved child never sent	observer detached only, recover pending effect without unguarded tool reissue, close confirmed non-delivery once, pause missing v1 without blocking v2
 F25	testing	testing,core,wasm	reuse compiled fixture across tenants, inject crash at checkpoint then repeat with fresh state	zero shared mutable state, deterministic schedule, host identities reported separately
-F26	wasm	wasm,sqlite,cloudflare,streaming	replace guest compiler without changing fixture, omit a required import	negative rejected before capability claim, positive must execute same vectors on each actual host
+F26	wasm	wasm,sqlite,cloudflare,streaming	按受审的当前 NetWasm 主机锁清洁复建两次，破坏一个导入	缺锁或 ABI 错误时零试写，恢复后运行同一向量，远端必须对应已核对原件
 F27	ci	ci,generators,sqlite,core	rename across module documents, delete a required declaration and replay a stale Design lock	select both owners, reject missing declarations and stale hashes, clean rerun succeeds
 F28	serialization	serialization,generators,rpc,messaging,cache,http,signalr	same exact amount and Int64 via three codecs, inject escaped duplicate field	identical DTO bytes, reject duplicate before dispatch, cache frame and message metadata remain separate
 F29	boot	boot,core,generators,analyzers,aop,testing	创建 Shop，替换时钟，再制造两个同名手工候选，重建并停止两次	唯一手工项覆盖缺省，冲突编译拒绝，作用域清空，测试替身不进入生产

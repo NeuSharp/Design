@@ -49,6 +49,15 @@ var answer = await App.CartRuns(nextScope).ReadAsync(job.JobId, nextScope.Contex
 2. Reserve 在已核验主体、租户和会话下，按 requestKey 唯一保存原请求规范字节、由宿主生成的 RunId、创建时间、压入授权上限后的 Start 与下文 RunGrant，原子查重。相同输入取原登记，异载荷报 harness.conflict。找回登记仍须重验当前权限。ValidateAsync 后用 AgentWire.Encode(Start) 和既定 start 封装构造 `JobRequest(runId,"harness.run",1,payload,created,0)`，仅经 scheduler.StartAsync 提交。登记后崩溃可同键补交，提交失联先按原 JobId 查证，再按原请求幂等恢复。成功只表示已登记作业。推进、审批、未知回执的恢复走下文 E05。
 3. ReadAsync 先 Find、核对当前身份与登记并 Validate，再读作业。无终态只给状态摘要，Waiting 等进行态通过已授权的 IJobStore.GetAsync 或 IAgentFeed 查询，ReadAsync 对尚未完成者报 harness.pending，对 NeedsReview 返回 Suspended。失败与取消无正文。Completed 只用 ReadCommittedAsync(原会话,runId,context) 取对应修订及末条 Assistant，缺失或错配报 harness.snapshot。将该次读取结果交给主包的 `public static Turn Assistant.CommittedTurn(string runId, long expectedRevision, History? committed)`。expectedRevision 取登记中 Start.ExpectedRevision。主包验证历史修订恰为 checked(expectedRevision+1)，本轮从 User 开始、调用与结果配对、末条为只有一个非空 Text 的 Assistant，返回 Turn(runId,Phase.Completed,committed.Revision,末条文本,null)。缺失、溢出或不匹配统一报 harness.snapshot。桥只处理 History 和 Turn，不读取属于 AI 的 Messages、Part 或 Start.Input，保持关闭传递项目引用时也能编译。禁止从最新一轮猜答复。订阅断开不取消作业。HA-16 在下一轮也已提交后重读旧 RunId，仍应返回旧答复。
 
+### HA-17 · 重新连接后仅查询运行进度
+
+用户关闭页面后从另一设备返回，只需查询原运行进度，无需重发问题、恢复整个模型上下文或读出工具参数。持久桥 Kx.Harness.Execution 增加 `sealed record RunProgress(string RunId,JobState State,long JobRevision)` 和 `DurableAssistant.GetProgressAsync(string runId,KxContext context)`，返回 `Task<RunProgress>`。例如 `var progress = await App.CartRuns(scope).GetProgressAsync(id,scope.Context);`。JobRevision 仅指作业行修订，不传给 SubmitAsync 作为会话版本，也不能代替订阅游标、审批凭证或租约。
+
+1. RunId 先按本页格式校验，非法时抛 ArgumentException。随后使用与 ReadAsync 相同的 FindAsync、受信主体和租户比对、登记版本与 ValidateAsync，再按 read 强读 IJobStore.GetAsync。失去授权、跨主体或找不到登记在对外边界统一报 harness.denied。已授权但登记尚无作业行时返回 harness.pending 错误，交原登记的恢复流程核对，不在查询过程中补交。作业 ID 错配、Revision 小于 1 或未知状态报 harness.snapshot，取消和存储错误原样传播。
+2. 直接报告作业状态，不解码检查点、不调用模型、工具、Relay 或会话读取。Waiting 可能包含多种等待原因，不能自动推断为审批。NeedsReview 指示需要独立核查。Completed 仍须经原 ReadAsync 核验指定运行的已提交回复，读不到时禁止用最近会话补齐。中断查询仅取消本次读取。重复查询不写事件、不推进步骤、不改变原授权截止时间，未完成的旧运行继续保留原版本读取路径。
+
+参照 [StreamingRun.GetStatusAsync](https://github.com/microsoft/agent-framework/blob/05e5fe82a560672d6a04d688e294f5d1732daefc/dotnet/src/Microsoft.Agents.AI.Workflows/StreamingRun.cs#L32-L35) 及 [Checkpoint_Resume_WithPendingRequests_RunStatusIsPendingRequestsAsync](https://github.com/microsoft/agent-framework/blob/05e5fe82a560672d6a04d688e294f5d1732daefc/dotnet/tests/Microsoft.Agents.AI.Workflows.UnitTests/CheckpointResumeTests.cs#L435-L483)。参照 Microsoft Agent Framework 的恢复后状态读取，绑定 Kx 的原运行和当前授权。
+
 ### 基础类型与规则
 
 以下位于 Kx.Harness。Message、Part、Tool、Model、Tokens、Reply 和 Request 使用 Kx.AI 定义。状态机由唯一逻辑执行者推进，订阅者只有读取权。

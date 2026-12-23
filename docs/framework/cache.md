@@ -174,6 +174,20 @@ internal static partial class App {
 4. 在代理内生成 internal sealed `Cache_Read(ICache<Counter> cache)`、`Cache_Retire(ICache<Counter> cache)`，分别实现 `IKxAsyncAdvice<PriceKey,Counter>` 和 `IKxAsyncAdvice<PriceKey,KxUnit>`，均为 Cache 阶段 Order=0。调用 PriceKeyCacheId.Create 一次。同一实例加载接口使用 GetOrLoadAsync，loader 只调用本次 next。普通端口按 Get、Found 判断、一次 next、成功后 Put 排序。默认传播读故障，明确需要上文有限回源时改用手写策略。失效先固定旧键，等 next 正常完成才调用 RemoveAsync；提交后失效失败只按固定错误类别报告，保留写结果，不重放。一次失败、取消及过期均按前述状态机结算。
 5. 方法特性仅描述已具备读写语义的业务接口，不判定提交状态。返回值中携带失败分支或需要跨事务提交钩子的操作，去掉便捷特性并使用手写 KxUse 或直接 ICache。需要重试的读取把有 Observation 的上游调用放在查询实现内，按 [Resilience](resilience.md) 先核对终态再返回 R，禁止把失败 Attempt 缓存成业务值。
 
+## CA12 缓存故障时保留一次受控查询
+
+商品价格页允许在缓存暂时不可读时回到权威源。授权结果、账本和必须强读的资料不经过这条路径。参考 [Spring Cache 的独立读写错误处理](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/main/java/org/springframework/cache/interceptor/AbstractCacheInvoker.java#L65)，将故障按真实调用阶段分开。CA11 的声明式默认仍传播读取故障，普通加载器的合并等待语义保持。以下示例沿用“业务键与加载版本”中的 key 和 Load，将末行替换为独立读取。需要明确回源的只读服务在手写策略中选择下面的独立方法。
+
+```csharp
+var reply = await CacheReads.ReadThroughAsync(cache, key, 60,
+    Load, clock, context);
+return reply.Value;
+```
+
+* Kx.Cache 新增 `public enum ReadPath { Hit, Filled, Bypassed }`、`public sealed record ReadReply<T>(T Value, ReadPath Path) where T : notnull`。静态 `CacheReads.ReadThroughAsync<T>(ICache<T> cache, CacheKey<T> key, int ttlSeconds, Func<KxContext,Task<T>> load, IClock clock, KxContext context) where T : notnull` 返回 `Task<ReadReply<T>>`。只用于已授权的无副作用读取。调用前固定同一对象版本，load 复查该版本。版本不符沿用 app.version_conflict。与默认 Cacheable 互斥，显式使用手写 KxUse 时每次最多执行一次 next。
+* 先验参数、TTL 和预算。Instance 的 TTL 为 1..86400，Eventual 为 60..86400，其他一致性枚举拒绝为 ArgumentException。始终单独调用 GetAsync，不借用 ILoadingCache 的合并接口。命中时不运行 load，0 与 false 仍是 Hit。只捕获 GetAsync 范围内 `cache.provider` 且 Retryable=true 的失败，复查停止条件后仅回源一次，成功返回 Bypassed，不发 Put。cache.corrupt、不可重试 provider、denied、unknown、取消和截止均不回源。
+* 普通 miss 才调用一次 load，非空结果复查停止条件后调用一次 PutAsync。Put 确认成功才返回 Filled。加载或回填故障原样传播，绝不重新执行 load。已派发且结果不明仍保留 cache.unknown，不把异常变成成功。对 load 返回 null 报 cache.codec，禁止写入。load 前和返回或失败后复查原停止条件。跨请求不合并任务，不触发隐式重试或二次读取。ReadPath 只供应用内部计数，不进入缓存键或公开响应。与 [RS15](resilience.md) 组合时，Load 只交付已确认且版本匹配的真实值。仅供展示的替代报价只能在整个缓存调用外产生，不能作为 Load 的成功值写回。
+
 ## KV 与上游核对 · 2026-12-23
 
 - KV 桥按单次调用使用 `ICfKv.GetAsync(key,context.Cancellation)`、`PutAsync(key,bytes,ttlSeconds,context.Cancellation)`、`DeleteAsync(key,context.Cancellation)`。每个操作至多一次宿主调用。不跨请求复用绑定。[KV 写约束](https://developers.cloudflare.com/kv/api/write-key-value-pairs/) 给出 512 字节键与最短 60 秒 TTL。[一致性说明](https://developers.cloudflare.com/kv/concepts/how-kv-works/) 表明负缓存也会滞后，因此删除完成后仍可能读到旧值。使用业务提供的不可变对象版本作为 Id 的一部分，绝不以 KV 失效保障撤权。写热点和需要条件更新的路径走权威 DO 存储，禁止抽象出虚假的全局 CAS。

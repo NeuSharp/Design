@@ -114,9 +114,9 @@ public sealed partial record class Change(
 | 作用对象 | 构造参数 | 可选具名属性 |
 | --- | --- | --- |
 | 顶层 internal static partial class | `KxComposition(string profile = "default")` | 无。一个程序集可有多个独立根，每个根只标一次 |
-| 根，可重复 | `KxBind(string id, Type service, Type implementation, KxLife life)` | `string? Key`、`string? Profile` |
+| 根，可重复 | `KxBind(string id, Type service, Type implementation, KxLife life)` | `string? Key`、`string? Profile`、`bool Primary` |
 | 根内 static 普通方法，一次 | `KxProvide(string id, KxLife life)` | 同上。方法返回值即 service，参数是完整依赖清单 |
-| 根，可重复 | `KxDecorate(Type service, Type decorator, int order)` | 同上。decorator 第一构造参数为被包装的同一 service，不参与普通解析 |
+| 根，可重复 | `KxDecorate(Type service, Type decorator, int order)` | 字段 Key、Profile 同上，不能指定 Primary。decorator 第一构造参数为被包装的同一 service，不参与普通解析 |
 | 根，可重复 | `KxExport(string name, Type service)` | `string? Key`。生成 `internal static T Name(KxScope scope)` 和 `internal static KxSlot<T> NameSlot { get; }`，T 为请求的 service 类型 |
 | 构造或工厂参数，一次 | `KxFrom(string key)` | 无 |
 
@@ -155,10 +155,28 @@ internal static partial class ServiceGraph {
 
 DI 只消费 Build 的**签名**，不能借助方法体解析尚未生成的代理类型。最终用户编译必须能找到其构造器。生成 `ServiceGraph.CatalogSlot` 和 `ServiceGraph.Catalog(scope)`。手写入口直接调用后者，RPC 服务器接收前者。若 Build 的参数改成 ICatalog 而非 CatalogHandler，生成器将看到 proxy→proxy 闭环，报 KXDI003。改成未声明的生成类型作工厂参数则报 KXDI005，不能等待下次构建碰巧成功。
 
+### G15 追加一个实现，同时保留原调用方
+
+产品要求。原应用依赖单一 IRate，第二个承运商加入后，原报价仍选现用承运商，比较页可同时获得所有实现。对齐 Spring [@Primary](https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/autowired-primary.html) 的单值选择。固定对照 [DefaultListableBeanFactory](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-beans/src/main/java/org/springframework/beans/factory/support/DefaultListableBeanFactory.java#L2090-L2113) 和 [DefaultListableBeanFactoryTests](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-beans/src/test/java/org/springframework/beans/factory/DefaultListableBeanFactoryTests.java#L1835-L1845)。只接受显式标记，不按参数名、声明顺序、优先级或父容器关系猜测。
+
+```csharp
+[KxComposition]
+[KxBind("air", typeof(IRate), typeof(AirRate), KxLife.Scoped)]
+[KxBind("road", typeof(IRate), typeof(RoadRate), KxLife.Scoped, Primary = true)]
+[KxBind("compare", typeof(Comparison), typeof(Comparison), KxLife.Scoped)]
+[KxExport("Rate", typeof(IRate))]
+[KxExport("Compare", typeof(Comparison))]
+internal static partial class Delivery { }
+```
+
+1. KxBind 和 KxProvide 的 Primary 默认 false。把值纳入规范模型、相等性和增量输入。仅在本根过滤 Profile、执行 Starter 退让及显式声明冲突检查之后，按精确服务类型和 Key 分组。自动提供项和 Starter 无此标记。Primary 不使两个有效的默认项或两个 UseService 合法。
+2. 一组至多一个首选。若有多个，在按 id 排序的第二个首选的 Primary 名参上仅报一次 KXDI002，列出该组所有首选 id，该组不再报告派生的标量歧义。即使只有集合消费者也拒绝矛盾声明。无歧义时，单候选直接取用，多候选只有一项为首选时取它，否则每个请求单值的位置各报 KXDI002。此规则适用于构造参数、工厂参数、装饰器的普通参数、导出以及 Boot 的单一时钟，不跨 Key 兜底。缺项和可空规则不变。
+3. Comparison 的公开构造参数为 `IRate preferred, IReadOnlyList<IRate> all`。列表仍为 air、road，标量为 road。同一作用域内 Exports 和列表引用各自的同一最外层装饰槽，首选不会复制注册。列表仍执行全部生命周期与可达性检查。删掉比较出口后只使用标量时，air 不发槽。报告 v1 的 exports 和 dependencies 记录实际选择，不能把仍在列表中的 air 当作已退让默认项。
+
 ## 解析、诊断、代码体积
 
 1. 按声明根剔除 Profile 不匹配项，剩下的 id 唯一。注册所有 service、实现、工厂和装饰器须为已闭合可访问引用类型。实现具体、可赋值、恰有一个可访问实例构造器。工厂无泛型、无 Task/ValueTask、无 ref/out/params 或服务定位器参数。接口工厂通过显式参数构建代理，方法体不参与图推断。允许用户明确列出 `IRepo<Order>` 与 `IRepo<Item>` 两个不同闭合节点，不自动关闭未绑定泛型。
-2. 按精确类型和 Key 解析。null Key 只取无键注册。标量必须唯一；可空引用且声明默认值为 null 的参数在缺失时传 null，存在时正常建边，多候选仍失败。`IReadOnlyList<T>` 取同 Key 的全部注册，按 id 的 Ordinal 升序，零项用空数组。列表是保留的依赖参数形状，不能直接注册、装饰或导出。即使指定 Key 或成员数为零，直接导出列表也在声明格式阶段定位 KxExport 报 KXDI006。需要集合出口时注册并导出显式的 ReaderGroup，由其构造参数接收列表，不合成集合槽。构造器、装饰器和 KxProvide 的按值 Kx.Core.KxContext 形参是唯一内建依赖。先按符号识别，工厂体直接传 `resolver.Context`，即本次 scope.Context 的同一引用。不得按服务键查找、生成槽或回落到可选默认值。KxFrom 修饰该参数、注册、装饰或导出 KxContext 均报 KXDI006。寿命分析保留指向 Context 的终点，报告中不生成虚构的绑定 id。
+2. 按精确类型和 Key 解析。null Key 只取无键注册。标量按 G15 选择唯一项。可空引用且声明默认值为 null 的参数在缺失时传 null，存在时正常建边，仍有歧义时失败。`IReadOnlyList<T>` 取同 Key 的全部注册，按 id 的 Ordinal 升序，零项用空数组。列表是保留的依赖参数形状，不能直接注册、装饰或导出。即使指定 Key 或成员数为零，直接导出列表也在声明格式阶段定位 KxExport 报 KXDI006。需要集合出口时注册并导出显式的 ReaderGroup，由其构造参数接收列表，不合成集合槽。构造器、装饰器和 KxProvide 的按值 Kx.Core.KxContext 形参是唯一内建依赖。先按符号识别，工厂体直接传 `resolver.Context`，即本次 scope.Context 的同一引用。不得按服务键查找、生成槽或回落到可选默认值。KxFrom 修饰该参数、注册、装饰或导出 KxContext 均报 KXDI006。寿命分析保留指向 Context 的终点，报告中不生成虚构的绑定 id。
 3. 逐个注册应用同 Key 装饰器，order 小的在外，反序建立包装节点。每层继承被包装者生命周期，首参指向上一个内层节点。其他参数正常建边，禁止装饰器通过其他参数或集合再次获得自己。服务先成功创建，包装对象再登记，释放顺序相反。集合、可选实际命中、工厂显式参数和装饰器均加入完整图。
 4. 对全部有效注册做三色 DFS，按 id 和参数顺序稳定遍历，回边输出完整环路。随后按依赖优先拓扑序缓存每节点第一条到 Scoped/Context 的路径。任何 Singleton 能到达这种节点即失败，即使绕经瞬态或列表。工厂黑箱内部错误由 [Core](core.md) 保底。检查复杂度 O(V+E) 加稳定排序和错误路径输出，禁止枚举所有路径。
 5. 只从导出方法及显式 Boot 内部入口反向可达的节点发射 internal static readonly KxSlot<T>，每个注册与包装层唯一，用 static 工厂和 `resolver.Get(...)` 直连，无运行时 Type 查找、反射构造或全局容器。依赖优先初始化，工厂函数内才访问其他槽。未用根不应根化未用实现。槽放在生成的嵌套 private static class `__KxSlots`，与用户 partial 静态字段初始化顺序隔离。嵌套容器为 private，字段为 internal，确保外层根可访问字段且其他类不可直接命名容器。占名报 KXDI006。按依赖优先序编号 S0、S1…，同级以原 id 和装饰层从内向外排序。允许在导出方法内访问嵌套槽，禁止在用户静态初始化器中触发业务解析。手装、生成和组合装配对同一 Core 用例给出相同结果。
@@ -166,7 +184,7 @@ DI 只消费 Build 的**签名**，不能借助方法体解析尚未生成的代
 | 错误 | 位置和触发条件 |
 | --- | --- |
 | KXDI001 | 缺少必需绑定或装饰器找不到目标，定位请求参数或声明 |
-| KXDI002 | 标量或导出歧义，附候选 id |
+| KXDI002 | 标量或导出歧义、同组首选声明重复，附按 Ordinal 排序的候选 id |
 | KXDI003 | 回边所指参数，附完整闭环 |
 | KXDI004 | Singleton 捕获 Scoped 或 KxContext，定位首条违规依赖，附全链 |
 | KXDI005 | 无唯一构造、不可见、不可赋值、未闭合泛型或非法工厂 |

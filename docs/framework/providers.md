@@ -13,6 +13,8 @@ public sealed class ObjectClient
     public StoreFeatures Features { get; }
     public Task<ObjectInfo?> HeadAsync(string key, KxContext context);
     public Task<byte[]?> GetBytesAsync(string key, KxContext context, int maxBytes = 65536);
+    public Task<ObjectRead> OpenSectionAsync(ObjectInfo expected, long offset, long length,
+        KxContext context);
     public Task<ObjectWrite> CreateBytesAsync(string key, ReadOnlyMemory<byte> data,
         KxContext context);
     public Task<ObjectWrite> ReplaceBytesAsync(string key, ReadOnlyMemory<byte> data,
@@ -44,7 +46,8 @@ namespace Kx.Providers;
 
 [Flags] public enum StoreFeatures {
     None = 0, Range = 1, ConditionalRead = 2, ConditionalWrite = 4,
-    Paging = 8, StrongReadAfterWrite = 16, AbortBeforeCommit = 32, CreateOnly = 64
+    Paging = 8, StrongReadAfterWrite = 16, AbortBeforeCommit = 32, CreateOnly = 64,
+    Section = 128
 }
 public sealed record ObjectInfo(string Key, string ETag, long Size);
 public sealed record ObjectPage(IReadOnlyList<ObjectInfo> Items, string? Cursor);
@@ -76,6 +79,14 @@ public interface IProviderMap<T> where T : class {
 `ProviderMap<T>(IReadOnlyDictionary<(string TenantId,string Name),T> entries, IClock clock)` 按键复制快照，大小写敏感，空名称和重复逻辑键拒绝。仅注册闭合泛型，构造时注入已验证的请求级绑定，借用实例。Require 先检查 deadline、取消和 SubjectId、TenantId，使用已验证 TenantId 和精确别名查表。无租户报 `providers.identity`，未登记报 `providers.unbound`，无默认租户、空别名、跨资源重试或枚举 secret。存储实例同时绑定单一 tenant，所有操作都要复核。跨租户共享 bucket 时编排层对每个租户提供唯一、非空且末尾为斜杠的固定前缀，禁止前缀相互包含。
 
 `Kx.Providers.Cloudflare.R2Store(ICfR2 binding, string tenantId, string prefix, IClock clock)` 校验前缀与调用上下文。对象 key 按 UTF-8 原样拼接，禁空、前导斜线、反斜线、控制字符、空路径段和单独的 . 或 .. 段，含前缀最多 1024 字节，不隐式解码。列表查询允许空前缀和单个末尾斜线。返回项必须全部属于请求前缀，只移除固定租户前缀，任一违规即整页失败。ETag 是无引号的供方不透明值，不推断内容摘要。offset 和 length 同时缺省或同时存在，offset≥0、length>0、相加不溢出，长度和偏移不超过 JS 安全整数及已核实宿主上限。起点大于或等于全长报 `providers.range`，尾部可缩短。禁止自动改用全量下载。
+
+### P10 一笔订单的一段回执
+
+消费者先拿 `ObjectInfo`，使用 `await receipts.OpenSectionAsync(info,1,2,context)` 读取同一版本的第二、第三字节。HTTP、桌面客户端和作业都只需处理 Missing、PreconditionFailed、Found。应用为每次请求从可信上下文选择同一 store，传入该 store 的 Head 或已确认写入返回的元数据，不从请求参数构造 ObjectInfo。
+
+* `StoreFeatures.Section = 128` 独立于 Range。新增 `public interface ISectionObjectStore : IObjectStore`，成员是 `Task<ObjectRead> OpenSectionAsync(ObjectInfo expected,long offset,long length,KxContext context)`。ObjectClient 增加相同参数和返回值的 public 方法。检查停止、接口、Section 与 ConditionalRead、同一租户和逻辑键后再派发。缺能力报 providers.unsupported，不允许退回普通 Get。offset 或 length 非法、Size 无效、标签超出 1..256 个可见 ASCII 字符或含空格、双引号、星号、反斜线中的任一字符时为 providers.invalid。offset 大于等于 Size 报 providers.range。合法长度先取 `min(length,Size-offset)`，不做可能溢出的加法。offset、length、Size 限 JS 安全整数。空对象没有可读区间。
+* R2Store 实现 ISectionObjectStore，在绑定提供 ICfR2Section 且 section 和 conditional_read 资格有效时才公开 Section。加一次受信租户前缀，按 [CF17](cloudflare.md) 调用一次 GetSectionAsync，返回前复核前缀再剥去。null 为 Missing 且 Info、Body 均空。合法异标签元数据且无 body 为 PreconditionFailed，返回当前逻辑 Info。命中必须有原 Info 与唯一 body。复用常规读的长度校验器，在读完目标长度后以一字节探针核对 EOF，短读、超读与释放遵循原规则。不得以新版自动续传。调用者读取后显式 await DisposeAsync，提前中断不再读。
+* 对外 HTTP 下载的组装由应用负责。使用 [H-Product](http.md) 的闭包捕获本次可信 info，Found 适配为 IHttpBody，读和释放原样转发，其他两种状态返回 null 表示旧表示已不可用。入口先授权，再查 Head。最初 Head 缺失走 404。版本不稳的请求不交付部分成功。同一 Handler 中不保存上一次调用的资源，Providers 包不引用 Http。
 
 ## 云端边界
 

@@ -77,7 +77,7 @@ if (dto is null || dto.BuyerId != "u1" || dto.Status != "new" || dto.Version != 
 2. 按成功证据、条数、逐位置角色的顺序验证，辅助项必须恰有一行且唯一自有键按 Ordinal 等于预期名称，值为非负安全整数。首个错位即 Decode / InvalidPayload，保留 PhysicalIndex，不交付任何计数。已确认成功保留 SuccessConfirmed / Committed，未确认的已发断线仍为 Unknown。禁止从值组合或元数据推断来源，不声称能识别没有位置标记的相同普通结果互换。
 3. **SERV 2 的部署覆盖。** 成功历史与未决日志分工如下。TX 与 SERV 两项覆盖分别记为 `TX4.framework.1`、`SERV2.framework.1`，修订号、当前条款及向量摘要由框架锁和候选外层清单关联。SQ-TX、SQ-D1、SQ-SERVICES 及所有受影响消费和验收后继必须按覆盖后的有效输入重新出证。原锁、原图及历史账本只读。历史合同本身若另行升级仍按上段流程。
 
-遵守[成对替换试验](../sqlite/runtime/upgrades.md#paired-upgrade-trial)。冻结同一完整候选的 Sqlite（含 Generator）、Local、Tool、Cloudflare.Abstractions 和 Sqlite.Cloudflare 五套包及符号。Cloudflare.SharpFlare 为第六套，单列实现。升级试验根只替换具体实现与入口，旧根用原六套，两个根都禁用上层源码引用。实测还原后的 DLL 和生成输出与归档同等重要。先按缺证据或验收失败判 `blocked`，公开面、生成内容或行为改变判 `contract-review`，同包选中不同可移植资产判 `asset-review`，仅剩宿主替换且所有比较等价才判 `host-only`。主动更改冻结的应用输入或包字节使该次对照无效，重建全套候选。任何替换均须重新走常规六包验收才能发布。
+当前 Worker 交付只按 [N 的锁定清单](wasm.md) 验收，运行 U01–U10 基线和故障向量。替换工具链只保留架构边界，未来实际变更时才遵守[成对替换试验](../sqlite/runtime/upgrades.md#paired-upgrade-trial)。冻结同一完整候选的 Sqlite（含 Generator）、Local、Tool、Cloudflare.Abstractions 和 Sqlite.Cloudflare 五套包及符号。Cloudflare.SharpFlare 为第六套，单列实现。升级试验根只替换具体实现与入口，旧根用原六套，两个根都禁用上层源码引用。实测还原后的 DLL 和生成输出与归档同等重要。先按缺证据或验收失败判 `blocked`，公开面、生成内容或行为改变判 `contract-review`，同包选中不同可移植资产判 `asset-review`，仅剩宿主替换且所有比较等价才判 `host-only`。主动更改冻结的应用输入或包字节使该次对照无效，重建全套候选。任何替换均须重新走常规六包验收才能发布。
 
 **数据库版本推进由部署消费者持有。** 每次只处理一个已核验资源，先隔离流量、排空旧写者、留存可恢复的旧数据版本。部署清单按 [Tool 快照](../sqlite/api/codegen.md) 的文件顺序储存从 1 开始的连续序号、原文件字节 SHA-256 和逐前缀产生的快照摘要。每资源首次显式初始化空表 `CREATE TABLE kx_schema_history(n INTEGER PRIMARY KEY CHECK(n>0), file_hash TEXT NOT NULL, snapshot_hash TEXT NOT NULL)`。此表由部署器独占，排除在业务 schema 输入之外。已有数据且无可信历史时禁止自动领养。重读所有历史行按 n 排序，要求精确等于清单前缀。缺口、同号异文、未知新版本或绑定变更均停在隔离态。已完整应用时不再执行 DDL。
 
@@ -100,6 +100,38 @@ dotnet kx db restore-plan --manifest deploy/orders.json --point 2026-12-23T01:00
 ```
 
 时间点恢复前先隔离旧代写者、部署器和 Relay，在目标库之外封存资源代际、迁移尝试、原操作键与请求摘要、入站确认、外部副作用回执和最新授权水位。恢复后递增代际，旧租约、缓存和书签作废。先核对历史前缀和结构，再逐键比较恢复点与外部记录。已确认发送但库内缺回执的事件仅凭独立终局证明修复去重状态，禁止再发。已确认入站但缺业务行的操作单独核对业务结果，不能靠补回执冒充业务完成。未知、摘要冲突、证明缺失或授权不可核实均隔离待核。数据库结构验证通过不能独自恢复派发资格。按 [Data 恢复顺序](data.md) 分别放开读、写、Relay。
+
+## S9 · 版本投影的独立 SQL 合同
+
+**用户目标。** 同一租户下，先到 v2 再到 v1 时仍能查询 v2，删除后的旧内容不可复现。另一个租户同键互不影响。单次接收的去重、凭据、投影三者要么都提交，要么都不变。只核验 SQL 能力，业务装配由 [Data](data.md) 负责。这里的测试只依赖 SQL 包，绝不引入外层项目。
+
+**固定夹具。** 每个物理来源或目标只服务一个投影定义。逻辑表由应用迁移管理，技术队列和操作表由上层独占。下列方括说明为列类型和约束。表均为 STRICT、非空、无触发器、无级联写，TEXT 取 BINARY。T 为 TEXT，I 为 INTEGER，B 为 BLOB，列头的 `+` 表示按书写顺序组成主键。所有语句参数化，宿主整型和二进制按端口的精确传输合同。
+
+| 位置 | 表与必需约束 |
+| --- | --- |
+| 来源 | `projection_gate(+tenant:T, generation:I, active:I, pending:I, capacity:I)`，active 为 0/1，容量在 1..256，0 ≤ pending ≤ capacity |
+| 来源 | `projection_ticket(+tenant:T,+event_key:T, created_ms:I, image:B)`，索引 (tenant,created_ms,event_key) |
+| 来源 | `projection_source(+tenant:T,+id:T, version:I, group_id:T, sort_ms:I, deleted:I, image:B)`，version>0，deleted 为 0/1，含墓碑 |
+| 目标 | `projection_epoch(+tenant:T,generation:I,active:I)`，active 为 0/1。`projection_receipt(+tenant:T,+event_key:T,image:B)` |
+| 目标 | `projection_item` 同来源快照结构，另建 `(tenant,group_id,sort_ms DESC,id DESC) WHERE deleted=0` 索引。image 覆盖全部公开投影字段和代际，查询时核对列与编码一致 |
+
+1. 来源同一事务内，在业务 CAS 后按 tenant、generation、active=1 且 pending<capacity 更新 pending+1，插一张独立票，再按版本写快照。v1 只 INSERT，后续只 UPDATE 同键未删行且版本恰为新版本减一。删除也写完整墓碑。随后插入发布意图。每次直接修改一行，紧邻计数守卫。任一失败令整个事务回滚。核销单独按 tenant、event_key 和原 image 删除一行票，再以同代活动且 pending>0 递减一行。核销去重与两次修改同事务。
+2. 目标 D1 将同租户消费键及原帧登记、凭据插入、投影写入和所有守卫冻结在一个 batch。凭据用 `INSERT … SELECT … WHERE EXISTS` 验证同租户目标代际及 active=1。受控的 UPSERT 等价于下列语句。示例是 SQL 期望，实际通过静态 DSL 构造。直接计数 1 表示限定目标匹配，旧版本物理匹配一次但逻辑快照保持不变，禁止以直接计数推断更新到新版本。
+
+```sql
+INSERT INTO projection_item(tenant,id,version,group_id,sort_ms,deleted,image)
+VALUES(?,?,?,?,?,?,?)
+ON CONFLICT(tenant,id) DO UPDATE SET
+  version  = CASE WHEN excluded.version > version THEN excluded.version ELSE version END,
+  group_id = CASE WHEN excluded.version > version THEN excluded.group_id ELSE group_id END,
+  sort_ms  = CASE WHEN excluded.version > version THEN excluded.sort_ms ELSE sort_ms END,
+  deleted  = CASE WHEN excluded.version > version THEN excluded.deleted ELSE deleted END,
+  image    = CASE WHEN excluded.version > version THEN excluded.image ELSE image END
+WHERE excluded.version <> version OR excluded.image = image
+```
+
+3. 同版本异文应影响零行，计数 CHECK 必须在同批触发失败。只有新强读证明版本和内容冲突后才能报告冲突。目标端先做同键同帧去重，必须另建无该消费键的预填行测试以命中 UPSERT 的异文分支。点读含墓碑，列表限定当前 tenant、group_id、deleted=0，续页条件 `sort_ms < ? OR (sort_ms = ? AND id < ?)` 必须整体加括号与前述过滤条件相与。只比较同一代际，换代后旧票、锚点和封套都不能复用。
+4. 用户版本与排序列保留整数比较，不先转浮点。v=9007199254740993 与 v−1 各重放，精度不足要在派发前拒绝该宿主。移除版本谓词、移除 tenant、将接收登记单独提交、将 guard 推迟到批外均必须被对应反例检出。失败禁用该部署的投影能力，保留单库独立验收和所有未决状态。
 
 ## 逐项复核与新增判据
 

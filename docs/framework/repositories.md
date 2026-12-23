@@ -153,6 +153,29 @@ var result = await work.CommitAsync(new DataOperation("order.pay", key, request)
 
 示例直接传入同步 lambda，也可使用本编译可核验的同步方法组。把同一 lambda 先存为 Action 再传会触发 [KXDATA001](analyzers.md)。查库、网络访问和异步编码在进入提交前完成。同一逻辑库的一次提交受 [Data](data.md) 和 [Reliability](reliability.md) 的完整限额与结果表约束。跨库、交叠、混用父会话、读后决定后项的 D1 批均拒绝。Unknown 仅按原操作核对，PendingParent 等外层，已确认提交后解码失败保留 Committed，三者均禁止自动重放。已确认回滚才允许经业务重新决策。Local、DO 的交互式分支使用 `work.Transaction(tx => { var r = new IOrderRepositoryImpl(tx); var o = r.FindById(id) ?? throw new InvalidOperationException(); return r.Update(o with { Status = "paid" }); })`。子会话只在同步回调内有效，异常逃逸撤销事务，无外部发布。D1 在调用委托前拒绝。
 
+### RP17 · 写入订单后按版本查询
+
+**角色和边界。** 用户付款成功后刷新详情，最少要看到刚提交的版本。客服按买家翻页，投影未就绪应得到明确可重试的等待状态。参考 [Spring Data 聚合事件](https://docs.spring.io/spring-data/relational/reference/repositories/core-domain-events.html) 在仓库写入边界登记事件的用法。这里显式使用同一写集，保存时登记一次，读、按键查重及失败回滚不派发。`DeleteAsync(id,version)` 没有完整实体，禁止据此推导删除事件。启用投影的命令只使用 Stage 和已授权的同版本快照。此例需用带 DeletedAt 的软删表。
+
+`Kx.Repositories` 额外提供以下可直接构造的普通类型，无新生成器、标记或包。`sealed class ProjectedRepository<T> where T:class` 构造器 `(ProjectionStore store,Func<ProjectionImage,T> decode)` 只接查询角色。`Task<ProjectedHit<T>> GetAsync(string id,ProjectionStamp? minimum=null)` 和 `Task<ProjectedPage<T>> ListAsync(string group,int size=32,ProjectionAnchor? after=null,ProjectionStamp? minimum=null)` 把原参数交给 Data 同名方法。公开 sealed record 为 `ProjectedHit<T>(ProjectionSource Source,T? Item)`、`ProjectedPage<T>(ProjectionSource Source,IReadOnlyList<T> Items,ProjectionAnchor? Next)`，两者均约束 `where T:class`。只对可见项解码，每项一次，失败整页报 data.mapping，不能交付半页或推进锚点。
+
+订单消费者把 `IOrderRepository`、来源 ProjectionStore 及 IDataSession 一起注入命令服务。先校验目标买家和旧版本，应用预编码完整投影。下例 `order` 来自已加载的付款前快照，`key` 为可信原命令键。`plan` 取 Data 的订单配置，`request` 固定主体分区、订单号、期望版本、目标状态和版本化命令体，重投不得根据当前行改写。`reply` 依次为投影代际与版本，各 8 字节大端有符号整数，先按本次 plan 及预定新版本编码。同键恢复先以原请求查重，已命中不得先校验已变化的当前版本。变量 `view` 为 scoped 来源实例。
+
+```csharp
+var paid = order with { Status = "paid" };
+var image = new ProjectionImage(paid.Id, checked(order.Version + 1),
+    paid.BuyerId, paid.CreatedMs, false, "paid"u8.ToArray());
+var result = await session.Work.CommitAsync(new DataOperation("order.pay", key, request), w =>
+{
+    orders.StageUpdate(w, paid);
+    view.Stage(w, image);
+}, reply);
+```
+
+示例将状态作为严格 UTF-8 投影，合法值仅 new、paid，Id 从 image.Id 读取，组成 OrderCard。删除用同一命令形状，StageDelete 后登记 Deleted=true、空 Value，保留原组、排序列和递增版本。写入方的状态转换要求 buyer 和 CreatedMs 不变。只对已确认的返回解码版本。首次成功把当前代、订单号及已确认版本作为受保护的查询水位，确认重投用原回执的代际，禁止把旧版本票直接换成当前代。
+
+在后续已授权请求中，把 `ProjectedRepository<OrderCard> cards` 注入查询服务。`await cards.GetAsync("o1",minimum)` 的来源为 Index、Origin 或 Pending。来源为 Pending 时 UI 显示“正在同步”，不展示旧记录，不再次发起付款。`await cards.ListAsync("u1",2,null,minimum)` 未达到水位返回空等待结果，无游标。无 minimum 表示显式接受最终一致。列表的 Next 仅供同一授权查询续用。查询视图和直接 CRUD 仓库分开注入，后者无权选择全局查询索引。
+
 ## 映射、预算和失效
 
 * 仅发射生成列引用和闭合构造调用，按 [SQL 映射](../sqlite/api/mapping.md) 读 ordinal。投影只含所需列和隐藏控制列，不得回填不完整实体，禁止 Select *。字段列序使用构造参数次序，控制列按最终排序、存在键、总数顺序追加并按列身份去重。关系侧显式 Nullable，值为 NULL 时不调用非空转换器。自定义双向类型沿用生成列 codec，仅默认允许等值和集合。范围限 long 与 BINARY string，禁止以 REAL 排序金额。Worker 的有符号 64 位值含计数和版本通过 [精确文本传输](../sqlite/runtime/cloudflare.md#value-transport)，保持原生 WHERE 与 ORDER BY，不能证明无损时拒绝。空 BLOB、NULL、空文本分别保留。动态 SqlValue、单向 codec 和缺失类型不生成写入。

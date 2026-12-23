@@ -148,6 +148,21 @@ internal sealed class Find : IFind {
 
 [ReflectiveMethodInvocation.proceed](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-aop/src/main/java/org/springframework/aop/framework/ReflectiveMethodInvocation.java#L144) 和 [oneAdvisedObjectCallsAnother](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/test/java/org/springframework/aop/framework/AbstractAopProxyTests.java#L236) 导出嵌套调用验证，A15 要求两个代理显式传递同一 Context，内层失败后外层保留本次操作号，不使用线程局部代理。
 
+## A16 把已有服务的一次内部调用移到受检查的入口
+
+已有订单服务在 `Preview` 内调用 `Read`。业务要求非法编号在到达存储前被 Positive 拒绝，两个公开入口结果相同。只有代理收到调用才执行声明的策略。即使把 this 强转成接口，调用对象仍是原服务。禁止用全局当前代理、线程局部值或注入自己绕过构造闭环。
+
+```csharp
+// 复用 A15 的 IFind、Find、Positive，应用调用它持有的代理接口。
+internal sealed class Preview(IFind checkedFind) {
+    public Task<int> Run(int id, KxContext context) => checkedFind.Read(id, context);
+}
+```
+
+保留原业务服务的外部签名，把查询实现拆到 Find，在同一请求向 Preview 构造器交付 `new IFindProxy(new Find(), clock, new Positive())`。静态装配时复用 A15 的代理槽，另加 Preview 的 Scoped 绑定和导出。原目标只用来建立代理，不能作为上层快捷入口。手写路径由应用的 IFind 包装类使用 A15 的 InvokeAsync 与同一 Positive。策略只执行一遍。跨程序集时依上文公开工厂构造，代理仍留在声明程序集。
+
+对照 [JdkDynamicAopProxy](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-aop/src/main/java/org/springframework/aop/framework/JdkDynamicAopProxy.java#L207-L208) 和 [AbstractAopProxyTests](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/test/java/org/springframework/aop/framework/AbstractAopProxyTests.java#L316-L324) 的 this 与代理调用计数。Kx 不提供当前代理定位入口。显式直接强转也按 [N14](analyzers.md) 定位。未装分析器时同样要以目标调用次数防止装配回归。
+
 ## 上游实读 · 2026-12-23
 
 - Spring Framework [v7.1.1](https://github.com/spring-projects/spring-framework/releases/tag/v7.1.1) 及 main [ReflectiveMethodInvocation.proceed](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-aop/src/main/java/org/springframework/aop/framework/ReflectiveMethodInvocation.java) 体现逐层推进和克隆调用栈。[AbstractAopProxyTests](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/test/java/org/springframework/aop/framework/AbstractAopProxyTests.java) 的 reentrance、cloneInvocationToProceedThreeTimes 对应 A03、A04。Kx 只在受控重试槽复制内链，采用显式代理，按[自调用限制](https://docs.spring.io/spring-framework/reference/core/aop/proxying.html)保留绕过负例。

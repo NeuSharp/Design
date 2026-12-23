@@ -26,6 +26,21 @@ var report = await App.Costs(adminScope).ReviewAsync("orders", new Period(0, 200
 
 核读 [OpenCost 的按来源和窗口取数](https://github.com/opencost/opencost/blob/96c67b0ce4223049ec94b44659123aa7b0f8c1b8/pkg/cloudcost/memoryrepository.go#L36-L50) 和 [来源、时间均须命中的测试](https://github.com/opencost/opencost/blob/96c67b0ce4223049ec94b44659123aa7b0f8c1b8/pkg/cloudcost/memoryrepository_test.go#L13-L70)。这里额外绑定不可变快照。US-10 强制在读取价表和首行之间切换指针，旧报告与指定旧 ID 重算相同，新的缺测输入只使相关成本变为未知。
 
+### US-11 · 核对一张包含多种资源的账期报告
+
+运维者希望同时核对订单请求与数据库读行成本。分两次读“当前”版本可能正好跨过账单修订，两个单项都正确，加总结果却无法重现。沿用 [OpenCost 的跨窗口集合汇总](https://github.com/opencost/opencost/blob/96c67b0ce4223049ec94b44659123aa7b0f8c1b8/core/pkg/opencost/cloudcost.go#L444)思路。Kx 只汇总同一完整账期、同一账户与币种、计费维度互不重叠的受信快照，不合并免费额度、不自动补账、不进行扣款。
+
+```csharp
+var summary = await App.Costs(adminScope).ReviewSetAsync(
+    ["orders", "reads"], new Period(0, 2000), "USD", 35,
+    adminScope.Context);
+```
+
+1. 主包给 UsageClient 增加 `Task<SetReview> ReviewSetAsync(IReadOnlyList<string> aliases, Period period, string currency, long thresholdNanos, KxContext context, string? snapshotId = null)`。返回 `public sealed record SetReview(string SnapshotId, IReadOnlyList<Review> Items, Comparison Total, Alert Alert)`。Items 为只读副本，按别名 Ordinal 升序，一项一个 Meter。单项 Alert 与 US-09 一样使用输入阈值，整体 Alert 单独比较汇总估算。此报告仅供运维查看，不进入 UsageWire。禁止把报告当作新的观测入账。
+2. 在 IUsageSnapshots 旁公开可选派生接口 `IAccountUsageSnapshots : IUsageSnapshots`，提供 `ValueTask<IUsageSet> OpenSetAsync(IReadOnlyList<Meter> meters, Period period, string? snapshotId, KxContext context)`。`public interface IUsageSet : IAsyncDisposable` 有只读 `string Id` 和 `IReadOnlyList<IUsageSnapshot> Items`，并提供 `ValueTask EnsureAuthorizedAsync(KxContext context)` 复核当前主体对整个集合的读取资格，拒绝为 usage.denied。旧端口不具备此能力时报 usage.snapshot，不能循环使用单项“最新”读来代替。Items 与请求顺序严格相同，仅成员值对象可带出。成员租约由集合拥有，调用方只释放整个集合。打开失败时提供者回收所有已开资源。读完或失败后 UsageClient 等当前枚举器释放，再在 finally 中等待集合逆序释放所有成员。释放错误不替换前面的主错，只有释放失败时以 usage.snapshot 失败，不给部分报告。
+3. 入口先按 US-09 复核身份与别名授权。别名数不在 1..32、同名或同 Meter 重复报 usage.invalid，不同 Provider 或 Account 报 usage.denied，均不读快照。只允许独立计费的 Meter，选择 ai.input_total 报 usage.invalid。合并导入器先以整个账户和账期校验票据行唯一、计费范围不重叠、来源完备、免费额度独立，再一次性发布同一 Id。共享阶梯、共用免费池、重复发票行、来源缺失或不能证明互斥均报 usage.snapshot，保留原指针。共享同一个事件 ID 的不同物理维度按原有 Meter 规则核验。
+4. 固定一次账户指针和读取租约。核对快照 Id、数量、每项 Id、次序、价表 Meter 与窗口，禁止自动切到新版本。各项按顺序用 US-09 的 Quote、Check 和 Compare，每次开始计价前和最终合计后、释放集合前依次复查停止、调用 EnsureAuthorizedAsync 一次、再复查停止。不得从报告访问底层读端。币种错误、过期授权和取消不返回任何部分结果。EstimatedNanos 与 InvoicedNanos 各自先查空，任一项为 null 则该列合计 null，否则按顺序 checked Int64 求和。DeltaNanos 仅在两项合计已知时 checked 相减。估算未知则整体 Alert=Unknown，已知且达到阈值则 Reached，其余 Below。溢出报 usage.overflow。缺票仅影响开票与差额，已知零额按 0 计算。
+
 ### 基础类型与规则
 
 ```csharp

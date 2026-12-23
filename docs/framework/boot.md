@@ -16,7 +16,7 @@ dotnet kx test-slice app
 dotnet kx explain --format json
 ```
 
-标准树含 `.config/dotnet-tools.json`、`global.json`（SDK 11.0.101）、`Directory.Build.props`、`Directory.Packages.props`、`src/Shop/Shop.csproj`、`src/Shop/Program.cs`、`tests/app/Slice.csproj` 和 `tests/app/Program.cs`。包版本由工具随包发布的精确版本表写入中央管理，禁止浮动版本。首次 restore 写各项目 packages.lock.json，之后 build 使用 locked mode。标准应用项目如下。切片授权仅在对应测试构建注入。
+标准树含 `.config/dotnet-tools.json`、`global.json`（SDK 11.0.101、rollForward=disable）、`Directory.Build.props`、`Directory.Packages.props`、`src/Shop/Shop.csproj`、`src/Shop/Program.cs`、`tests/app/Slice.csproj`、`tests/app/Program.cs` 和 `tests/app/overrides.json`。包版本由工具随包发布的精确版本表写入中央管理，禁止浮动版本。首次还原建立托管项目锁，切片和 Worker 的独立锁见下文。标准应用项目如下。切片授权仅在对应测试构建注入。
 
 ```xml
 <Project Sdk="Microsoft.NET.Sdk">
@@ -26,13 +26,14 @@ dotnet kx explain --format json
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <CompilerGeneratedFilesOutputPath Condition="'$(KxReportId)' != ''">$(MSBuildProjectDirectory)/obj/kx/$(KxReportId)</CompilerGeneratedFilesOutputPath>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Kx.Core" />
     <PackageReference Include="Kx.Boot" />
     <PackageReference Include="Kx.Generators" PrivateAssets="all" />
     <PackageReference Include="Kx.Analyzers" PrivateAssets="all" />
-    <InternalsVisibleTo Include="Shop.Tests.$(KxSlice)" Condition="'$(KxSlice)' != ''" />
+    <InternalsVisibleTo Include="Shop.Tests.$(KxSlice).Runner" Condition="'$(KxSlice)' != ''" />
   </ItemGroup>
 </Project>
 ```
@@ -71,27 +72,72 @@ namespace Kx.Generated
 
 ## CLI 与模板契约
 
-命令、参数与 slice 名区分大小写。新建名匹配 ASCII `[A-Z][A-Za-z0-9]{0,62}`，排除系统保留设备名。只向当前目录下不存在的同名目录原子创建，冲突时保留原目录。其余命令从模板根执行，要求唯一匹配根目录名的 `src/<Name>/<Name>.csproj`，其他库置于独立同级子目录，禁止猜第一个项目。使用参数数组调用 SDK，向 stderr 输出构建日志。退出 0 成功，2 参数、模板或切片错误，3 还原、编译或工具链失败，4 测试失败，5 缺失、损坏或多份报告，130 取消。数据命令 `dotnet kx db inspect`、`plan`、`apply`、`verify`、`restore-plan` 的协议版本、独立输入输出和失败语义由 Data 负责，见 [Data](data.md)。
+命令、参数与 slice 名区分大小写。新建名匹配 ASCII `[A-Z][A-Za-z0-9]{0,62}`，排除系统保留设备名。只向当前目录下不存在的同名目录原子创建，冲突时保留原目录。除 build、explain 和 test-slice 显式指定已有项目外，应用命令从模板根执行，要求唯一匹配根目录名的 `src/<Name>/<Name>.csproj`，其他库置于独立同级子目录，禁止猜第一个项目。使用参数数组调用 SDK，向 stderr 输出构建日志。退出 0 成功，2 参数、模板或切片错误，3 还原、编译、工具链、替换不符或运行器失败，4 测试断言失败，5 缺失、损坏或多份报告，130 取消。数据命令 `dotnet kx db inspect`、`plan`、`apply`、`verify`、`restore-plan` 的协议版本、独立输入输出和失败语义由 Data 负责，见 [Data](data.md)。
 
 | 命令 | 行为 |
 | --- | --- |
 | `dotnet kx new <Name> [--starter <name>]` | 缺省 minimal，每次一个模板。只写静态文件，不访问服务、安装全局工具、申请凭证或部署 |
-| `dotnet kx build` | 还原应用再执行 `dotnet build src/Shop/Shop.csproj --no-restore -c Debug`，替换实际名称。应用引用的 Schema 项目先编译。保持默认 profile，不切换宿主 |
-| `dotnet kx test-slice <slice>` | 所有模板有 app，非 minimal 另有同名 slice。以对应 `tests/<slice>/Slice.csproj` 为入口执行 restore、build 及 `dotnet run --project tests/<slice>/Slice.csproj --no-build --no-restore -p:KxSlice=<slice>`，前两步也传同一属性。禁止选错时回落跑 app |
-| `dotnet kx explain [--format <format>]` | format 仅 text、json，默认 text。重新构建当前应用，以 SDK 输出取本次报告，禁止调用 Main。stdout 只含所选报告。构建失败时仅返回本次诊断，禁用旧文件 |
+| `dotnet kx build [--project <file>]` | 还原应用再执行 `dotnet build src/Shop/Shop.csproj --no-restore -c Debug`，替换实际名称。应用引用的 Schema 项目先编译。保持默认 profile，不切换宿主 |
+| `dotnet kx test-slice <slice> [--project <file>]` | 所有模板有 app，非 minimal 另有同名 slice。以对应 `tests/<slice>/Slice.csproj` 为入口执行 restore、build 及 `dotnet run --project tests/<slice>/Slice.csproj --no-build --no-restore -p:KxSlice=<slice>`，前两步也传同一属性。禁止选错时回落跑 app |
+| `dotnet kx explain [--project <file>] [--format <format>]` | format 仅 text、json，默认 text。重新构建当前应用，以 SDK 输出取本次报告，禁止调用 Main。stdout 只含所选报告。构建失败时仅返回本次诊断，禁用旧文件 |
 
-切片是设定 `UseAppHost=false` 的 net11.0 console，程序集名 `Shop.Tests.<slice>`，ProjectReference 指向应用。Directory.Build.props 在 SDK 导入早期将空 KxSlice 对应到 KxOutput=production，否则 KxOutput 取通过白名单校验的 KxSlice。按项目设置 `BaseIntermediateOutputPath=obj/$(KxOutput)/`、`BaseOutputPath=bin/$(KxOutput)/`，测试分支另用 `NuGetLockFilePath=packages.$(KxSlice).lock.json`，禁止打包和发布。非空时追加大写 `KX_SLICE_APP` 等常量，始终排除项目的整个 obj、bin 默认文件通配。用户可在该条件下编译替身绑定，实际 profile 仍是 default。生产构建不得含测试友元、替身或测试常量。app 在新 host 的两个 scope 调用同一导出，验证每个请求内同一实例、跨请求不同，失败返回非零。切片与 [Testing](testing.md) 使用同一隔离约定。
+切片是使用 SDK 默认应用宿主的 net11.0 console，程序集名 `Shop.Tests.<slice>.Runner`，ProjectReference 指向应用，切片显式引用 Kx.Testing。Directory.Build.props 在 SDK 导入早期将空 KxSlice 对应到 KxOutput=production，否则 KxOutput 取通过白名单校验的 KxSlice。按项目设置 `BaseIntermediateOutputPath=obj/$(KxOutput)/`、`BaseOutputPath=bin/$(KxOutput)/`，测试分支另用 `NuGetLockFilePath=packages.$(KxSlice).lock.json`，禁止打包和发布。非空时追加大写 `KX_SLICE_APP` 等常量，始终排除项目的整个 obj、bin 默认文件通配。用户可在该条件下编译替身绑定，实际 profile 仍是 default。生产构建不得含测试友元、替身或测试常量。app 在新 host 的两个 scope 调用同一导出，验证每个请求内同一实例、跨请求不同，失败返回非零。切片与 [Testing](testing.md) 使用同一隔离约定。
 
 | starter | 在标准树上的增量与同名 slice 的可见结果 |
 | --- | --- |
 | minimal | 仅上述文件和 app，零业务外部依赖 |
 | web | 引入 Http、Validation、Security。将最小项目的 IOrders、Orders 和 Lookup 示例替换为 [HTTP](http.md) 的公开 IOrders 契约、Scoped 实现、OrdersController、App.OrdersSlot、路由绑定和本地输入输出。合法 42 返回 200，未授权不解析控制器 |
 | data | 引入 Sqlite、Sqlite.Local、Data、Repositories 及 Local 的 SQLite 依赖。先编译独立 Shop.Schema，以 Scoped 工厂接 IOrderRepositoryImpl，改用 App.OrderRepository(scope) 与 App.OrderRepositorySlot。只在 Local 启动 data 切片，在临时 orders 库写入买家 u1 的 o1，读取、异常回滚后重读。移除最小模板的内存 Orders 和 Lookup |
-| worker | 引入 Cloudflare.Abstractions、Cloudflare.Runtime 及所选入口桥，生成事件适配与本地绑定替身。两事件共享根，取消首个不影响第二个。真实 Worker 部署独立验收 |
+| worker | 引入 Cloudflare.Abstractions、Cloudflare.Runtime 及所选入口桥，生成事件适配与本地绑定替身，另建 src/Shop.Worker。两事件共享根，取消首个不影响第二个。独立发布按 [W8](wasm.md) 验收 |
 | jobs | 引入 Execution、Messaging 和所需持久化端口替身，注册一步作业。重复投递同键只完成一次 |
 | ai | 引入 AI、Harness，提供脚本 IModelClient，调用 ChatClient 和 Assistant，断言确定性应答及零外网访问 |
 
 各模板以自身选定的可调用导出进行 app 验收，按直接使用的签名补齐显式包引用。业务扩展示例在各自领域验收。未绑定的真实存储、认证和供应商不得在生产中静默改成本地替身。
+
+### BT11 给已有工程增加装配而保留原入口
+
+产品要求。现有单目标工程能在原目录增加 Kx 的编译期装配，并在不运行入口、不开数据库、不发起业务请求的前提下看到实际绑定。故障必须给出发生阶段和修复动作。参照 Spring Boot [依赖管理](https://docs.spring.io/spring-boot/reference/using/build-systems.html)、[FailureAnalyzers](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/main/java/org/springframework/boot/diagnostics/FailureAnalyzers.java#L73-L91) 和 [FailureAnalyzersTests](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/test/java/org/springframework/boot/diagnostics/FailureAnalyzersTests.java#L85-L92)。Kx 的工具从静态报告和子进程状态判断，不在用户进程内加载分析回调。
+
+1. 在仓根安装同版本地工具。保留原入口、目录、程序集名和锁文件。把标准应用 XML 中四个 PackageReference 加入现有 SDK 项目，已使用中央版本管理的沿用中央 PackageVersion，未使用的给每个引用填写候选清单中对应的精确 Version。保留原目标与 OutputType。按上方示例加入 RestorePackagesWithLockFile 与 CompilerGeneratedFilesOutputPath。仅在应用侧增加 Kx.Generated.App 及其声明，把启动、请求和停机调用接入现有宿主。无切片的已有应用无需添加测试友元、移动源码或调用 new。
+2. 显式项目入口只支持当前工作目录内、相对路径给出的一个实际 .csproj。按单个参数传路径，允许空格，不展开 glob，不猜解决方案或多目标。拒绝重复选项、目录、绝对路径、向上越界以及解析链接后越界的项目。用 `dotnet msbuild <file> -nologo -getProperty:TargetFramework,TargetFrameworks,MSBuildProjectFullPath,AssemblyName` 核对路径及 SDK 求值结果。仅接受空 TargetFrameworks 与 net10.0 或 net11.0。路径与参数先验失败或完整求值后目标不符时返回 2。所有 -getProperty 与 -getItem 均在还原前运行，先检查退出码再检查 stdout 的单个 JSON 对象。非零退出即使附有合法 JSON 也判求值失败，零退出但无输出、截断、重复键、类型不符、缺少 Properties 中任一指定字符串或 Items.ProjectReference 数组（含每个项目的 FullPath 字符串）亦同。求值失败返回 3，不执行还原、编译和运行。空的 ProjectReference 数组是有效结果，由目标匹配阶段拒绝。显式 --project 不支持 new 或 db。原有测试工程可照常运行。希望参加切片的已有应用按下文添加同一测试入口。
+3. 模板每个变体的首次本地 restore 用 `--use-lock-file` 为本次构建的托管项目图创建锁。对每种切片使用独立的 `packages.<slice>.lock.json`，生产用 packages.lock.json。仅首次创建变体时允许已锁共享引用，须验证其锁未被改写。之后已锁图与发布验收均先检查全图预期锁存在，再以 `--use-lock-file --locked-mode` 还原，核对锁摘要不变。任何部分缺锁、既有锁漂移都不隐式重写。显式项目首次接入由工程维护者用下列首条命令建立并审阅锁，已有锁按原策略显式更新。工具对显式项目始终只做双开关锁定还原，不改写代码、项目文件或锁。Worker 发布项目另走 [W8](wasm.md) 的构建机 `packages.<rid>.lock.json`，restore 与 build 均传 `-p:SharpFlareNetWasmSdkVersion=0.17.1`，锁定还原仍用双开关。托管切片不能代签 Worker 发布。
+
+```sh
+dotnet restore "Legacy Shop/Consumer.csproj" --use-lock-file
+dotnet kx build --project "Legacy Shop/Consumer.csproj"
+dotnet kx explain --project "Legacy Shop/Consumer.csproj" --format json
+```
+
+4. 工具错误在 stderr 追加唯一终态行 `kx <phase> <exit> <action>`，action 仅为固定标识。参数选错用 `project 2 select-single-project`，清单损坏用 `slice 2 check-overrides`，还原错误用 `restore 3 verify-lock`，SDK 求值失败用 `project 3 verify-sdk`，构建错误用 `build 3 fix-build`，替换不符合用 `slice 3 compare-bindings`，运行器异常用 `runner 3 verify-host`，断言错误用 `runner 4 fix-assertion`，报告无效用 `report 5 verify-generated-output`，显式取消用 `cancel 130 rerun`。运行器日志保留实际进程退出码，能辨认时另记信号和宿主错误。不得把原始输出拼装到报告、终态行或 telemetry。禁止从上次成功文件推断本次结果。恢复时撤下该入口绑定，保留旧宿主和通过旧测试的依赖清单。
+
+**已有应用的切片。** 在调用工具的根目录增加 `tests/app/Slice.csproj`、Program.cs 和 overrides.json。以本页切片 XML 为基准，按应用的程序集简单名替换 Shop，将 ProjectReference 指向原工程。应用按同名规则引入切片友元。现有 Directory.Build.props 加入本页输出、锁、常量和通配隔离设置，保留原有非测试逻辑。两工程均必须导入这些设置。先显式还原 `dotnet restore tests/app/Slice.csproj --use-lock-file -p:KxSlice=app` 并审阅独立锁，再执行 `dotnet kx test-slice app --project "Legacy Shop/Consumer.csproj"`。切片根相对当前目录固定为 `tests/<slice>`，只认六个已登记名称，缺失即返回 2。用 `dotnet msbuild tests/app/Slice.csproj -nologo -getItem:ProjectReference -p:KxSlice=app` 的 FullPath 确认直接引用恰好一次且规范路径等于目标应用。应用在所选切片的求值结果须与生产的 TargetFramework、AssemblyName 相同。目标不匹配返回 2，不执行运行器。对 Consumer，测试入口明确为 Consumer.Tests.app.Runner。
+
+### 模板和切片运行器
+
+每个 `tests/<slice>/` 下包含 Slice.csproj、Program.cs 和 overrides.json。下列片段适用于 Shop 的 app。模板生成时按应用名和切片生成字面量，保留逻辑名 app。切片项目不能靠改名后的旧二进制启动。升级旧模板先修改友元和程序集名，在隔离构建中清掉旧版派生的 obj、bin，再全量重建。
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>Shop.Tests.app.Runner</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Kx.Testing" />
+    <ProjectReference Include="../../src/Shop/Shop.csproj" />
+  </ItemGroup>
+  <Target Name="CheckSliceHost" BeforeTargets="CoreCompile">
+    <Error Condition="'$(UseAppHost)' != 'true'" Text="slice.apphost_required" />
+    <Error Condition="!$([System.String]::Equals('$(AssemblyName)', 'Shop.Tests.app.Runner'))" Text="slice.invalid_name" />
+    <Error Condition="!$([System.String]::Equals('$(KxSlice)', 'app'))" Text="slice.invalid_slice" />
+  </Target>
+</Project>
+```
+
+- `test-slice` 先读 UTF-8 无 BOM 的 `{"schema":1,"replacements":[]}`。所有模板初始为空。每个计划替换的对象只有 service、key、before、after 四项。service、key 使用解释报告的格式，before 和 after 是不同的绑定 id。缺文件、未知字段、重复成员、重复服务键或格式不合法退出 2。先分别用同一源码和 default profile 编译生产应用与切片项目图，提取两次各自的新报告，报告损坏退出 5。仅切片图传选中的 KxSlice，生产先验始终不传。两次构建各使用下面 explain 的 --no-incremental、生成开关和独立 KxReportId。读取应用项目目录中与本次 id 对应的产物，不运行生产 Main。两次采集之间应用、声明和依赖输入必须保持一致，校验失败视为报告过期。
+- 对两份报告共同选中的 (service,key) 按 Ordinal 比较 (id,lifetime) 多重集合。发生变化须有唯一声明且两侧各一个 selected，before、after、寿命均须相符。声明落空或未声明的变化退出 3，禁止启动。只在某侧出现且未声明的专用类型不拒绝。相同 id 的实现体变化不能声称已验证替换。T10 另跑生产与测试各自的行为断言。给应用增加专用编译文件时，按切片名硬编码路径，例如应用在 KxSlice=ai 时 `Compile Include="../../tests/ai/Ports/**/*.cs"`，测试项目 `Compile Remove="Ports/**/*.cs"`，保证只在一个程序集中编译。
+- 仅在通过先验后用表中 `dotnet run` 执行切片。Runner 在所有断言与清理结束后以 UTF-8 stdout 输出唯一的 `KX-SLICE-V1 <slice> passed` 或 `KX-SLICE-V1 <slice> failed` 末行，分别立即退出 0 或 1。只允许该保留前缀出现一行，结尾 LF 或 CRLF，前面可有普通日志。工具分别返回 0 和 4。包括未执行检查、用例失败和清理失败在内的既定测试失败均走 failed/1。未能启动、信号退出、无完成行、重复、错片、乱码、裸 CR、截断或退出码不配对均返回 3。显式取消优先返回 130。实际断言失败必须经过清理并写 failed 行。流程被中断而未能生成合格记录仍归运行器故障。详见 [Testing 的 T10、T11](testing.md)。
 
 ## 公开签名
 
@@ -134,7 +180,7 @@ public sealed class KxApplicationHost : IAsyncDisposable {
 ## 从声明到一次装配
 
 1. Boot 与 Core 共享规范化值模型。仅显式标记激活。先收齐本 profile 的用户 KxBind、KxProvide、UseService 与 [Configuration](configuration.md) 的 UseSettings，后处理所有 Starter。声明类型、键、ID 依 [Generators](generators.md) 比较。重复导入同一类型幂等，同 id 指向不同类型失败。Profile 不匹配的候选不进入图。取消导入即取消整组默认值。
-2. 对每个精确闭合类型和 Key，出现任何显式绑定时，该组所有默认项退让。命中多个用户项仍执行 DI 的标量歧义和集合规则。无显式项则仅允许一个有效默认。选中后统一校验 id、图和寿命。用户工厂抛错、校验失败、服务不可用时均不回落。例中增加 `[KxBind("testClock",typeof(IClock),typeof(DemoClock),KxLife.Singleton)]` （应用自有无参 DemoClock 实现 IClock）即令 clock 退让，加 `Key="backup"` 则不影响无键时钟。属性或源文件次序不参与选择。
+2. 对每个精确闭合类型和 Key，出现任何显式绑定时，该组所有默认项退让。多个用户项按 [G15](generators.md) 解析单值和集合，若有唯一 Primary 只改变单值选择。无显式项则仅允许一个有效默认。选中后统一校验 id、图和寿命。用户工厂抛错、校验失败、服务不可用时均不回落。例中增加 `[KxBind("testClock",typeof(IClock),typeof(DemoClock),KxLife.Singleton)]` （应用自有无参 DemoClock 实现 IClock）即令 clock 退让，加 `Key="backup"` 则不影响无键时钟。属性或源文件次序不参与选择。
 3. UseService 自动提供具体目标与接口代理，具体目标不导出。代理依赖目标、IClock、显式策略和各领域原始标记推导的策略。已有同服务用户绑定视为冲突，不把直接目标静默冒充代理。自动绑定 id 按服务的完整元数据名 Ordinal 升序从 0 编号为 `service.N`、`target.N`，被用户占用按 KXDI006 拒绝。共享目标类型只生成首个目标槽。UseSettings 提供 scoped 快照，其单例预热 hook 按配置 Name 排序进入生命周期，按领域协议验证，导出须 KxExport。手写声明无需 Boot。
 4. 追加无键 IClock、所有无键 IKxLifecycle 为内部可达根，不产生公开导出，均须 Singleton。所有运行库调用按使用到的 v1 签名核对。Core 发槽和导出，Boot 的 Application 角色只发启动成员与报告注释，直接引用同一 partial 根的嵌套槽。编译失败即撤销联动输出。生成器不监听配置变化。新增业务模块通过应用侧 Starter、明确的包引用与用户源码声明完成。
 5. 仓库见 [Repositories](repositories.md)。在 App 上导出 `[KxExport("Request",typeof(RequestResources))]`，以 `[KxProvide("request",KxLife.Scoped)] internal static RequestResources Missing() => throw new KxException(new KxError("core.input_missing","Request resources required."));` 声明缺省关闭的槽。事件入口创建只读、不可释放的 RequestResources，向调用级 HTTP、Hub 等入口传 `ctx => host.OpenScope(ctx, App.RequestSlot, resources)`。核验成功才以当前身份注入门面。仓库的 scoped 工厂经构造参数取该门面，物理连接或宿主句柄由事件持有人在流、scope 全部结束后释放。禁止在根上缓存请求门面、凭证或首个请求的委托。
@@ -160,7 +206,7 @@ public static class ShopStarter { }
 - StopAsync 在短同步区内先登记共享停止任务，再以 Root.DrainAsync 关闭入口，随后发布 Draining 并退出同步区。已发出的借用根也不能再开域。首个 await 前完成上述动作。等待所有旧 scope 关闭，随后逆序等待 StopAsync，再释放 root。调用者先汇合自身工作，不允许从活跃 scope 内等待停机。停机上下文传给每个回调，取消不得跳过资源清理或提前释放在用根。DisposeAsync 使用原启动 trace 的新匿名上下文。重叠停止共享同一 Task，完成后再调为空操作。成功进入 Stopped，失败进入 Failed，均不可重启。停止后的 host.OpenScope 抛 ObjectDisposedException。无定时器、信号注册、强制中断或全局退出钩子。强停恢复依靠持久记录。
 - Boot 独占六条 Error。KXBOOT001 定位缺少组合根、非法 App 或被占用的 StartAsync。002 定位非法或重名 Starter、非法默认项。003 定位同键多个有效默认并列出候选 id。004 定位非法时钟或生命周期寿命。005 定位 UseService、代理策略声明或阶段冲突。006 定位非法 UseSettings。跨程序集错误定位本地导入。缺失或歧义依赖仍报 KXDI001/002，领域自身已有诊断优先。未启用插件时模板缺启动成员会编译失败。
 - 报告只记录静态装配结果。构造计数、作用域身份和请求执行轨迹只在运行切片核验。Application 源含固定单行 `// kx-report-v1 <base64>`，负载为 UTF-8 无 BOM JSON。固定字段序 `schema`（1）、`root`、`profile`、`bindings`、`exports`、`hooks`。bindings 按 service、key（null 优先）、id、source 的 Ordinal 排序，项依次为 `id,service,key,lifetime,source,decision,dependencies`。类型为 `程序集简单名/完整元数据名`，闭合实参按顺序用方括号和逗号递归追加，lifetime 取枚举名。source 为 user、service、settings 或 Starter id，自动接线的策略及验证链归 service，decision 取 selected、overridden、profile-mismatch、unreachable。dependencies 为依赖 id 数组，按参数和集合解析顺序。未选择项为空数组。exports 为按名字排序的 `name,id` 对象数组，hooks 为启动次序 id 数组。内建 Context 不对应注册，省略此依赖。Starter id 禁用 user、service、settings，以免混淆来源。排除路径、时间、输入值、凭证、SQL 和用户异常。报告不进入运行时常量。
-- explain 通过 `dotnet build --no-incremental -p:EmitCompilerGeneratedFiles=true` 请求 SDK 落盘，工具传递仅含安全字符的全新 KxReportId，应用项目在其非空时单独指定 `$(BaseIntermediateOutputPath)kx/$(KxReportId)/` 为 CompilerGeneratedFilesOutputPath，避免传递给引用项目。只读本次应用的 Boot.Application hint 注释，检查 schema、根、唯一性、排序和引用完整性。零份、多份、损坏均失败。文本模式按相同顺序列出决策及依赖，JSON 输出原规范字节加 LF。编译器插件不得自行写盘。
+- explain 通过 `dotnet build <file> --no-restore --no-incremental -p:EmitCompilerGeneratedFiles=true -p:KxReportId=<id>` 请求 SDK 落盘。每次生成一个 32 位小写十六进制 id，仅接受未存在的输出目录。应用工程按上方 XML 在本项目设置 CompilerGeneratedFilesOutputPath，末尾无斜杠。不得在命令行给所有引用项目传递同一个绝对输出目录。只读本次应用的 Boot.Application hint 注释，检查 schema、根、唯一性、排序和引用完整性。零份、多份、损坏均失败。文本模式按相同顺序列出决策及依赖，JSON 输出原规范字节加 LF。编译器插件不得自行写盘。
 
 以下是 minimal 的 explain 预期。键顺序固定，JSON 不缩进，字符串中的控制字符、引号、反斜线分别以小写十六进制 Unicode 逃逸、反斜线引号、双反斜线编码。覆盖时保留退让行，orders 的依赖改成 testClock。
 

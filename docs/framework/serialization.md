@@ -27,6 +27,8 @@ OrderDraft copy = OrderDraft.JsonCodec.Decode(body);
 
 ## 公共 API 与所有权
 
+DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其派生类型，包含自定义的 KxException 子类。仅通过本模块的静态失败投影返回允许的字段，禁止序列化异常对象。由当前声明的编译单元报 KXSERIALIZATION004。
+
 ```csharp
 namespace Kx.Serialization;
 
@@ -58,6 +60,22 @@ public sealed partial record class Change(decimal Amount, long Id, string?[] Tag
 ```
 
 根必须为顶层 public sealed partial record class，不继承其他记录，不开放泛型。生成一个只读 `public static IJsonCodec<Change> JsonCodec { get; }`，初始化为该类型内部 private sealed 无状态嵌套类 `__KxJsonCodec` 的唯一实例。运行库 Kx.Serialization 的程序集声明 `[assembly: AssemblyMetadata("Kx.Generation", "1")]` 的版本要求见 [生成协议](generators.md)。消费者只经公开接口使用。手写实现显式注入，不标 KxJson。DTO 构造器与 getter 必须无 I/O、无副作用。读者借用输入至返回，不修改或保存输入内存；返回对象独占所有数组。编码器对属性取值一次，调用期间调用方不得并发修改数组，返回独立 byte[]。同一实例可重入，不存本次操作状态。
+
+### J-Product 公开订单与内部明细
+
+同一订单可用于客户回执和内部核对。借鉴 Spring 的 JsonView 选择输出字段，首版固定为**两个闭合返回类型**。选择点在已授权的业务方法，客户端不传视图名，运行时不维护按请求切换的全局选项。
+
+```csharp
+[KxJson("orders.receipt", 1)]
+public sealed partial record Receipt(long Id, decimal Amount);
+
+[KxJson("orders.audit", 1)]
+public sealed partial record AuditReceipt(long Id, decimal Amount, string Note);
+```
+
+* 客户入口只返回 `new Receipt(order.Id,order.Amount)`。内部入口另行授权后返回 `new AuditReceipt(order.Id,order.Amount,order.Note)`。与 OrderDraft 同用一套数值和排序约定。内部成员不通过“先序列化后删字段”隐藏。未选择的 getter 应为零读。示例沿用 J-Orders 的订单，客户字节必须恰为 `{"Amount":"1.23","Id":"9007199254740993"}`。
+* 每个用途独占 TypeId，旧版 AuditReceipt 或 OrderDraft 不能充当 Receipt 的可替换 codec。声明返回值、生成的 HTTP 响应 schema、Hub 或 RPC 绑定和缓存的类型及版本都使用当前闭合类型，缓存键另纳入用途与授权维度。若用途被错误地接入另一类型的绑定，装配前拒绝。裸 JSON 自身没有 TypeId，宽容读取未知字段仍按原规则执行，不能用一次成功反序列化证明来源或权限。
+* 现有用途增加必需字段须升版。发布检查以独立的公开字段清单、固定字节与导出 schema 为准。向 Receipt 直接增加 Note 即使本地编解码自洽也须阻断该发布。新增内部字段只重建受影响的绑定，不改变客户字节。
 
 ## 语法、数值和目标类型
 

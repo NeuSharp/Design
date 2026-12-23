@@ -46,7 +46,7 @@ public interface IFeatureFlags {
 3. 声明 `[ConfigRoot("app")]` 的单一公共构造器不可变 sealed record 使用参数标注 `[SettingKey("limit")]`，键逐层拼接。支持 string、bool（仅 `true`/`false`）、int、long（`-?(0|[1-9][0-9]*)`，checked，溢出也报 format）、非 flags 枚举（成员名 ordinal）、递归嵌套不可变 record 和 `IReadOnlyList<TScalar>`。列表缺失时使用空只读集合。缺失标量先用声明默认值，再对 nullable 参数传 null，否则报 `configuration.missing`。嵌套对象始终递归构造。枚举走静态 switch。`[SecretName("API_KEY")]` 参数必须是 SecretRef，仅生成名字，不消费输入键。`[Feature]` 参数同时要求 SettingKey、bool 与默认 false。属性均为对应 `Attribute` 后缀的 public sealed 类型，构造参数 string 保存为只读 `Name`，Feature 无参。
 4. Kx.Generators 的 Configuration 特性为每个顶层非泛型根生成同命名空间 `internal sealed <Type>Binder : IConfigBinder<Type>`，附 `IFeatureFlags Flags(ConfigSnapshot<Type> snapshot, IClock clock)`。角色 Binder，构造调用按声明顺序，诊断按位置序。非法或重复键和密钥/变量冲突为 `KXCONFIGURATION001`，循环、开放类型、嵌套列表或非唯一构造器为 `002`，非法 secret/feature 类型或默认值为 `003`，后两项沿用同前缀。名称和键的编译期语法与运行时一致。生成器只读用户符号，手写实现必须遵循同样的转换和只读约束。
 5. Store 初态 Empty，Capture 报 `configuration.unavailable`。RefreshAsync 在临时局部完成读取、合并、绑定、check，再进入短同步区复核正数 Revision 大于当前值并交换单个快照引用。重复、过期或小于 1 报 `configuration.stale`，并发时较晚完成的旧值不能覆盖新值。验证拒绝报 `configuration.invalid`。失败和取消保持旧引用。Capture 在同一同步区读引用，区内无 await 或用户回调。单线程宿主用不可重入同步段，普通 .NET 用私有锁。对外错误只含常量消息，源 I/O 异常归 `configuration.source`（仅明确瞬态可重试），check 或 bind 抛出的未分类异常归 invalid。密钥使用回调的错误一律剥离原消息，归 `configuration.secret_use`，不得自动重放回调。停止检查按下文的时钟归属执行。成功提交不回滚。
-6. 刷新成本 O(n log n + 输入字符数)，按层预建前缀集合，扫描旧键一次。热读 Capture 与旗标字典查询不访问宿主。使用固定 ASCII 转换与静态构造，避免 Culture、运行时类型激活及正则引擎。NetWasm 与官方 WASI 分别验证只读集合、字典、取消和静态构造，任何缺项阻断对应适配资格。
+6. 刷新成本 O(n log n + 输入字符数)，按层预建前缀集合，扫描旧键一次。热读 Capture 与旗标字典查询不访问宿主。使用固定 ASCII 转换与静态构造，避免 Culture、运行时类型激活及正则引擎。当前 NetWasm 验证只读集合、字典、取消和静态构造，任何缺项阻断对应适配资格。
 
 ## 从装配到版本交接
 
@@ -168,6 +168,24 @@ int limit = App.Settings(scope).Value.Limit;
 - 根只选同编译中的 ConfigRoot。按前缀 Name 作为 Key，用户显式的单例 IConfigSource 优先，其次是同键单例 ConfigProfiles.Select(编译根 profile)。两者皆无时，仅 default 可合成 Revision=1 的空三层输入，必需参数照常报 missing。非 default 缺输入报 KXDI001，同级歧义报 KXDI002。不同配置类型各用自己的输入，禁止过滤共享文件来吞掉 unknown。环境层是部署提供的白名单键值，如 `KX__SHOP__LIMIT=5`。不得在请求中改变 profile、猜测本机环境或把值写进生成物。换环境在独立构建中更改 KxComposition 的 profile 并重新发布，每程序集仍只有一个 App，跨部署版本仍须前进。
 - 启用后由组合根根据原始符号直连 Binder、IClock 和 ConfigStore，要求其 Configuration 生成单元有效。若根同时标有 ValidateObject，再要求 Validation 单元，按 F03 生成同步检查；显式无键 `IConfigCheck<Shop>` 作为后置附加检查，先失败就停止。拒绝重复前缀、跨程序集类型、占用自动快照槽及缺少 ConfigRoot，定位 UseSettings 报 KXBOOT006。生成单例 `IConfigStore<Shop>` 和无键 Scoped `ConfigSnapshot<Shop>`，按精确类型注入。首次解析由同一个 scope 的 Context 调 Capture 一次，入口在按配置分支前先解析，后续请求内共享引用。若需要手工 Binder，撤下对应 UseSettings，按上文注册整条链。
 - 生成的单例 IKxLifecycle 在匿名启动期 await RefreshAsync，通过后才开放业务；同步 DI 工厂不等待 I/O。启动失败清理候选 host，刷新失败保留已发布引用。控制面可显式导出 Store，使用新的匿名上下文刷新，不能从业务入口接受刷新指令。Worker 的借用绑定只走上文 WorkerSources.Create，在每次入口匿名预备并捕获，将快照放入 Boot 的 RequestResources，授权后通过 `host.OpenScope(verified, App.RequestSlot, resources)` 注入，禁止把该 source 交给单例预热。配置包只依赖 Core，Boot 接线代码编进消费者。
+
+## CFG11 在发布前回答配置来自哪里
+
+应用维护者需要解释生产的上限为何是 5、哪一层提供了坏值，以及删除覆盖项会恢复哪个默认值。[Spring Boot 配置诊断](https://docs.spring.io/spring-boot/reference/features/external-config.html)和 [Origin 查找](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/main/java/org/springframework/boot/context/properties/source/ConfigurationPropertySourcesPropertySource.java#L43)提供参照。Kx 将检查限定在受信部署侧，只对调用方显式提供的候选输入运行，不新增 HTTP 路由。
+
+沿用 CFG10 的 Shop 和 prod。发布器用单独的匿名上下文读取一次候选，再对同一份不可变输入检查。对照编译期 `dotnet kx explain` 时，后者只回答绑定了哪个工厂，禁止用它读取真实环境变量。
+
+```csharp
+var profiles = App.Inputs();
+ConfigInput candidate = await profiles.Select("prod").ReadAsync(start);
+ConfigInspection report = new ShopBinder().Inspect(candidate, clock, start);
+```
+
+* 主包公开 `enum SettingLayer { Declared, Defaults, Profile, Environment, Absent }`、`sealed record SettingOrigin(string Path, SettingLayer Layer)` 和 `sealed record ConfigInspection(long Revision, IReadOnlyList<SettingOrigin> Origins, string? ErrorCode, string? ErrorPath, SettingLayer? ErrorLayer)`。返回时复制成只读集合，结果只作解释。原 Binder 生成单元增加 `public ConfigInspection Inspect(ConfigInput input, IClock clock, KxContext context, IConfigCheck<Shop>? check = null)`，根类型随声明替换。不变更 IConfigBinder 或 IConfigStore。手写绑定仍可用原 Store 试绑，不能从未知代码推测键来源。
+* 跨程序集调用固定为主包公开静态 `ConfigInspector.Run<T>(ConfigInput input, IClock clock, KxContext context, IReadOnlyDictionary<string,SettingLayer> fallback, Func<IReadOnlyDictionary<string,string>,Action<string?>,T> bind, IConfigCheck<T>? check)`，返回 ConfigInspection。生成 Inspect 按普通叶路径构造静态只读 fallback，缺省声明与空列表为 Declared，缺失可空参数和必需项为 Absent，不登记 SecretName。Runner 复用包内 ConfigInputMerger 并只在检查模式保留层，列表按前缀登记。成功表按合并后的层和 fallback 补齐每个普通叶路径，空表合法。生成的 bind 与普通 Bind 共用转换代码，仅在进入一次叶转换前通知路径、成功后清空，转换失败时在 Runner 捕获前保留路径。通知 null 清空，未登记路径一律忽略，其他错误按下文隐藏位置。禁止通过检查端口截留字典，部署方只能执行本次构建生成的静态回调。
+* 成功时每个声明的普通标量和完整列表各一项，按规范路径 Ordinal 排序。缺省参数、隐式空列表记 Declared，缺失可空参数记 Absent。输入覆盖用最高层，整表替换只记列表路径一次。SecretName 参数始终不入表。三错误字段均空。不输出任何值、秘密名称、未识别键、环境原名、原始异常或输入摘要。仅在检查时建立来源表，Capture 和实际绑定热路径不增加追踪。
+* Run 先检查与 Store 相同的匿名身份和时钟。复用 Store 的输入复制、完整合并、生成绑定、可选 check 和停止检查顺序，检查只接收绑定完成的同一强类型对象，其中 SecretRef 仅含声明名，不读秘密。校验组合与部署时一致，由发布器传入同一个同步校验链，不能用省略校验的记录放行要求校验的根。失败仅返回第一个固定码，Origins 为空。已知路径的 format 标最高胜出层，missing 标 Absent，已知列表的 index 标首次出错层，错误路径仅取声明中的规范字段或列表名。其他错误路径和层均空。传入非匿名上下文抛 configuration.scope，真实取消与截止原样传播，这三类均无报告。其他失败报告保留候选 Revision。完成正式校验次序后 Revision 非正报 configuration.stale，已发布版本的比较留给正式发布。
+* 预检不能改变线上版本、启动应用或代替正式刷新。失败先按 ErrorPath 和 ErrorLayer 修正对应声明或候选，重新检查所有可部署 profile。正式刷新仍按版本和输入规则重新核验。
 
 ## 上游与测试映射 · 2026-12-23
 

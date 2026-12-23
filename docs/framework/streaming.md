@@ -52,6 +52,14 @@ public static class StreamPump
 * ReadAfter(null) 从现存最早可读事件开始，ReadAfter(c) 跳过 c 对应项。先在存储边界取得高水位 H 和订阅位置，用持久序号顺读至 H，再从 H 后读取。通知仅唤醒重读，不能作为唯一的新增事件来源。遇保留窗口越过尚未读出的持久位置则失败。外部提交游标必须晚于业务消费成功，断开后允许重复，业务侧按持久事件 ID 去重。无限实时流结束只说明订阅关闭，业务终态应有领域事件。Execution、Reliability 或应用拥有存储与重放实现。
 * 事件序列不编码通用“出错事件”或“完成项”。正常为 MoveNextAsync=false，协作取消为 OperationCanceledException，预算为 `core.deadline_exceeded`，领域错误保留 KxException。外层必须屏蔽其他异常消息。流订阅取消只释放本次读取资源，对独立作业的取消须走作业命令。
 
+### S-Product 有界拼接一次性字节流
+
+小型预览需要一次取得完整内容；上传、下载和无限流仍使用逐项消费。Kx.Streaming 的 StreamPump 增加 `public static Task<byte[]> CollectBytesAsync(IAsyncEnumerable<ReadOnlyMemory<byte>> source,int maxBytes,IClock clock,KxContext context)`。只处理字节源，调用者不必实现 sink，不引入 HTTP 或缓冲池依赖。
+
+* 调用时检查非空参数及 maxBytes 属于 0..1048576，超界 ArgumentOutOfRangeException。按 `Guard(Events(source),clock,context)` 单次订阅。空源成功返回空数组。每项允许借用到下次 Move 或释放前。每次读取后立即核对该片长度不大于剩余额度，将有效切片复制入私有缓冲后才能请求下一项。早期片段绝不保留源的 Memory 引用。
+* 最多接收 4096 项，空片算一项。恰满字节或项数时仍须探测结束。收到第 4097 项或首次超字节数立即以 streaming.overflow 退出，不读取后继，不交付前缀。取消、截止、源错误与清理优先级按 Guard 和 CopyAsync。只在完整结束且释放成功后公开结果。零长度返回 Array.Empty，其他结果为独立、准确长度的数组。
+* 首个非空合法片段才分配 maxBytes 大小的目标，等长时直接交付，不足时只复制一次已用前缀。目标与结果同时存活的有效数组容量不超过两倍 maxBytes，不包括调用者持有的输入。消费者必须显式选限额，不能用该 API 隐式缓冲 SSE 或长流。
+
 ## 拉取、取消与故障优先级
 
 | 转换 | 动作 | 验收不变量 |
@@ -68,7 +76,7 @@ public static class StreamPump
 
 2026-12-23 核读 [Reactive Streams 1.0.4](https://github.com/reactive-streams/reactive-streams-jvm/tree/944163a4b2477a2bebaaada86b0ba910b6302f2f) 与 [主线 PublisherVerification](https://github.com/reactive-streams/reactive-streams-jvm/blob/a625d3aba756e9842ad1291a5b73f5db280b6168/tck/src/main/java/org/reactivestreams/tck/PublisherVerification.java)。吸收需求量、顺序、完成、取消可重复和回收约束。每次 Move 代表最多一项需求，不实现 Java 的 request(n)、Scheduler 或 TCK 二进制兼容。[Spring WebFlux 返回流](https://docs.spring.io/spring-framework/reference/web/webflux/controller/ann-methods/return-types.html) 与 [7.1.1 后主线写入器](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-web/src/main/java/org/springframework/http/codec/ServerSentEventHttpMessageWriter.java) 体现按项刷新与未消费缓冲释放，传输行为见 [HTTP](http.md)。
 
-NetWasm [v0.17.1 枚举契约](https://github.com/zion-sati/NetWasm/blob/v0.17.1/src/NetWasm.CoreLib/Collections/Generic/IAsyncEnumerable.cs)、主线 [MoveNextAsync](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Collections/Generic/IAsyncEnumerator.cs) 与 [取消链接](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Threading/Cancellation.cs) 具有必要签名。Guard 采用显式枚举器以检查重入。源端 async iterator 如在发布后 lowering 失败，适配层改用同接口的显式状态机重跑；BCL 签名、取消、异步释放任一缺失则该宿主流能力不通过。官方 .NET 12 WASI 独立执行同一探针。CoreCLR 源码检查不能代替这两条结果。
+NetWasm [v0.17.1 枚举契约](https://github.com/zion-sati/NetWasm/blob/v0.17.1/src/NetWasm.CoreLib/Collections/Generic/IAsyncEnumerable.cs)、主线 [MoveNextAsync](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Collections/Generic/IAsyncEnumerator.cs) 与 [取消链接](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Threading/Cancellation.cs) 具有必要签名。Guard 采用显式枚举器以检查重入。源端 async iterator 如在发布后 lowering 失败，适配层改用同接口的显式状态机重跑；BCL 签名、取消、异步释放任一缺失则该宿主流能力不通过。当前只用 N 的锁定 NetWasm 产物判定 Worker 兼容性。后续编译器保持公开接口，独立验证适配器。CoreCLR 源码检查不能代替发布探针。
 
 ## 跨协议的编码与位置
 

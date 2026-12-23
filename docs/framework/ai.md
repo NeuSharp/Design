@@ -47,6 +47,15 @@ namespace Kx.Generated {
 
 [Spring AI 的 ChatClient](https://docs.spring.io/spring-ai/reference/chatclient/index.html) 提供默认请求与分支。核读 [DefaultChatClient.prompt](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-client-chat/src/main/java/org/springframework/ai/chat/client/DefaultChatClient.java#L112-L142) 和 [默认值复制测试](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-client-chat/src/test/java/org/springframework/ai/chat/client/DefaultChatClientBuilderTests.java#L129-L146) 后，将可变覆盖限制在组装期。AI-15 验证两个分支的上限与工具清单，AI-16 验证结构化回复、流中断与助手之间的派发次数。
 
+### AI-17 · 显式的用户消息模板
+
+客服可复用已审查的订单提问文案，不必在每个端点手工拼接。主包 `sealed class UserPromptTemplate(string pattern)` 公开 `string Render(IReadOnlyDictionary<string,string> values)`。单例只保存预解析的不可变模板片段，用户值仅存于本次调用。`var question = new UserPromptTemplate("订单 {id}，问题 {question}");` 后用 `await chat.Prompt(question.Render(fields)).TextAsync(context)`。原有 `Prompt(string)` 仍按字面量处理。只有部署批准的模板能被宿主装配。渲染结果作为单条 User 文本，不能改变 System、模型、工具集合或授权，也不意味着文本可信。
+
+- 从左到右一次扫描，`{{`、`}}` 分别产生单个字面花括号，其余只接受 `{name}`，name 匹配 `[A-Za-z][A-Za-z0-9_]{0,31}`。同名可重复，最多 64 个占位位置、16 个不同名称。未闭合、单独右括号和表达式报 ai.invalid。禁止文件读取、脚本、对象访问、网络和递归展开。模板可无占位，此时只接受空表。
+- 每次 Render 按 Ordinal 复制键值，要求键集合完全一致，禁止缺失、多余、重复、null 和无效 UTF-16。空值字符串允许，模板和最终文本不得仅空白。原始模板严格 UTF-8 最多 4096 字节，单值和结果各最多 65536 字节。先按所有出现次数累计字节，用上限减法防溢出，再分配结果。形状错误 ai.invalid，数量和长度超界 ai.limit，错误信息只含静态文案。不得记入原值、渲染文本或缺失键名。渲染后仍执行完整请求的大小、模型窗口、权限和内容处理约束。
+
+参照 [PromptTemplate.render](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-model/src/main/java/org/springframework/ai/chat/prompt/PromptTemplate.java#L125-L145) 及 [renderWithVariables](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-model/src/test/java/org/springframework/ai/chat/prompt/PromptTemplateTests.java#L110-L132)。沿用 Spring AI 显式渲染模板，只接受固定语法与本次传入的完整字符串表。
+
 ### 基础类型与规则
 
 命名空间同包名。字符串标识用 ordinal。所有列表、字节视图在异步边界前防御性复制一次。JSON 采用严格 UTF-8，拒绝重名键、注释、非有限数、孤立代理项及深度超过 32 的值。
@@ -126,7 +135,7 @@ public interface ITokenObserver {
 
 ICfAi.RunAsync 与 QueryAsync 的异常先核对取消和截止。仅当 Runtime 有同次可信 429 证据时，`CfPortException("cloudflare.rate_limited", Submission.NotSubmitted)` 映射 ai.rate_limited、Retryable=true，SubmittedUnknown 映射同码、Retryable=false。不从正文、异常文本或其他请求推断受理状态。已发断线且无 429 证据的 cloudflare.transport / SubmittedUnknown 为 ai.unknown。unsupported、denied、malformed 分别对应 ai.unsupported、ai.denied、ai.protocol，其余未识别错误保守映射 ai.unknown。各分支均不重发、不换路，ICfService 检索仍按下文的状态与 Audience 规则处理。
 
-MCP 使用 [2026-07-28 版本](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) 的 Streamable HTTP，客户端显式选版，先 server/discover 验证 tools 能力。请求逐条带 protocolVersion、clientInfo、clientCapabilities 元数据，核对 HTTP 版本头。禁止隐式降级、stdio 子进程和任意回调，协商版本不符拒绝。关闭响应只能表示客户端取消。适配包若在 NetWasm 或 .NET 12 WASI 上不能通过运行测试，只关闭该组合，主包不得引入 SDK。离线测试用录制协议或假传输。[Workers AI 绑定](https://developers.cloudflare.com/workers-ai/configuration/bindings/) 在开发模式仍可能远程收费，默认不发起真实请求。
+MCP 使用 [2026-07-28 版本](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) 的 Streamable HTTP，客户端显式选版，先 server/discover 验证 tools 能力。请求逐条带 protocolVersion、clientInfo、clientCapabilities 元数据，核对 HTTP 版本头。禁止隐式降级、stdio 子进程和任意回调，协商版本不符拒绝。关闭响应只能表示客户端取消。适配包若在 当前 NetWasm 上不能通过运行测试，只关闭该组合，主包不得引入 SDK。离线测试用录制协议或假传输。[Workers AI 绑定](https://developers.cloudflare.com/workers-ai/configuration/bindings/) 在开发模式仍可能远程收费，默认不发起真实请求。
 
 ### Workers AI 与 Vectorize 的配置和字节
 

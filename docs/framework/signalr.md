@@ -36,6 +36,8 @@ public sealed class OrdersHub(IOrders orders)
 
 ## 公开签名和边界
 
+DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其派生类型，包含自定义的 KxException 子类。仅通过本模块的静态失败投影返回允许的字段，禁止序列化异常对象。由当前声明的编译单元报 KXSIGNALR004。
+
 命名空间 Kx.SignalR。argumentsJson 为完整 JSON 数组，itemJson/resultJson 各为单一 JSON 值，null 引用表示没有 result，字符串 `"null"` 表示 JSON null。宿主端负责 HTTP 升级与实际凭据。Kx.SignalR 不引用任何 HTTP、Cloudflare、Streaming 或 ASP.NET 包。
 
 ```csharp
@@ -102,6 +104,28 @@ public sealed class HubSession : IAsyncDisposable
 目录禁止跨租户查询。组键为已验证租户、Hub 路径、逻辑组名的长度前缀组合。每次加入、组播均重新授权，幂等移除；最多 32 组/连接、256 成员/组，超限拒绝 `signalr.capacity`。枚举复制排序快照，逐连接校验仍在组且仍有权限后串行 NotifyGroupMemberAsync，单连接失败独立记录，不能据此重发整组。通知只保证宿主接受写操作。
 
 显式 HubMethod[] 是运行时注册面。可选源生成用 `HubEndpointAttribute(string target, string operation, bool streams = false, int uploadCount = 0)` 标记静态 HubHandler 同签名方法。特性为 public sealed，只标一次，构造参数对应同名 PascalCase 只读属性。纯静态场景以角色 HubMethods、所有者 @assembly 生成 `Kx.Generated.HubMethods.Create() → HubMethod[]`。重复 target 忽略 ASCII 大小写报 KXSIGNALR001，签名、命名和上传数错误报 KXSIGNALR002。target 为 1..128 个 ASCII 字母、数字、点、下划线和连字符。执行按原名 ordinal 匹配。RPC 直接生成 HubMethod，无需再次扫描生成文件。
+
+### H18 订单状态更新推送到本人各个终端
+
+同一用户在浏览器和客户端同时查看订单时，应用只调用 `await users.NotifySelfAsync("orders.changed","[{\"Id\":\"7\"}]",context)`。借鉴 Spring 的定向发送。首版精确限制在已核验调用者自己的租户和主体内，不能把查询值拼成推送地址。其他用户、持久订阅及可靠投递继续使用显式业务授权和独立通道。
+
+```csharp
+public sealed record HubPeer(string ConnectionId, HubSession Session, KxContext Connection);
+public interface IHubUserIndex
+{
+    Task<IReadOnlyList<HubPeer>> CurrentAsync(KxContext caller);
+}
+public sealed record HubDelivery(int Accepted, int Denied, int Unavailable);
+public sealed class HubUsers
+{
+    public HubUsers(IHubUserIndex index, IClock clock);
+    public Task<HubDelivery> NotifySelfAsync(string target, string argumentsJson, KxContext caller);
+}
+```
+
+* 仅在常驻连接可主动推送时启用。宿主提供请求级 index，键为固定 Hub 路径加可信 (TenantId,SubjectId)，各部分按 Ordinal 独立比较。握手成功后登记，关闭时按连接 ID 移除，重连使用新 ID。CurrentAsync 返回本次调用借用的快照，取最多 33 条以识别超限，旧连接和新连接即使主体相同也不得互换输出。不能把事件内的短期句柄放到索引或根中。休眠入口不注册这个门面。
+* 调用前要求 caller 未停止、已通过本操作授权且两项身份均非空，缺身份报 security.forbidden。target 必须满足既有语法，argumentsJson 为一组合法 Hub 参数。先在本地核对序列化后的通知帧上限、再查一次索引。超过 32 条报 signalr.capacity。按 ConnectionId 去重前先检查每个条目 ID 与 Session 内部 ID 相符、身份与 caller 相符。完全相同的条目去重，重复 ID 对应不同记录或任一错配报 security.forbidden。全部预检成功才可发送，任何预检失败整体零写。
+* 按 ID 的 Ordinal 顺序串行调用每个会话的 NotifyAsync。每项用目标 connection 链接 caller 的取消与最早截止，保留接收者的凭据来源和 TraceId，finally 释放链接。NotifyAsync 使用已有出站目标清单和队列内外两次复验。成功只计 Accepted，授权失效计 Denied，目标自身已关闭、暂停或其写入失败计 Unavailable，继续核对下一连接。调用者停止优先传播，未知内部异常直接终止，已经写出的不得重发。失败不输出连接标识或原消息。离线零连接返回 (0,0,0)。Accepted 仅指写端接受，不保证用户已读。
 
 ## 连接与调用状态机
 

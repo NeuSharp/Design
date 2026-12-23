@@ -112,6 +112,15 @@ public interface IMessageDispatch {
 3. 队列二进制封套按顺序写入固定魔术字 `4b 58 4d 01`、Id、Kind、u16 版本、CorrelationId、CausationId、i64 Unix 毫秒、u32 负载字节数和原始 payload。整数均大端；字符串用 u8 字节长度加 ASCII 内容，0 仅用于两个 nullable 字段。精确消费，禁止尾字节。DTO 由版本化 codec 编解码，内置 `IMessageCodec<byte[]>` 直接复制，不传 CLR 类型名。先冻结与校验整个批次，再做首次异步操作，拒绝重复 ID、未注册输出和越界长度。零条直接返回空列表。接收端检查长度和版本后再分配，非法帧交隔离端口，禁止将原文写入日志。
 4. 默认产品限制每帧 120000 字节，每批 100 条，总计 240000 字节，绑定限制更低时取最小值。超限报 `messaging.limit`，非法输入 `messaging.invalid`，绑定缺失 `messaging.unbound`，均零发送。每次 API 最多一次 provider 提交，不自动拆批或重发。返回按输入顺序逐条 Receipt，缺失或无法归属的提交回执为 SubmittedUnknown。Cloudflare 单个批次把一个 `Submission` 逐项映射。Accepted 只说明供应方接收。派发前取消按 Core 抛出，派发后即使取消也先保留已知结果，否则返回 SubmittedUnknown。由持久调用方决定再投。
 
+### MSG19 · 发布前确认新旧消息都有人接收
+
+订单团队要在队列仍有旧消息时把 stock 从 v1 切到 v2。部署程序读取手写或生成的同一张表，无需启动处理器。主包公开 `sealed record MessageEndpoint(string Binding,string Kind,int Version)`。`MessageTable.Inputs()` 和 `Outputs()` 各返回 `IReadOnlyList<MessageEndpoint>`，Binding 分别为 Source 与 Destination。按 Binding、Kind 的 Ordinal 顺序和数字版本升序，返回不可修改的快照。只读装配结果，不构造服务、不调用 codec 或队列。重复线路仍在建表时拒绝。
+
+- `MessageRollout.MissingReaders(string destination,string source,IReadOnlyList<MessageEndpoint> required,IReadOnlyList<MessageEndpoint> inputs)` 为纯静态方法，返回 `IReadOnlyList<MessageEndpoint>`。每条部署连线单独调用。部署方提供经核验的目标与源映射，required 为该目标的当前、候选、可回退发送器及仍有未结算帧版本的并集。先验证四参和所有条目，再按目标筛选、三元组去重。无对应目标或非法元数据抛 ArgumentException。按 Source、Kind、Version 精确检查该份接收表，返回缺失项，Binding 改写为 source，顺序同 Inputs。每条待启用输出都必须有已核验连线，逐个在役接收版本和可回退接收版本均需结果为空。集合不得含凭证、类型全名和消息样本。
+- 先部署双读，验证每个队列有 v1 和 v2，再切发送。出现缺项拒绝该批发布，继续保留原装配。停用最后一个 v1 发送器后，仍要核清未提交 Outbox、可重放记录、在途投递与死信保留窗口。无证据时始终保留 v1。枚举只证明存在声明，兼容性仍须重放真实旧帧。
+
+参照 [JmsListenerEndpointRegistry.getListenerContainerIds](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-jms/src/main/java/org/springframework/jms/config/JmsListenerEndpointRegistry.java#L87-L105) 及 [createWithDuplicateEndpointId](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-jms/src/test/java/org/springframework/jms/config/JmsListenerEndpointRegistryTests.java#L41-L47)。沿用 Spring JMS 的唯一登记和可枚举端点，Kx 按静态线路和版本审查升级。
+
 ## 消费循环与宿主
 
 `Kx.Messaging.Cloudflare.QueueConsumer.RunAsync(ICfDelivery delivery, KxContext context)` 返回 `Task`。以 `ICfDelivery.Queue` 为 Source，按 Items 顺序单条处理，ReceiptId 为 QueueItem.Id，先检查本批宿主 ID 唯一。每条结束释放作用域。Ack 要求零延迟、Reason 为空；Retry 延迟 0..86400 秒并受已验证宿主上限约束，0 表示立即允许；Quarantine 要求零延迟和固定错误码。无效决定视作处理错误。Quarantine 及解码失败调用 `IQuarantine.StoreAsync`，按来源和宿主 ID 去重，只有 Accepted 才能 Ack。应用启动若缺隔离端口直接失败。未知版本用 `messaging.unsupported_version`，损坏帧用 `messaging.malformed`。

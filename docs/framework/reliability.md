@@ -121,6 +121,15 @@ public interface IReviewAccess {
 
 - 主包 `InboxHandler<T>(string consumer,IAtomicStore store,Action<Delivery<T>,IAtomicWriter> apply) : IMessageHandler<T>` 只接已授权投递。consumer 固定作 Scope，消息 ID 作 Key，空响应为零字节。apply 在同步 stage 里调用一次，禁止直接执行 I/O。带业务 SQL 的叶入口改由宿主实现 IMessageHandler，调用 CommitSqliteAsync 并应用完全相同的 Request 和结算表。
 
+### REL22 · 找出没有明确回执的操作
+
+运营者通常只知道租户，无法提前列举全部待核键。`Kx.Reliability.Sqlite` 提供可选的只读入口 `ReviewReader(SqliteJournal journal,IReviewAccess access)`。只借用当前租户的强读主库。公开 `Task<ReviewPage> ListAsync(string? afterKey,int limit,KxContext context)`，同命名空间定义 `sealed record ReviewItem(string Key,string Destination,long Fence,int Attempt,long CreatedUnixMs)` 与 `sealed record ReviewPage(IReadOnlyList<ReviewItem> Items,string? NextKey)`。组合根只向受信核对作业显式注入。使用同一 Journal 的内部投影，不公开 SQL 连接，不扩大 IRelay 合同。
+
+1. 每页先核对租户、停止条件和 `RequireAsync("reliability.review.read",context)`。limit 为 1..64，afterKey 是上一页最后返回的原始键，首页为 null，非法输入在查询前拒绝。续查位置在宿主侧与租户、数据库和资源代际同存，任一变化即废止，从 null 重新查，不能用作授权。只读 kx_effect 的五个投影列。限定 `tenant=? AND state='NeedsReview' AND due IS NULL`，续页追加 `AND key>?`，按 BINARY 键升序取 limit+1。多取一行才给 NextKey，保留前 limit 行，返回只读集合。损坏列沿用 reliability.corrupt，查询失败原样失败。不得加载载荷、请求、回复或任何身份凭证。
+2. 列表只供发现。翻页期间新出现且排在游标之前的键在下一轮从头检查，各页独立强读。发现项不领取、不重试、不续租、不写账、不发网络请求给供应方。处理时先重新读取 ReadReviewFenceAsync，若已退出待核或版本变化，废弃旧行。其余仍走具备独立授权和供应方证明的 ResolveAsync。查阅权限不能解锁发送。
+
+参照 [JdbcEventPublicationRepositoryV2.findIncompletePublications](https://github.com/spring-projects/spring-modulith/blob/9115f1d89ff292f97c2d5db7f771d3611af9834b/spring-modulith-events/spring-modulith-events-jdbc/src/main/java/org/springframework/modulith/events/jdbc/JdbcEventPublicationRepositoryV2.java#L473-L479) 及 [shouldPersistAndUpdateEventPublication](https://github.com/spring-projects/spring-modulith/blob/9115f1d89ff292f97c2d5db7f771d3611af9834b/spring-modulith-events/spring-modulith-events-jdbc/src/test/java/org/springframework/modulith/events/jdbc/JdbcEventPublicationRepositoryV2IntegrationTests.java#L108-L135)。沿用 Spring Modulith 先查未完结发布再核实状态的做法，只分页返回待核摘要。
+
 ### Key 与所有权
 
 - 每次调用需要已验证的非空 TenantId。公共设施使用显式验证过的系统租户，不把 null 与空串并桶。Scope、Area、Destination 用 Messaging 逻辑名称，Operation.Key、Effect.Key 取 1..128 个 `[A-Za-z0-9_.~-]`。RecordKey.Id 使用同字符集，最长 384。派生复合键用十进制字符数、下划线、原串逐段连接，禁止相邻段歧义。用户不得写 `kx.` 前缀保留区。比较均 Ordinal。

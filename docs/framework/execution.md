@@ -171,6 +171,16 @@ public interface IJobAccess {
 
 `ReadCheckpointAsync` 由 IJobAccess 每次按 read 重新核验主体和当前租户，强读最后一个已提交的 StepResult.State，返回包含独立 Data 副本的 Checkpoint。没有快照时返回 null，权限失败不能当作空快照。Wait、Complete、Fail 与其他步骤结果都在同一原子操作内保存检查点，Advance 后单独保留最后已提交步号供读取，下一步 Prior 仍为空。抢占、唤醒、过期、仅有暂存写集及 Unknown 结果均不得自行发布检查点。调用方用独立的新读确认。此接口供 [Harness](harness.md) 恢复已提交的 AgentEvent 快照，JobEvent 只表示调度元数据。
 
+### EX28 · 按一组已授权作业查询运行状态
+
+值班人从导入批次登记的 JobId 列表查看运行、暂停或待核任务。主包 `JobMonitor(IJobStore jobs,IClock clock)` 只借用本次作用域的受权读口，提供 `Task<IReadOnlyList<JobView>> InspectAsync(IReadOnlyList<string> jobIds,JobState? state,KxContext context)`。例如 `await monitor.InspectAsync(["load.1","load.2"],JobState.Running,verified)`。调用方限定为同一分区已有标识，首版不提供跨租户扫描，不能把当前可调度队列当作完整运行目录。
+
+- 首次 await 前复制键，按原 JobId 规则整批校验，1..32 个，Ordinal 比较，重复即抛 ArgumentException。未知状态值同样拒绝。按输入顺序串行调用 GetAsync，逐项检查停止条件，复用现有 read 验权和强读。未找到的已授权键不返回，state 为空时返回全部非空视图，否则仅返回匹配状态。一次拒绝、取消、读失败即丢弃整份结果，不再继续取后续项。返回只读副本，不读取检查点正文或事件数据。
+- 每条是独立读取时的 Revision，不承诺跨键同一时点。查询不得 Tick、收回租约、续期、重启或恢复作业。运维操作必须另走 ChangeAsync，使用选中行的 Revision 并重新授权，版本竞争后刷新列表，禁止按新版本自动重复原命令。恢复窗口内保留原 JobId，终态能重新查询。
+- 需要某个分块作业的同版进度时调用 `Task<BatchObservation?> InspectBatchAsync(string jobId,int partition,KxContext context)`，返回 `sealed record BatchObservation(JobView Job,BatchProgress? Progress)`。要求 jobs 同时实现 IBatchProgress，否则抛 NotSupportedException。先按 JobId 规则和分区 0..255 校验，越界抛 ArgumentException。顺序强读 GetAsync、同实例 IBatchProgress.ReadAsync、GetAsync，每次独立 read 授权并检查停止条件。首读缺失返回 null。末读丢失或 Revision 改变报 execution.stale，丢弃本次进度，调用方另行刷新。进度存在时要求 Partition 匹配且小于 TotalPartitions，损坏报 execution.corrupt。两次视图同版才返回首视图和对应已提交进度，尚未落页时 Progress=null。每个作业和分区分别验收。
+
+参照 [SimpleJobExplorer.findRunningJobExecutions](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/SimpleJobExplorer.java#L205-L216) 及 [testFindRunningJobExecutions](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/test/java/org/springframework/batch/core/repository/JobRepositoryIntegrationTests.java#L41-L52)。保留 Spring Batch 查询与控制分离，限制为本分区给定的一批作业。
+
 ## 持久执行算法
 
 `IAtomicStore` 的 Area 分为 `execution.job`、`execution.event`、`execution.step`、`execution.schedule`、`execution.slot`、`execution.partition`、`execution.definition`、`execution.effect`。记录使用显式版本前缀 1，网络字节序整数、u32 字节长度加 UTF-8 文本或原字节，nullable 用独立 0/1 标签，枚举按声明顺序从 0 编号，未知值拒读。复合键按 Reliability 长度前缀组合。Job 内保存最后已提交的步骤记录键、不可变定义标识、初始载荷、当前输入、优先级、状态、暂停前状态、步号、尝试、最近检查点、等待键、下一到期、租约截止、fence、是否补偿和反向游标。每次状态变化写 Job Cell（Version 即 Revision）和同版本事件 Cell（Number=Revision，Kind 为 `job.started`、`job.claimed`、`job.progress`、`job.waiting`、`job.resumed`、`job.paused`、`job.failed`、`job.review`、`job.compensating`、`job.completed` 或 `job.cancelled`；Data 只编码 StepId、Fence、Attempt 和可空 ErrorCode）。不得写入载荷。可按完整事件重建外部进度，恢复执行读取已提交状态，不重跑历史程序。

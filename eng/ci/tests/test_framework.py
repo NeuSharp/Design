@@ -26,6 +26,35 @@ class Framework(unittest.TestCase):
         self.assertEqual(set(fw.impact({"boot"}, fw.read_catalog())[0]), fw.MODULES)
         self.assertEqual(fw.impact({"repositories"}, fw.read_catalog())[1], ["F07", "F08", "F31"])
 
+    def test_customer_outcomes_have_independent_ownership(self):
+        rows = list(fw.requirements(self.gates, set()).values())
+        original = fw.table
+        for patch_row in (None, {"priority": "P1"}, {"module": "cache"}, {"scenario": "E02"},
+                          {"case": "C13"}, {"outcome": rows[0]["need"]}):
+            altered = rows[1:] if patch_row is None else [{**rows[0], **patch_row}, *rows[1:]]
+            def table(name, columns):
+                return altered if name == "requirements.tsv" else original(name, columns)
+            with self.subTest(patch_row=patch_row), patch.object(fw, "table", table), self.assertRaises(ValueError):
+                fw.requirements(self.gates, set())
+        self.assertEqual(set(fw.changed_modules(["docs/framework/product.md"])), fw.MODULES)
+
+    def test_actual_project_snippets_keep_the_host_fix(self):
+        boot = (fw.ROOT / "boot.md").read_text()
+        fw.check_slice_template(boot)
+        for old, bad in (("Shop.Tests.app.Runner", "Shop.Tests.app"),
+                         ("Shop.Tests.$(KxSlice).Runner", "Shop.Tests.$(KxSlice)"),
+                         ("slice.apphost_required", "ignored"), ("slice.invalid_slice", "ignored"),
+                         ("<AssemblyName>", "<UseAppHost>false</UseAppHost><AssemblyName>")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                fw.check_slice_template(boot.replace(old, bad))
+
+    def test_worker_commands_require_the_host_lock_and_version(self):
+        source = (fw.ROOT / "wasm.md").read_text()
+        fw.check_worker_lock(source)
+        for flag in ("--use-lock-file", "--locked-mode", "--no-restore", "-p:SharpFlareNetWasmSdkVersion=0.17.1"):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                fw.check_worker_lock(source.replace(flag, ""))
+
     def test_layers_cycles_and_missing_edges(self):
         for name, ref in (("Core", "Http"), ("AI", "Cloudflare.SharpFlare"),
                           ("AI", "AI.Mcp"), ("Rpc", "Testing"), ("Rpc", "Generators"),
@@ -44,7 +73,8 @@ class Framework(unittest.TestCase):
     def test_gate_coverage_elsewhere_cannot_replace_local_dependencies(self):
         rows = fw.flows(self.gates)
         for scenario, remove in (("E02", "F02"), ("E05", "F19"), ("E10", "F29"), ("E11", "F30"),
-                                 ("E12", "F31"), ("E13", "F21")):
+                                 ("E12", "F31"), ("E13", "F21"), ("E14", "F30"),
+                                 ("E15", "F08"), ("E16", "F11"), ("E17", "F23")):
             altered = [{**r, "gates": ",".join(g for g in r["gates"].split(",") if g != remove)}
                        if r["id"] == scenario else r for r in rows]
             with patch.object(fw, "table", return_value=altered), self.assertRaises(ValueError):
@@ -91,7 +121,7 @@ class Framework(unittest.TestCase):
         _, gates = fw.impact({"serialization"}, fw.read_catalog())
         self.assertEqual(gates, ["F07", "F08", "F28"])
         self.assertEqual(fw.selected_flows(fw.flows(self.gates), gates),
-                         ["E01", "E02", "E03", "E07", "E08", "E10"])
+                         ["E01", "E02", "E03", "E07", "E08", "E10", "E15", "E16"])
 
     def test_missing_document_fails_even_when_unrelated(self):
         with patch.object(Path, "iterdir", return_value=iter([])), self.assertRaisesRegex(ValueError, "roster"):

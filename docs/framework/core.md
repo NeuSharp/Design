@@ -6,7 +6,7 @@ Core 单独发布为 `Kx.Core`，目标 `net10.0;net11.0`，仅依赖 BCL。无�
 
 Kx.Core 仅以 BCL 的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Generation","1")]` 声明公开面版本，恰好一条。手写路径无条件可用，声明不会带入任何编译器或上层依赖。
 
-下表采用 C# 签名记法。命名空间 `Kx.Core`，类型与列出的成员为 public，class 均 sealed，属性仅 get，无隐含公开构造函数。
+下表采用 C# 签名记法。命名空间 `Kx.Core`，类型与列出的成员为 public，除 KxException 允许派生外 class 均 sealed，属性仅 get，无隐含公开构造函数。
 
 | 类型 | 构造与成员 |
 | --- | --- |
@@ -15,7 +15,7 @@ Kx.Core 仅以 BCL 的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Genera
 | `class KxContextLease : IDisposable` | `KxContext Context`，`void Dispose()` |
 | `interface IClock`，`interface IIdSource` | 分别为 `long UtcNowUnixMs` 和 `string NewId()`。ID 是非空、不透明的技术 ID，唯一性范围由适配器标明。TraceId 使用单独的格式校验 |
 | `sealed record KxError(string Code, string Message, bool Retryable = false)` | `Code` 由模块持有，按小写 `module.reason` 登记。Message 只放静态安全消息，绝不含凭证、原始 SQL 或用户输入 |
-| `class KxException : Exception` | `KxException(KxError error)`，`KxError Error`，基类 Message 取 error.Message。外部错误映射限白名单，缺省隐藏全文。Retryable 是瞬态提示，重试还须满足剩余预算和幂等条件 |
+| `class KxException : Exception` | `KxException(KxError error)`，`KxError Error`（只读、非 virtual），基类 Message 取 error.Message。领域可派生 sealed 异常并增加只读结果。外部错误映射限白名单，缺省隐藏全文。Retryable 是瞬态提示，重试还须满足剩余预算和幂等条件 |
 | `enum KxLifetime` | `Singleton = 0, Scoped = 1, Transient = 2` |
 | `delegate T KxFactory<T>(KxResolver resolver) where T : class` | 必须同步返回非空服务。异步预热归宿主 |
 | `class KxSlot<T> where T : class` | `KxSlot(string id, KxLifetime lifetime, KxFactory<T> factory)`，`string Id`，`KxLifetime Lifetime`。不可变，factory 不公开 |
@@ -80,7 +80,26 @@ if (errors.Count > 1) throw new AggregateException(errors);
 
 - Rpc、手写入口和代理可持有同一 KxSlot，但只能在当前 scope 内解析。只取槽不触发构造或创建 scope。KxSlot 是引用身份对象，导出端不得把槽的 Id、闭合 CLR 类型或委托序列化为重放指令。
 - 持久步骤仅保存版本化输入、关联 ID 和已批准恢复信息。重放先重新核验，再建立新 scope。恢复时不从 DTO 填入 SubjectId、TenantId、DeadlineUnixMs。旧截止值若有业务效力须与新调用预算取最小值，绝对不能放宽。
-- Core 无 JSON 依赖。KxContext、KxRoot、KxScope、KxContextLease、KxSlot、KxResolver、KxException 均不得作为可交换 DTO 字段。跨协议失败由传输模块从 KxError 显式映射白名单字段，不调用通用异常序列化器。
+- Core 无 JSON 依赖。KxContext、KxRoot、KxScope、KxContextLease、KxSlot、KxResolver、KxException 及其所有派生类型均不得作为可交换 DTO 字段。跨协议失败由传输模块从 KxError 显式映射白名单字段，不调用通用异常序列化器。
+
+### C14 已有宿主继续持有自己的服务
+
+产品要求。给已有应用的一条订单路径逐步接入 Core，其他入口保留原本的容器和启动顺序。主机拥有的长寿命客户端不会在请求结束、Kx 根停机或接入回退时被意外关闭。只引用 Kx.Core，禁止将原容器、请求定位器或宿主关闭权暴露给业务服务。
+
+1. 宿主启动时先创建线程安全的共享客户端，再按根创建一次下列槽。只读门面没有 Dispose、原始客户端 getter 或可转移的租约。其闭包只引用宿主长寿命客户端。每次请求新建的身份和资源按 C13 注入，不捕获在共享门面或工厂中。
+
+```csharp
+// hostClient 由当前宿主传入，ReadOnlyCatalog 是应用类，只暴露查价。
+var catalog = new KxSlot<ICatalog>("catalog", KxLifetime.Singleton,
+    _ => new ReadOnlyCatalog(hostClient));
+var lookup = new KxSlot<Lookup>("lookup", KxLifetime.Scoped,
+    r => new Lookup(r.Get(catalog), r.Context));
+```
+
+2. 宿主先停止新请求，等待旧流和调用清理，按 DrainAsync → DisposeAsync 关闭本根。共享客户端还供旧入口工作，等所有借用根和旧入口停止后才由宿主关闭一次。中途撤回 Kx 路径仅执行到本根释放。若把可释放的原客户端直接从工厂返回，Core 按真实对象登记所有权，即使静态类型只声明查询操作也会释放它。这是接入错误，验收要实际捕获它。
+3. 业务异常支持细分。例如领域可声明 `sealed class BadOrder : KxException`，经基类构造传入固定 `KxError`，另附自己的只读业务结果。通用边界只读静态类型 KxException.Error，外部输出只允许按登记码重新映射。除显式领域投影外，禁止复制派生属性、Message、Data 或堆栈。运行时保留原异常对象，既有消费者仍能捕获 KxException。Core 不引用任何领域结果类型。
+
+Spring 的 [DefaultSingletonBeanRegistry](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-beans/src/main/java/org/springframework/beans/factory/support/DefaultSingletonBeanRegistry.java#L556) 与 [DefaultSingletonBeanRegistryTests](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-beans/src/test/java/org/springframework/beans/factory/support/DefaultSingletonBeanRegistryTests.java#L58-L72) 分开登记已有对象和销毁权。这里用无释放接口的应用门面保留外部所有权，避免新增容器适配依赖。
 
 ## 一个请求中三个不同的所有者
 
@@ -122,6 +141,6 @@ static async Task<string> ReadAsync(KxRoot root, KxContext verified, RequestReso
 | Spring Framework [v7.1.1](https://github.com/spring-projects/spring-framework/releases/tag/v7.1.1)，main [DefaultSingletonBeanRegistry](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-beans/src/main/java/org/springframework/beans/factory/support/DefaultSingletonBeanRegistry.java) 和 [测试](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-beans/src/test/java/org/springframework/beans/factory/support/DefaultSingletonBeanRegistryTests.java) | `singletons`、`dependentRegistration` → C04/C06。采纳所有权与依赖先建后销，拒绝早期暴露半成品和循环引用 |
 | Microsoft DI [11.0.1](https://www.nuget.org/packages/Microsoft.Extensions.DependencyInjection/11.0.1)，main [CallSiteValidator](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/Microsoft.Extensions.DependencyInjection/src/ServiceLookup/CallSiteValidator.cs)、[校验测试](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/Microsoft.Extensions.DependencyInjection/tests/DI.Tests/ServiceProviderValidationTests.cs)、[释放测试](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/Microsoft.Extensions.DependencyInjection/tests/DI.Tests/ServiceProviderEngineScopeTests.cs) | `GetService_Throws_WhenScopedIsInjectedIntoSingletonThroughTransient` → C05，`SharedSingletonIsDisposedAfterDependents`、`DisposeAsync_TwoServicesThrows_DisposesAllAndThrowsAggregateException` → C06/C07。工厂内部边在静态声明之外仍需运行时检查 |
 | [Pure.DI 2.5.11](https://www.nuget.org/packages/Pure.DI/2.5.11)，master [生命周期访问器](https://github.com/DevTeam/Pure.DI/blob/c97a46673b2db8168d4757627b24ce33e65c53bb/src/Pure.DI.Core/Core/LifetimesValidatorVisitor.cs)、[测试](https://github.com/DevTeam/Pure.DI/blob/c97a46673b2db8168d4757627b24ce33e65c53bb/tests/Pure.DI.IntegrationTests/LifetimesTests.cs) | 借鉴图中实际所有者路径检查；`ShouldSupportSingletonScopedPerResolveInEnumerable` → C04/G03，集合元素逐条校验，不新增第四种寿命 |
-| NetWasm [v0.17.1](https://github.com/zion-sati/NetWasm/releases/tag/v0.17.1)，HEAD [Cancellation](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Threading/Cancellation.cs)、[Monitor](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Threading/Monitor.cs) | 发现单 reactor 下 Monitor 重入及双 token 链接实现，遂加入 C03/C08，仍需发布产物验证。官方 .NET 12 WASI 单独执行同一组，禁止互相抵扣 |
+| NetWasm [v0.17.1](https://github.com/zion-sati/NetWasm/releases/tag/v0.17.1)，HEAD [Cancellation](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Threading/Cancellation.cs)、[Monitor](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Threading/Monitor.cs) | 发现单 reactor 下 Monitor 重入及双 token 链接实现，遂加入 C03/C08，仍需发布产物验证。发布目标 N 以 [WASM](wasm.md) 的当前 NetWasm 锁为准。替换编译器时用同一公开面重新证明这些能力 |
 
 流式、任务和授权场景促使 Core 明确租户只绑定一次、链接令牌的归属、截止值单向缩短和关闭时机；不把权限系统、可恢复游标、消息回执、配置快照或业务数据加入 Context。

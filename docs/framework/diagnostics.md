@@ -61,6 +61,14 @@ public sealed class Probes {
 * 仅显式加入最多 16 个只读就绪检查，名称沿用操作文法，重复构造失败。先检查状态，再按名称 ordinal 串行，在共同的 `context.Child(default, deadline)` 下调用，deadline 取父截止与当前加 budgetMs 的较早值，溢出饱和，预算 1..1000。Down 立即结束，未知枚举、异常和子预算超时记 Unknown，未超时可继续检查，优先级 Down 高于 Unknown 高于 Up。每项前后检查停止，外层取消透传，返回前状态变为非就绪时强制 Down。无定时能力的宿主仅可装配本地有界检查，禁止遗留未等待任务、重试或探测付费服务。
 * 默认不映射任何路由。经内网入口和探针权限验证后才显式映射 GET /health/live 和 /health/ready，检查前拒绝未授权请求。仅 Up 返回 200，其余 503。正文仅 `{"status":"up"}`、down 或 unknown 对应的同形 JSON，禁止缓存、输出异常、版本、依赖名或配置。排空中不新开业务 scope。DG-09 在检查暂停时触发 Draining，仍须存活、拒绝新流量。
 
+### DG-10 · 在一次就绪检查中定位失效依赖
+
+值班人员在收到 503 时要判断是否正在排空、哪个依赖没有响应、哪些检查因短路未运行。参考 [Spring Boot 按可见性裁剪健康组件](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-health/src/main/java/org/springframework/boot/health/actuate/endpoint/HealthEndpointSupport.java#L97)。Kx 的公共响应始终维持 DG-09 的单一状态，另提供同一次运行的受信内部视图。
+
+* 主包增加 `public sealed record CheckStatus(string Name, Health? Status)`、`public sealed record ReadinessReport(Health Status, bool HostReady, bool BudgetExpired, IReadOnlyList<CheckStatus> Checks)` 与 Probes 的 `public Task<ReadinessReport> InspectReadyAsync(KxContext context)`。Name 只来自构造时校验并保存的静态表，Status 为 null 表示没有开始。返回报告逐项复制成有界只读列表。报告无依赖 URL、异常、租户和指标标签。默认不记录也不对外提供。
+* 有独立探针运维权限的内部调用仅执行 `var report = await probes.InspectReadyAsync(context)` 一次，以 report.Status 投影响应，按需把报告交给内部工单。外部调用仍走 ReadyAsync。两个公开入口共用一次执行算法，各次调用相互独立，普通路径不分配明细表。不为取报告再调用 ReadyAsync，不在实例中保存“最近一次”结果，不提供自动注册的诊断端点。
+* 先复查父停止，取一次宿主状态。初次读取的宿主状态非就绪立即 Down、HostReady=false、检查全部未运行。否则按 DG-09 的共同预算调用，外层取消或截止原样传播，无报告。仅子预算到达则 BudgetExpired=true，在途检查记 Unknown，尚未开始的保持 null。检查抛错或返回未知枚举也记 Unknown，但只在预算实际到达时置 BudgetExpired。Down 立即短路，已观察到的 Down 优先于后续超时。最后一次父停止与宿主状态复查决定是否允许交还结果，HostReady 取终态 Live 且 Ready，排空时即使所有检查已通过仍 Down。零检查时不启动子计时。
+
 ### 基础类型与规则
 
 ```csharp

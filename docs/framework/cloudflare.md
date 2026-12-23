@@ -53,7 +53,7 @@ return await App.Receipts(scope).SizeAsync(orderId);
 
 ### 可替换的实现
 
-要复现过期和取消，在测试编译的 App 分部上覆盖时钟。模板在 `#if KX_SLICE_WORKER` 内增加 `[KxBind("eventClock",typeof(IClock),typeof(EventClock),KxLife.Singleton)]`，EventClock 是切片自有、无参且转发到当前 SliceCase.Clock 的适配器，先绑定测试端口再 StartAsync，退出后解除。无键时钟只解析一次，StandardStarter 的 clock 在 explain 中应为 overridden。生产编译没有这个分支。替换对象存储时保持相同别名，由事件入口显式传入应用实现，例如以下测试接线。两个参数 storeA 和 storeB 已分别绑定租户，clock 为同一受控时钟。
+标准模板的替换清单为空。额外验证过期和取消时，将 `tests/worker/overrides.json` 改为 `{"schema":1,"replacements":[{"service":"Kx.Core/Kx.Core.IClock","key":null,"before":"clock","after":"eventClock"}]}`。漏登替换时 [Boot](boot.md) 退出 3，启动次数为零。仅此扩展夹具在 `#if KX_SLICE_WORKER` 内增加 `[KxBind("eventClock",typeof(IClock),typeof(EventClock),KxLife.Singleton)]`，EventClock 是切片自有、无参且转发到当前 SliceCase.Clock 的适配器，先绑定测试端口再 StartAsync，退出后解除。无键时钟只解析一次，StandardStarter 的 clock 在 explain 中应为 overridden。生产编译没有这个分支。替换对象存储时保持相同别名，由事件入口显式传入应用实现，例如以下测试接线。两个参数 storeA 和 storeB 已分别绑定租户，clock 为同一受控时钟。
 
 ```csharp
 var stores = new ProviderMap<IObjectStore>(
@@ -184,7 +184,7 @@ public sealed class CfPortException(string code, Submission submission) : Except
 }
 ```
 
-**对象端口。** 上述声明只在 Runtime 定义，云模块实现桥，[Providers](providers.md) 消费。Supports 按 Ordinal 精确识别 `range`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，其他值为 false，查询不派发。创建另需 ICfR2Create 和 put、abort_before_commit。Head/Get 的 null 只表示缺失，条件不符返回 CfRead(全长元数据,null)，命中交出调用方独占释放的非空 body。仅在同一次 Get 已排除缺失与条件失败并确证请求区间与对象无交集时抛 `CfPortException("cloudflare.range", Submission.NotSubmitted)`。不得 HEAD 探测或解析错误文本，桥不能区分时关闭 range。尾部可截短，Size 始终是全长。List 只在 Truncated 为真时给出非空原生 Cursor。
+**对象端口。** 上述声明只在 Runtime 定义，云模块实现桥，[Providers](providers.md) 消费。Supports 按 Ordinal 精确识别 `range`、`section`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，其他值为 false，查询不派发。创建另需 ICfR2Create 和 put、abort_before_commit。Head/Get 的 null 只表示缺失，条件不符返回 CfRead(全长元数据,null)，命中交出调用方独占释放的非空 body。仅在同一次 Get 已排除缺失与条件失败并确证请求区间与对象无交集时抛 `CfPortException("cloudflare.range", Submission.NotSubmitted)`。不得 HEAD 探测或解析错误文本，桥不能区分时关闭 range。尾部可截短，Size 始终是全长。List 只在 Truncated 为真时给出非空原生 Cursor。
 
 BeginAsync 的 ifMatch=null 为无条件，非空要求 etagMatches，BeginCreateAsync 要求同一次 put 的 If-None-Match: *。上传交给调用方串行写入并释放。每次写入非空且至多 65536 字节，累计不能超过声明长度。首个非尾片启动 put 并等待写入背压，**保留恰好达到声明长度的整片副本**，仅在 Complete 时送尾、关闭并等待该 put。单片与零长度的 put 也推迟至 Complete。长度不符拒绝完成。Open 退出用 Abort 丢尾、中止并等待已有 put，Dispose 兜底且不重复中止。成功返回对象元数据。
 
@@ -202,6 +202,22 @@ BeginAsync 的 ifMatch=null 为无条件，非空要求 etagMatches，BeginCreat
 4. 队列按 bytes 精确快照。单条可复用 SharpFlare SendBytesAsync。批次需证明原始字节语义，不能把 RawJsonBody 当二进制；不满足时用单次 sendBatch 的薄桥，禁止改为多次发送。首投 Attempts=1，逐条仅允许 Open → Ack 或 Retry。每个原生批次只建一次投递状态和只读 Items 快照，重复取包装共享同一状态。Id 原样供 [Messaging](messaging.md) 作 ReceiptId，拒绝重复 ID、非严格 UTF-8、长度不在 1..512 字节或含 NUL 的 ID 及 Attempts<1。决定只收本批发布的 QueueItem 原引用，用 ReferenceEquals 找到原生项，不按 ID 或 record 值相等查找。先验归属、Open 和延时 0..min(86400,宿主上限)，失败报 cloudflare.invalid / NotSubmitted，状态不变。通过后原子占用决定再调用宿主一次，异常也不重新开放，立即中止批处理。返回成功前逐条决定，不依赖整批隐式 ack。Cron 时间来自事件，DO 只有一个 Alarm，设置替换旧值，缺失返回 null，唤醒后重新读取持久化任务。
 5. Workflow 的 Start、Status、Terminate、SendEvent 分别绑定 create、get 后 status、terminate、sendEvent。payload 传 `{v:1,base64:<标准带填充编码>}`，工作流定义必须显式接受该 schema，拒绝未知版本、重复字段、非规范填充或包含空白的编码，状态返回原字符串，未知状态按不可推进处理。不把 Worker 函数伪装成 [WorkflowEntrypoint](https://developers.cloudflare.com/workflows/build/workers-api/)。未证实桥存在时四项关闭。DO socket 使用休眠 API，保存最多 1024 字节的版本化会话引用。缺少 attachment 方法时仅允许专用宿主桥，经持久化与真实唤醒测试再开启。唤醒始终重新授权。
 6. SharpFlare 已有的公开方法优先。薄桥仅补绑定缺口，通过输入清单裁剪并以 `kx_cf_runtime_v1_` 前缀隔离导出。共享同一 Worker 时，与原数据库 companion 各注册一次，通过入口统一组合，禁止两方分别重写 shim。ABI、导出或能力不匹配即在调用前拒绝。[双工具链](wasm.md) 逐能力复测。
+
+### CF17 已知版本的回执分段读取
+
+客户暂停后继续下载订单回执时，不能把两次上传的内容拼接。只授予读权限的 Worker 可单独提供以下端口，不改变 ICfR2 既有方法。
+
+```csharp
+public interface ICfR2Section : ICfR2
+{
+    Task<CfRead?> GetSectionAsync(CfObject expected, long offset, long length,
+        CancellationToken cancellation);
+}
+```
+
+* RuntimeBindings.R2 仍返回 ICfR2。`Supports("section")` 为真要求目标实现 ICfR2Section，槽已通过 `r2.get`、`r2.conditional_read` 和 `r2.section` 三项资格。依现有顺序校验租约和权限。expected 为同一槽刚取得的受信元数据，Key 含完整前缀，Size、offset、length 是精确 JS 安全整数，`0 <= offset < Size` 且 `1 <= length <= Size - offset`。仅接受不含引号的原始 ETag，1..256 个可见 ASCII 字符，禁空格、双引号、星号与反斜线。参数越界报 cloudflare.invalid，NotSubmitted，不进入 SDK。
+* 在同一个 [R2 get](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/) 中同时传 `{onlyIf:{etagMatches:expected.ETag},range:{offset,length}}`。SDK 不暴露原始选项或响应区间时由宿主薄桥在本次调用内完成。缺对象返回 null。已返回元数据且无 body 表示条件不成立，须核准键和有效元数据、确认标签已变，否则报 cloudflare.malformed。命中先逐项比对原始键、全长、标签和响应区间的 offset、length，再交给消费者唯一的 body。即使字节数正确也不能接受起点错误。错位、缺区间、缺元数据、同标签不同大小一律先关 body 再报 cloudflare.malformed。
+* 通用 `range` 依然要求能分辨任意合法请求的不相交结果。`section` 只接版本内的有效区间，两项不相互推导。未能取得结构化状态的已发异常按 cloudflare.transport / SubmittedUnknown 处理。禁止按文案将异常映射成越界、标签变化或缺失，禁止补 Head、改成整件下载或重发。资格失效只关闭依赖该操作的入口，基础回执元数据查询照常工作。
 
 ## 能力清单与入口裁决
 
@@ -299,7 +315,7 @@ public interface IWorkerAnalytics {
 
 ### 未开放的绑定与职责
 
-[AI Search](ai.md) 的检索请求和返回契约归 AI，ICfAi.QueryAsync 仅处理 Vectorize。Workflows 只通过 ICfWorkflow 接入已部署定义，调度和恢复归 [Execution](execution.md)。Hyperdrive 只记录部署能力缺口，不读取连接串、不提供数据库驱动、不让 Sqlite 模拟远程 SQL。邮件、媒体、转码、图像和文档处理属于独立外部提供者，当前不开放调用，Integration 只路由显式注册的连接器。上述未实现能力在派发前报 cloudflare.unsupported，管理端不得代替运行绑定。不得以云平台存在某产品推断当前 SDK、账号或 WASI 已可使用。
+[AI Search](ai.md) 的检索请求和返回契约归 AI，ICfAi.QueryAsync 仅处理 Vectorize。Workflows 只通过 ICfWorkflow 接入已部署定义，调度和恢复归 [Execution](execution.md)。Hyperdrive 只记录部署能力缺口，不读取连接串、不提供数据库驱动、不让 Sqlite 模拟远程 SQL。邮件、媒体、转码、图像和文档处理属于独立外部提供者，当前不开放调用，Integration 只路由显式注册的连接器。上述未实现能力在派发前报 cloudflare.unsupported，管理端不得代替运行绑定。不得以云平台存在某产品推断当前 SDK、账号或 NetWasm 已可使用。
 
 ### 薄桥计量
 

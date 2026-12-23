@@ -134,6 +134,15 @@ public interface IRoute {
 - 由扫描触发的过期使用 `lease.Require(writer,group.UntilUnixMs,context)`，在同一次提交核对 Job 和 Slot 的原版本、组 Put 版本、[组截止,租约截止) 与可选意图。不得另加时间条件。无能力报 reliability.atomic_unavailable。旧租约 Conflict 时停止扫描，禁止改用消息入口。仅组版本已变返回 Waiting；不明结果按原 Operation 核对。跨版扫描器 `ExpireGroupsStep(IAtomicStore store,IReadOnlyList<ReliableRoute> routes,IClock clock,IIdSource ids) : IJobStep` 按各实例的只读 `IRoutePlan Plan` 预建唯一 Route、Version 索引。
 - 每次扫描步骤读 `integration.scan` 的单格 `groups`，缺失或空闲取 through=now、after=null，续页沿用持久上界和游标。调用 `DueAfterAsync("integration.group",through,after,32,context)` 一次，按原顺序处理。缺旧图或损坏组只告警，原字节、版本与 Due 不变，仍计作已检查。满页存最后检查的原始 (Due,Id)，短页（含空页）存空闲态。新插在游标前的记录留待下一轮。按读到的版本（首次 0）Put 游标，同批 lease.Require(writer,null,context)。技术 Operation 的 Scope=integration.scan，Key=新技术 ID，Request 为大端 l 旧版本跟新游标字节，Response 为空字节。提交确认后才返回 Complete、Schema=1 的游标副本。过期提交与游标提交分开，断电可重扫，已提交墓碑阻止再输出。失租或未核清时不得前移游标。
 
+### IN24 · 发布前比较两张路由图
+
+业务从单目标改成分流前，部署程序应能审查每条边和实际目标。主包公开 `sealed record RouteMap(string Route,int Version,IReadOnlyList<RouteLink> Links)` 与 `sealed record RouteLink(string Name,NodeKind Kind,string InputKind,int InputVersion,string OutputKind,int OutputVersion,IReadOnlyList<string> Next,string? Destination,int TimeoutMs,Expiry Expiry)`。DirectRoute 与 ReliableRoute 各提供 `public RouteMap Describe()`。这是两种具体实例上的只读入口，IRoute 无需增加成员。持久桥复用主包同一快照工厂。
+
+1. 构造完成时从已经复制且通过校验的计划生成快照。每个节点一行，Links 用原 Kahn 顺序，Next 保留声明次序，包括默认分支在内。Send 的 Destination 为逻辑目标，其余为 null，终端 Next 为空。只含静态元数据，节点、目标和边使用精确大小写，不暴露端口、使用者、正文、CLR 类型名或回执。所有集合冻结。读取快照不调用任何处理器、codec、时钟、调度器、连接器和存储。
+2. 部署夹具按 Route 和 Version 锁定首次通过验收的 RouteMap。按字段值和列表位置逐项比较，禁止使用 record 对列表的引用相等判定。同版任何一项漂移都拒绝发布，报告首个不同的节点与字段。新增版本要保留旧图供历史投递、未关闭组与延迟任务，复用 IN23 的选择记录。相同拓扑不证明业务函数和编码兼容，仍须按原帧分别重放语义样本。
+
+参照 [IntegrationGraphServer.buildGraph](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/main/java/org/springframework/integration/graph/IntegrationGraphServer.java#L183-L210) 及 [IntegrationGraphServerTests.test](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/test/java/org/springframework/integration/graph/IntegrationGraphServerTests.java#L106-L127)。采用 Spring Integration 的节点和连线视图，仅从已验证的静态计划导出。
+
 ## 二进制分组与升级
 
 分片的消息始终使用 [Messaging](messaging.md) 的原始封套。可选 Kx.Serialization 只在应用提供的 IMessageCodec 内映射 DTO。聚合存储禁止重编码内层 DTO，原帧做字节比较，避免属性顺序或数字转换改变重复判定。v1 各类记录以版本号 01 和类别各占一个字节开头。`b/h/l` 分别为 u8、u16、i64 大端；`s` 为 u32 大端字节数跟严格 UTF-8，`d` 同长度前缀跟原字节，禁止 BOM、无效字符、溢出和尾随内容。GroupId 与源 ID 一样限 48 个字符。

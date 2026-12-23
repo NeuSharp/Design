@@ -105,6 +105,8 @@ public sealed class HttpEndpointAttribute : Attribute
 
 ## 路由和内容决策
 
+DTO 成员检查按符号逐级遍历基类，拒绝 `System.Exception` 及其派生类型，包含自定义的 KxException 子类。仅通过本模块的静态失败投影返回允许的字段，禁止序列化异常对象。由当前声明的编译单元报 KXHTTP005。
+
 1. 检查 Method 为大小写敏感的 HTTP token。输入头总计上限 32768 UTF-8 字节（每对名称和值加 4），超过为 431。原始目标上限 8192 字节，超过为 414。非法控制字符、重复 Authorization/Content-Type、互相矛盾的长度、非法 UTF-8、错误转义或片段符 `#` 返回 400。宿主负责线路帧完整性，适配器记录已规范化的输入边界。
 2. 模板仅支持根路径、ASCII 字面段 `[A-Za-z0-9._~-]+`、完整的 `{name}` 非空段，name 为 ASCII 标识符且同模板唯一。路径先按斜杠分段，逐段严格百分号解码一次，禁止解码后的斜杠、反斜杠、NUL、控制符和点段。保留大小写及尾斜杠差异，连续空段不折叠。查询以 & 分项，在首个 = 拆分，`+` 保持加号。最多 128 项，超出为 400，重复键保留次序。需要单值的标量重复则 400。
 3. 仅选完整匹配，按从左到右首个差异处字面量胜参数，再挑方法。无候选 404，同模板形状同方法重复为 KXHTTP001，即使形参名、媒体类型不同也不允许。非法模板和方法为 KXHTTP002，错误处理器签名为 KXHTTP003。手写表对应 `http.conflict`、`http.template`，null 参数按 BCL 处理。
@@ -112,6 +114,19 @@ public sealed class HttpEndpointAttribute : Attribute
 5. Consumes=null 表示无请求体，非空为 400。指定时仅接受匹配的单一 type/subtype，JSON 字符集缺省或 UTF-8，失败 415。Produces 为单一媒体类型。Accept 缺省视为 `*/*`，按精确、`type/*`、`*/*` 的具体性选中最高层，再取同层最高 q。最高层 q=0 或无匹配为 406，非法 q 为 400。仅支持无参数或 UTF-8 字符集媒体声明及 q，额外约束不匹配。设置 `Vary: Accept`。
 6. 由组合根注入 HttpAdmission，不能省略。按操作名、可信路由资源及宿主凭据调用 Security，得到已验证上下文。公共操作也须显式标识。批次的每一项和受保护流的每次写入前，由组合根使用当前 TraceId、Cancellation、DeadlineUnixMs 创建匿名上下文重新核验，并确认主体和租户未改变。拒绝后不调用 handler。Webhook 校验由此层对上限 1 MiB 原始字节执行，使用已验证的外部库；需要重读时只交给 handler 一次只读副本。JSON 端点先以一次受限读取构造不可变缓冲，为授权与实际 handler 各提供单读视图，避免二次读取宿主。普通 JSON 读取累计上限 1 MiB，声明超限立即 413，未知长度在读到 1048577 时停止。原始流式上传仅对显式 `application/octet-stream` 开启，累计上限 64 MiB，获准后逐块写入暂存，核实 EOF 前不发布对象。
 7. 绑定后执行 Validation，再按组合根顺序进入服务，端点只调用 Start 和 Write。Router 拥有 Finish/Abort 及 Body.DisposeAsync。批处理为显式 POST 端点，JSON 数组 1..32 项，整体仍限 1 MiB。只允许单一已声明操作的同型输入，逐项重新授权、验证和串行调用。有业务错误仍按输入顺序返回 200 的 `[{status,value},{status,error}]`，外层解析或授权失败整批拒绝。不承诺跨项事务。默认不重试 POST、PATCH 或 Webhook，不代签请求。
+
+### H-Product 浏览器恢复下载订单回执
+
+给 `GET /orders/{id}/receipt` 开启 `application/octet-stream`，应用选择普通静态 HttpHandler。授权后以同一身份取得版本元数据，缺失为 404。存在时交给 Kx.Http 中的 `public static class HttpFiles`，不引入存储包。版本元数据只取可信源，不接受查询参数给出的大小或标签。若启用 [P10](providers.md)，应用只在同一目标的 Head 和条件分段资格都通过后注册此路由。
+
+```csharp
+public static Task SendAsync(HttpCall call, IHttpOutput output, long size, string etag,
+    Func<long,long,KxContext,Task<IHttpBody?>> open, IClock clock, KxContext context);
+```
+
+* 仅用于已准入的 GET 和 HEAD。size 取 0..9007199254740991，etag 为强验证器内部值，1..256 个可见 ASCII，禁空格、引号、星号、反斜线。应用须保证字节改变时标签改变，不满足时不得注册。写头添加一对双引号。先按 [RFC 9110 `13.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2) 处理 If-Match 强比较和 If-None-Match 弱比较，支持星号及逗号列表。按引号内外解析分隔符，重复字段按原序合并，星号混列表或标签畸形为 400。前者未命中 412，后者命中 304。没有修改时间，日期条件忽略。HEAD 忽略 Range。以上均不开正文。
+* 仅剩余 GET 参与区间选择。If-Range 存在时，只有单个、强标签且与当前标签精确相等才解析 Range。弱标签、日期、重复或旧值都忽略 Range，返回完整的当前版本。没有 If-Range 也可请求单区间。只处理单个 `bytes=a-b`、`bytes=a-`、`bytes=-n`，单位按 ASCII 忽略大小写，允许字段外围空格。其他单位、多段、重复 Range、畸形值、负号以外的符号、b 小于 a、整数超出 Int64 均忽略并取全件。不做多段拼接。合法请求若 size 为 0、a 不小于 size 或后缀 n 为 0，返回 416 和 `Content-Range: bytes */{size}`，零正文。其余自 a 至 min(b,size−1) 或最后 min(n,size) 个字节返回 206，`Content-Range: bytes {start}-{end}/{size}`。完整响应为 200，零长完整响应不打开源。
+* 200、206、304 都发 ETag、Vary: Accept、Cache-Control: private, max-age=0, must-revalidate。200、206 发 Accept-Ranges: bytes、Content-Type 和准确 Content-Length，HEAD 只发相应头。禁止压缩变换。416 取 no-store。需要字节时，先以 (offset,length,context) 打开一次**同版本**的 body，返回 null 表示版本已失效，提交前抛 http.conflict 映射 409。不得在流中换版本。使用单个 8192 字节缓冲，先成功取得第一片再 Start，写完一片才读下一片。末片保留到额外一字节探针确认 EOF，短读或多读为失败。每次读写前后复查停止。finally 关闭 body 一次，原异常优先。Router 独占 Finish、Abort 和错误响应。提交后遇错只 Abort。
 
 ## 响应状态与错误
 
