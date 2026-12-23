@@ -70,7 +70,7 @@ public interface IJobAccess {
 
 Schedule 每次变更 CAS 版本，0 只新建。CronUtc 与 EveryMs 必须恰有一个，后者≥1000，按初始 DueUnixMs 加自然倍数。Cron 固定 UTC 五段（分 0..59、时 0..23、日 1..31、月 1..12、周 0..6，0 为周日），支持 `*`、数字、闭区间、逗号并集和 `*/n`，日与周至少一项为 `*`。不接受秒、时区、DST、L/W/#、名称。装配期生成位集，对齐下个合法分钟，跳过不可用月、日、时，Gregorian 400 年内无解拒绝。首槽为不早于模板 Due 的首个匹配，后续严格大于前槽。
 
-每槽 ID 固定 `s.<scheduleId>.<unixMs>`，保留这个前缀，模板 JobId 仅校验、运行时替换。Schedule 记录 nextDue 和 activeJobId，当前实例未终止时不得重叠，恢复扫描跳过旧版本。到期只存在一个槽时执行；积压≥2 时 Skip 丢弃所有过期槽至首个未来槽，Coalesce 只取最新到期，CatchUp 按最早顺序补，每次扫描每个定义至多一个。创建实例与推进游标同一操作。Disable 只停止未来槽，不取消在途任务。重新启用不得复用已发槽，保留历史高水位。
+每槽 ID 固定 `s.<scheduleId>.<unixMs>`，保留这个前缀，模板 JobId 仅校验、运行时替换。Schedule 记录 nextSlot 和 activeJobId，当前实例未终止时不得重叠，恢复扫描跳过旧版本。到期只存在一个槽时执行；积压≥2 时 Skip 丢弃所有过期槽至首个未来槽，Coalesce 只取最新到期，CatchUp 按最早顺序补，每次扫描每个定义至多一个。创建实例与推进游标同一操作。Disable 只停止未来槽，不取消在途任务。重新启用不得复用已发槽，保留历史高水位。
 
 批处理将不可变源版本、分区编号、下一条偏移、累计成功/失败数和输出引用放入检查点；每分区单独 Job，每次最多 100 条且受字节上限限制，通过 Repeat 续批。父任务为每个子任务构造稳定键并通过 Wait 交给幂等启动处理器，收到创建回执立即推进下一分区；全部创建后定时 Wait 汇合，按分区编号读取已提交进度。分区总数 1..256，分片范围按 `[floor(n*i/p),floor(n*(i+1)/p))` 计算。默认单条失败停止该分区。显式 `SkipInvalid` 的任务将不合法项索引及固定错误码随同检查点提交，最多跳过 10 条，第 11 条失败。跨批写入必须通过幂等 Effect，只有确认后推进偏移。重启不重复已完成分区。
 
@@ -93,8 +93,8 @@ Schedule 每次变更 CAS 版本，0 只新建。CronUtc 与 EveryMs 必须恰�
 | 03 / execution.step | `s JobId, s StepId, l committedRevision, b isCompensation, h Schema, d Data, b action, ?s errorCode`，主键为 JobId+committedRevision，每次结果独立追加。action 按 StepAction，Fail 必有错误码，其他动作无错误码 |
 | 04 / execution.event | `s JobId, l Number, s Kind, d Data`，主键 JobId+Number。Data 内为 `s StepId, l Fence, h Attempt, ?s ErrorCode`，无重复头 |
 | 05 / execution.slot | `b number, b occupied`，仅 occupied=1 追加 `s JobId, l Fence, l until`。槽键为 1..4，空槽留行并递增 CAS 版本，不删除重建 |
-| 06 / execution.job | `d(Request), d currentPayload, b state, ?b pausedFrom, h ordinal, h attempt, l fence, ?b slot, ?l until, ?l latestStepRevision, ?l priorRevision, ?s waitKey, ?s errorCode, b cancelPending, b compensating, h reverseOrdinal, d completed, d compensated`。主键为 JobId，Revision/Due 从 Cell 读取，不重复存储 |
-| 07 / execution.schedule | `s ScheduleId, d(Request), ?s CronUtc, ?l EveryMs, b Missed, b disabled, ?l highWater, ?s activeJobId`，主键为 ScheduleId。nextDue 取 Cell.Due，禁用后为 NULL。Cron 五段间单个 ASCII 空格，限 256 字节，不保存时区对象 |
+| 06 / execution.job | `d(Request), d currentPayload, b state, ?b pausedFrom, h ordinal, h attempt, l fence, ?b slot, ?l until, ?l latestStepRevision, ?l priorRevision, ?s waitKey, ?s errorCode, b cancelPending, b compensating, h reverseOrdinal, ?l pausedDue, d completed, d compensated`。主键为 JobId，Revision/Due 从 Cell 读取，不重复存储 |
+| 07 / execution.schedule | `s ScheduleId, d(Request), ?s CronUtc, ?l EveryMs, b Missed, b disabled, ?l highWater, ?s activeJobId, ?l nextSlot`，主键为 ScheduleId。逻辑槽取 nextSlot，Cell.Due 为扫描时间，禁用后均为 NULL。Cron 五段间单个 ASCII 空格，限 256 字节，不保存时区对象 |
 | 08 / execution.partition | `s JobId, s sourceVersion, h partition, h totalPartitions, l start, l end, l next, l succeeded, l failed, ?s outputRef, b skippedCount` 后跟指定数量的 `l index, s errorCode`。主键 JobId+partition。同步保存进度与对应步骤，作为批步骤 Checkpoint.Data 的字节内容，Schema=1 |
 | 09 / JobView | `s JobId, b State, s StepId, l Revision, l Fence, ?l DueUnixMs, ?s ErrorCode`，用于查重结果，不以此覆盖作业现状 |
 | 0a / Signal | `s JobId, s EffectKey, d Payload`，用作信号请求比较。调用方不能反序列化整个 StepResult 控制下一步 |
@@ -112,6 +112,23 @@ Schedule 每次变更 CAS 版本，0 只新建。CronUtc 与 EveryMs 必须恰�
 | 槽 2 被 J 占用，栅栏 1，到期 30010 | `01050201000000014a0000000000000001000000000000753a` |
 
 版本升级由先读后写控制。先部署同时读取旧/新格式而仍只写 v1 的实例，完成全分区读回与降级验证后再逐分区切写。已提交的事件、步骤、操作键和原始回复不可就地改写。活动状态只随下一次合法 CAS 自然升级。指针可以引用旧版本，旧格式解码器保留到所有引用、审计、重放和恢复窗口均关闭。新写开启后只能回退至双读构建。遇到未知外壳保留原始 Cell，隔离该键并报错，不能在读不懂的记录上写 Paused。能读取外壳但缺少步骤声明时才走 Paused。严禁跨 Schema 推断 Data 布局。
+
+## 入口、转移与恢复裁决
+
+`JobRuntime(IAtomicStore store,IRelay relay,IJobAccess access,IJobDefinitions definitions,IResiliencePipeline policy,IClock clock,IIdSource ids,KxRoot root)` 同时实现 IJobScheduler、IJobWorker 和 IJobStore。接口 `IJobDefinitions` 只公开 `IReadOnlyList<StepBinding>? Find(string definition,int version)`。生成与手工注册都返回冻结列表，`StepBinding(string StepId,int Schema,Func<KxScope,IJobStep> Resolve,string? CompensationId,int? CompensationSchema,Func<KxScope,IJobStep>? ResolveCompensation)` 为封闭记录，列表位置即普通步顺序，后三项全有或全无。使用授权后的上下文开作用域，等待用户代码及释放完成后才准提交结果。策略固定 MaxAttempts=1、TotalMs=AttemptMs=20000、并发与每租户上限均为 4、无排队，其余取默认。仅在预算足够且有计时能力时开始。读写缺授权先失败，运行恢复缺授权由可信控制面 CAS 暂停，发送端另核对当前授权。命令 CAS 不匹配报 `execution.stale`，不合法转移报 `execution.invalid_state`，禁止零行当成功。
+
+| 事件 | 前置与写集 |
+| --- | --- |
+| ChangeAsync | revision 必须大于 0。仅 Reschedule 必有 dueUnixMs，其余必空。Pause 限 Ready、Running、Waiting、Compensating、NeedsReview；Running 同事务 CAS 释放所属槽，禁止清除已改属他人的槽。因 Pause 中止的未完成尝试不计业务失败，恢复时抵回本次 Attempt 增量。终态 Failed 只允许符合 Retry 条件的命令 |
+| 定时 Wait | 写 Waiting、Due=WakeUtcMs、waitKey=null、当前输入不变、Prior 指新快照，清尝试数。到点直接参与抢占，无独立信号。暂停将原时刻存 pausedDue、清 Cell.Due；恢复时原值写回，到期可立即领取。pausedDue 只允许在 pausedFrom=Waiting 且无 waitKey 的 Paused 中非空 |
+| 步骤返回 | 每种结果必须给出匹配 Schema 的 State，只有 Fail 带已登记非空错误码。错误组合转 Failed、`execution.invalid_result`，不保存无效快照或意图。Repeat 保持输入，Repeat、Advance 及有效 Signal 均清尝试数，Due=当前时刻。声明 Fail 为最终业务结果；仅抛出 Retryable 的 KxException 或可证无外调的超时进入延期。第 5 次租约崩溃到期直接写 Failed，不再抢第 6 次 |
+| 反向运行 | 进入补偿时仅取已成功 Advance 的普通步，按倒序找具备补偿定义的下一项。首轮 Prior=null、Payload=对应成功检查点 Data。补偿重复或等待保持 reverseOrdinal 及 compensating=true。成功时只置该位 compensated，移向下一项，不覆盖正向成功引用。禁止嵌套 Compensate。补偿异常耗尽或显式 Fail 固定 NeedsReview，不能 Retry 普通步 |
+| 等待未决效果 | LookupAsync 返回 null 视为丢失证据，暂停自动发送并报 `execution.missing_effect` 进入 NeedsReview。仅有最终业务结果的 Accepted 才能代发 Signal；Response=null 永远只接单，长度零仅在目标声明为空业务结果时才有效。Ready、Leased 只续查。NeedsReview 保留 waitKey 并每 30 秒核对，Dead 记录已证未发，保留键等待可信失败 Signal 或取消，不自动补发。人工 Resolve 后以同一等待键接续 |
+| Cancel 与 Signal | 取消未决效果时 cancelPending=true、保留 waitKey 和最近检查点，取消优先于暂停或恢复。确认 Dead 或已核实的最终 Signal 只写 Cancelled、清租约/等待/标记/Due，保留结果在操作及效果记录，绝不再进入步骤。Signal 在鉴权后先按类别 0a 查重，重复即使已终态也返回最初视图，异载荷报 conflict。未匹配旧记录且键不符则拒绝 |
+
+每次 Job 变更均有事件，定时轮询续期和 Reschedule 用 job.progress，Signal 或 Resume 用 job.resumed，重复请求不追加。事件 Number 取提交后的 Revision，普通步完成且游标前移时事件 StepId 和 Attempt 记实际执行步及其尝试次数，下一次 JobView 显示新游标。执行技术写入采用 Scope=`execution.transition`，Key 为 IIdSource 的唯一技术 ID，Request 为目标记录 Area、Id、期望版本与本次操作名（按 s、s、l、s），只用于该物理操作的核对，不得换写集复用。响应统一为类别 09 的 JobView，纯 Schedule 变更返回大端 l 新 Revision。新建 Schedule、改期和 Disable 独立授权，重复版本争用报 stale。
+
+调度表以 nextSlot 表示尚未处理的逻辑时间，Cell.Due 仅为下一次检查时间。启用时二者均非空，禁用时均空。生成、更新和恢复用严格晚于 highWater 且不早于模板 Due 的最早有效槽，保留在途 activeJobId。高水位包含创建与 Skip 跳过的最后一槽。每次只对照当前时间计算最早、最新、下一槽，无逐毫秒枚举。前任非终态时不消费槽，单次 CAS 仅把 Cell.Due 调至 now+1000，释放首批候选位置。完成、失败或取消的旧实例均算终止，读取后清 activeJobId 再按积压规则推进。新实例首次创建和相应 Schedule 更新共用一次提交。周期任务前缀 `s.` 禁止外部 Start，实例不再另写外部 start 操作键。周期无后续合法时刻则自动禁用。任一租约或续查时间运算越界拒绝写入，报 `execution.time_range`。
 
 ## 上游依据
 

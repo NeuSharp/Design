@@ -26,6 +26,7 @@ public sealed class Scenario : IAsyncDisposable {
     public Scenario(IReadOnlyList<Cut> cuts, int maxVisits = 4096);
     public IReadOnlyList<Visit> Snapshot();
     public Task ReachAsync(string point, KxContext context);
+    public Task WaitForPauseAsync(string point, int occurrence, CancellationToken cancellation);
     public void Resume(string point, int occurrence);
     public void AssertComplete();
     public ValueTask DisposeAsync();
@@ -34,10 +35,17 @@ public sealed class Scenario : IAsyncDisposable {
 
 * 时钟起点接受 signed Int64，ElapsedMs 从零开始。Advance 只接受非负值，checked 预计算两列后同一同步区提交，溢出或非法参数两列均不变。SetWallTime 可倒退，只改变 UTC。读取不推进时钟。Deadline 观察 UTC，重试计时用 ElapsedMs。测试驱动显式调用 Advance 再放行 Pause，不模拟操作系统计时器。普通宿主可用 FakeTimeProvider 做第二个独立对照。
 * ScriptedIds 构造时按索引复制，允许有意重复，拒绝 null 和空白项。每次成功只消费一项，耗尽抛 InvalidOperationException。TraceId 使用符合 Core 格式的独立列表，不从业务字段拼接。
-* Scenario 不保留 context、payload 或租户身份。Point 只允许 ASCII 小写字母开头的 1..64 位字母、数字、点、下划线。Occurrence 为该点从 1 起的访问次序。maxVisits 为 1..1000000，重复计划键、未定义 Fault、非法名、越界序号、过多计划项在构造时拒绝。LoseReply 只准 `*.after_commit`。每个同步区只登记、迁移状态或取快照，任何回调和等待都在区外。Snapshot 是有序不可变副本。
+* Scenario 不保留 context、payload 或租户身份。Point 只允许 ASCII 小写字母开头的 1..64 位字母、数字、点、下划线。Occurrence 为该点从 1 起的访问次序。maxVisits 为 1..1000000，重复计划键、未定义 Fault、非法名、越界序号、过多计划项在构造时拒绝。LoseReply 只准 `*.after_commit`。Point 的精确文法为 `[a-z][a-z0-9._]{0,63}`，全串匹配。LoseReply 必须有非空前缀和字面后缀 `.after_commit`。先将同一点的最大 Occurrence 取出，以 Int64 求和，超过 maxVisits 就拒绝，禁止仅比较 cuts.Count。引用参数为 null 抛 ArgumentNullException，非法点、空白 ID、重复或不可达计划抛 ArgumentException，maxVisits 越界、Occurrence 超出 1..maxVisits 或未知枚举抛 ArgumentOutOfRangeException。每个同步区只登记、迁移状态或取快照，任何回调和等待都在区外。Snapshot 是有序不可变副本。
 * ReachAsync 先查释放和调用取消，预取消不消耗序号。每次合法访问按进入临界区的顺序递增全局 Order 和本点次序，再按精确二元键匹配一次。超额拒绝且保留既有记录。无匹配直接完成。Fail 与 LoseReply 分别抛 KxException `testing.failure` 和 `testing.reply_lost`，均不可自动重试。前者在操作前调用，后者只能由测试提供者在真实提交返回后替换回执。真实终止进程后从磁盘恢复必须另测。
 * Pause 先登记等待者，再注册取消并检查竞态。Pending → Resumed / Cancelled / Disposed 由第一个在临界区取走等待者的人决定。取消以 OperationCanceledException 结束，释放导致 ObjectDisposedException。晚到的回调空操作，提前、重复或找不到目标的 Resume 抛 InvalidOperationException。每次路径至多完成一次，注销 token，异步完成不得在锁内触发 continuation。AssertComplete 要求所有计划已消费且零等待者，遗漏列出键。DisposeAsync 幂等，清掉等待者后拒绝新操作，保留 Snapshot 供失败报告。通过条件必须在释放前验证，释放不代表完成。
 * 不复用可变 fixture。可复用编译产物，缓存键为源摘要、工具链、目标、编译标志、静态输入和锁摘要。实际运行用独立的 run/case/attempt 命名空间，结束按流、lease、scope、root、绑定、存储逆序销毁。只有显式恢复测试复用同一持久命名空间且必须创建新实例。测试 API 本身在目标不支持时移到进程外驱动，不向发布包注入替身。
+
+## 暂停屏障和终止次序
+
+1. 驱动先注册 `WaitForPauseAsync` 再启动被测调用。此方法只接受已经配置的 Pause，不消耗访问序号。未到达时等待，已登记且未结束时立即成功。非暂停点或结束后才开始等待抛 InvalidOperationException。每个等待调用独占取消注册，取消观察只取消这个等待。生产调用因已取消而未入场时，驱动先取消等待并在 AssertComplete 中报告原键未访问。驱动每个等待设置 10 秒测试超时，仅作为死锁判错，不参与被测时钟。
+2. ReachAsync 先检查点名和释放状态，再检查取消，最后在同一同步区复查释放、取消和访问容量。达到容量时下次访问抛 InvalidOperationException，Order 不增加。到达 Pause 的线性化点同时写 Visit、登记等待者并取走当时所有观察者，锁外完成这些观察任务。到达的观察成功只证明到过该点，另一个释放者可能已经取走业务等待者。Cancel 和 Resume 竞争时由首次移除决定，失败的 Resume 必须抛错。预取消、未到达与已到达后取消的消费次数依次为 0、0、1。
+3. [.NET 的 Register](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/System.Private.CoreLib/src/System/Threading/CancellationToken.cs#L121-L133) 可同步回调。注册只在锁外进行。先登记每项的完成源和注册发布标记，回调仅竞争终态并通知完成源，禁止同步等待自身。若终态先于注册句柄返回，发布方立即接管清理。否则由取走者负责清理。完成源启用 RunContinuationsAsynchronously。等待操作返回前须等注册发布完成，再在锁外等待 [DisposeAsync](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/System.Private.CoreLib/src/System/Threading/CancellationTokenRegistration.cs#L69) 清理。完成状态不再保留 context 或取消源。DisposeAsync 同步标记关闭，未到达的观察与仍挂起的业务均以 ObjectDisposedException 结束，重复调用共享同一清理结果，完成时零注册、零等待者。不支持此取消能力的目标仅使用外部驱动并保持包内暂停能力未验证。
+4. AssertComplete 先拒绝已释放对象，再检查所有计划命中、所有暂停和观察已结束、注册已清理；失败为 InvalidOperationException，按点名 Ordinal、序号升序报告未消费或未清理的键。只有 Snapshot 允许在释放后继续调用。时钟 Advance 负数为 ArgumentOutOfRangeException，整数溢出为 OverflowException。ScriptedIds 允许空清单，首次读取即耗尽，多个并发领取者按锁内索引分配，不承诺线程顺序。
 
 ## 从成熟实现提取验收机制 · 2026-12-23
 

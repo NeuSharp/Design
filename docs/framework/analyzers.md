@@ -34,6 +34,25 @@ C# 入口为 `[DiagnosticAnalyzer(LanguageNames.CSharp)] public sealed class KxA
 
 代码中一个错误可能触发两个独立安全条件，只有同一条规则才合并。领域特性按同一分析规范分离声明和用法。缺少 Generator 时，与已引用 Aop 属性、Core 实际使用行为有关的规则仍独立执行。生成器与分析器同时加载时，签名错误仍只由生成器报告。
 
+### 调用者写法与精确定位
+
+- KXANA001 由字段和属性的 SymbolAction 检查直接类型，跳过自动属性的隐式后备字段。另用 IFieldInitializerOperation、IPropertyInitializerOperation 与 ISimpleAssignmentOperation 检查扩大到 object 等类型的直接赋值。初始化器定位声明名，普通赋值定位完整左侧。同一字段既声明又初始化为直接受限类型时只报告声明。普通实例字段不在 001 范围。
+- KXANA002/003 对具体接收者的 AllInterfaces 中标注代理的接口求实现，去除构造泛型差异后沿 OverriddenMethod 核对继承链，不凭名称合并隐藏方法。base 调用从当前实现类型开始匹配。this 调同一方法与 this.other 调另一实例分开，只有前者报 003。调用接收者为代理接口显式转换时属于接口调用，不推断实参来源。多接口映射同一成员按源码位置只报一次。
+- KXANA004 对匿名函数及局部函数按外层参数或局部变量的符号比对，先找真正的捕获，再定位返回或赋给成员的委托。返回委托调用后的正常结果不算逃逸。KXANA005/006 要求最外层为表达式语句或赋值目标为 IDiscardOperation，名为下划线的真实局部变量按保存处理。直接 `next()` 定位 next，显式 `next.Invoke()` 定位 Invoke。对 `await next()` 和 `return next()` 不报告。Task 是否已完成不改变此静态判断。
+- 六条基础规则的英文标题依次为 `Static request state`、`Concrete proxy bypass`、`Self invocation`、`Escaped continuation`、`Discarded invocation`、`Discarded disposal`。消息模板统一为 `{0}. {1}`。参数 0 是最内层目标成员名或被捕获的变量名，不含实参。参数 1 依次固定为 `Pass request state explicitly.`、`Call through the proxy interface.`、`Move this call to a separate proxied service.`、`Keep next within the invocation.`、`Await or return the invocation.`、`Await disposal.`。作用域错误不能将租户值作为参数。
+
+### 领域规则的可判定输入
+
+同样按版本 1、Error、不可配置登记。将方法组还原为已绑定的方法符号，参数按 IArgumentOperation.Parameter 匹配，允许具名实参重排。只检查当前用户方法及其直接可见的委托体。局部别名仅接受当前操作块中唯一初始化、此后无赋值、ref/out 或地址逃逸的变量。间接传入的未知策略用运行时证据核验。
+
+| 规则 | 操作和定位 |
+| --- | --- |
+| KXRELIABILITY001 | IAtomicStore.CommitAsync 或 ISqliteAtomicStore.CommitSqliteAsync 的 stage 为 async lambda、async 匿名方法或已解析 async void 方法组。标出 async 关键字，方法组标出引用名 |
+| KXRELIABILITY002 | stage 的 writer 参数直接赋给字段、属性，赋给回调外部变量，或在被保存到字段、属性或外部变量的委托中被捕获。定位首次逃逸的 writer 引用。对合法的 Put、Enqueue、ExpectOne 调用无诊断 |
+| KXRELIABILITY003 | 在上述同步 stage 中对同一个 store 参数、局部或 this 上同一字段直接再次调用提交方法。定位内部调用成员，另一个 store 不按相同身份推断 |
+| KXRESILIENCE001 | IResiliencePipeline.RunAsync 的直接回调内再次调用 RunAsync。两层均能从直接构造或单赋值局部的 Options 证明 MaxAttempts 大于 1（含默认 3）时定位内层方法名。任一层为 1 不报告 |
+| KXRESILIENCE002 | 直接构造 CallSpec(Never, null) 的回调中，局部结果来自一次直接调用或 await。若明确判断该结果 Observation 等于 Unknown 后，以同一接收者、方法符号和相同参数符号或常量直接再次调用，定位第二个调用。不同接收者、查询核对方法或未知别名不推断重发 |
+
 ## 声明、生成和用户调用的交界
 
 - 只在该编译第一次解析到对应 Kx 运行库时读取其 Kx.Generation 元数据和必要签名。协议值 1 采用本页规则，引用缺失则不启用对应规则。已引用但版本不支持时，不依赖猜测的签名匹配。生成特性由 KXGEN001/002 报错，独立分析器消费者必须以 N08 的规则命中测试约束版本兼容。

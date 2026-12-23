@@ -6,12 +6,20 @@
 
 公开编译器入口为 `[Generator(LanguageNames.CSharp)] public sealed class KxGenerator : IIncrementalGenerator`，唯一方法 `public void Initialize(IncrementalGeneratorInitializationContext context)`。目标 netstandard2.0，使用 Microsoft.CodeAnalysis.CSharp 和 Microsoft.CodeAnalysis.Analyzers 5.12.0 编译，均为编译时私有依赖。禁带编译器 DLL。最低受测宿主为固定 SDK 的 csc，另在 5.13.0 驱动上复跑，二者输出按同一语言版本比较。
 
-1. 每个特性由 `Features/<PascalModule>/` 中独立的 internal static 注册类提供 `void Register(IncrementalGeneratorInitializationContext context)`。KxGenerator 在 Initialize 用写死的调用序列连接各特性，禁反射查找。DI 独有标记由一次 RegisterPostInitializationOutput 添加，使用 AddEmbeddedAttributeDefinition 与标有 Microsoft.CodeAnalysis.EmbeddedAttribute 的 internal sealed 特性，不依赖外部类型。领域特性读取领域运行库提供的公开特性。没有命中声明的特性不注册运行时服务，不发领域源码或缺包诊断。
+1. 每个特性由 `Features/<PascalModule>/` 中独立的 internal static 注册类提供 `void Register(IncrementalGeneratorInitializationContext context, KxOutputs outputs)`。KxGenerator 在 Initialize 用写死的调用序列连接各特性，禁反射查找。DI 独有标记由一次 RegisterPostInitializationOutput 添加，使用 AddEmbeddedAttributeDefinition 与标有 Microsoft.CodeAnalysis.EmbeddedAttribute 的 internal sealed 特性，不依赖外部类型。领域特性读取领域运行库提供的公开特性。没有命中声明的特性不注册运行时服务，不发领域源码或缺包诊断。
 2. 以 ForAttributeWithMetadataName 选择用户直接声明的符号。校验特性所属程序集、metadata name、参数类型、可见性和版本。只读当前输入声明、显式引用类型的公开签名、显式 AdditionalFiles 与 AnalyzerConfig。禁止枚举任意程序集、文件夹、环境变量、网络和其他生成器的标准输出。跨程序集以已编译引用为准。对要求 JsonSerializerContext 的模块，用户预先声明 partial context 和所有 JsonSerializable 类型，或使用手写静态 codec。禁止先生成一组标记再等待另一轮生成器消费。不得从程序集原始文件反推运行时配置。
 3. 在语义回调内将符号压缩为值模型。记录程序集简单名、类型完整 metadata name、嵌套与泛型实参、可空性、成员顺序、参数修饰符、常量、有效选项和实际引用签名。类型别名在此归一。构造时按有序内容逐项比较数组，不以 ImmutableArray 默认相等代替。离开语义阶段后不保留 ISymbol、Compilation、SemanticModel、SyntaxNode。位置和诊断走单独支路，诊断定位使用当前树，不在发射结果中存路径或行号。所有扫描、递归图和输出循环响应 Roslyn 提供的取消令牌。
 4. 每个声明或显式聚合根单独构图。模块内需要全局唯一时才 Collect 最小键集，排序后检查重复，重新拆回单个声明和冲突布尔值，再以值比较截断无关变化。禁止把整个 Compilation 与每个生成结果 Combine。命名追踪点 `Kx.<Module>.Read`、`.Bind`、`.Emit`。不要求语义分析在任何编辑后都跳过，要求独立未变化结果不重发。
-5. 输出 `Kx.<Module>.<Role>.<id>.g.cs`。Module 取目录名，Role 为领域定义的 PascalCase 角色。id 取下列四个字段按 LF 拼接后的 UTF-8 字节的 SHA-256 小写十六进制前 24 位：程序集简单名、模块、角色、所有者的完整 metadata name。顶层类用 namespace.Type，嵌套以 + 分隔，泛型保留 metadata arity。一个所有者每个角色只发一个文件，方法按完整签名归并。程序集级唯一汇总的所有者固定 `@assembly`。DI 标记固定为 Core、Markers、@assembly。Roslyn 帮助方法自行添加的 EmbeddedAttribute 基础定义沿用其内置 hint 名。重复 hint name 拒绝，绝不覆盖。源码使用全限定 global::、转义标识符和字符串、InvariantCulture、UTF-8 无 BOM、LF、末尾一个换行、auto-generated 标记和 nullable enable。禁绝对路径、时间、随机或未排序字典迭代。
+5. 输出 `Kx.<Module>.<Role>.<id>.g.cs`。Module 取目录名，Role 为领域定义的 PascalCase 角色。id 取下列四个字段按 LF 拼接后的 UTF-8 字节的 SHA-256 小写十六进制前 24 位：程序集简单名、模块、角色、所有者的完整 metadata name。顶层类用 namespace.Type，嵌套以 + 分隔，泛型保留 metadata arity。一个所有者每个角色只发一个文件，方法按完整签名归并。程序集级唯一汇总的所有者固定 `@assembly`。DI 标记在 PostInit 尚无程序集名，四段固定为 @postinit、Core、Markers、@assembly。Roslyn 帮助方法自行添加的 EmbeddedAttribute 基础定义沿用其内置 hint 名。重复 hint name 拒绝，绝不覆盖。源码使用全限定 global::、转义标识符和字符串、InvariantCulture、UTF-8 无 BOM、LF、末尾一个换行、auto-generated 标记和 nullable enable。禁绝对路径、时间、随机或未排序字典迭代。
 6. 只有源码进入 AddSource。OpenAPI、TS、图报告和配套示例的磁盘写入由独立消费工具读取同一显式契约输入完成，编译器插件不能偷偷向项目目录写文件。未知输入 schema、缺失的必需运行时成员、输出名冲突、非法或重复 AdditionalFiles 逻辑 ID 分别报 KXGEN001/002/003/004。按声明阻止发射，互不相关的根仍可生成。用户错误不得以 CS8785 或空成功替代，编译被取消时不产生用户诊断。
+
+### 从常量标记到跨特性的唯一输出
+
+[固定驱动第 291–335 行](https://github.com/dotnet/roslyn/blob/1324e1d34a0490454837a22370e75bbaeecffb87/src/Compilers/Core/Portable/SourceGeneration/GeneratorDriver.cs#L291-L335) 在建立常量树后才加入用户 compilation。标记的 hint 固定为 `Kx.Core.Markers.59c24d1ad668cb54d8634b4c.g.cs`，不可在 PostInit 获取 AssemblyName。普通发射从 CompilationProvider 只投影可比较的程序集简单名。四段间各一个 LF，末尾无 LF。程序集 Demo 下的 Shop.App 和 Shop.ILookup 分别得到 `Kx.Core.Composition.21ac700c61fc3c0f207ffbe7.g.cs` 和 `Kx.Aop.Proxy.82fa3b3292afbf00da633a81.g.cs`。
+
+1. 每次 Initialize 只建一个内部 KxOutputs，负责注册增量节点，禁止存活到生成器实例或 static 字段。各特性通过 `Add(IncrementalValuesProvider<OutputClaim> claims)` 提交声明，通过 `OnBound(Action<IncrementalValueProvider<ConflictSet>> bind)` 登记自己的发射管线。全部 Register 完成后调用一次 `Seal()`，按模块固定顺序 Combine 各自 Collect 的最小声明键，冻结冲突集，再逐一挂接 bind。二次 Seal 或 Seal 后注册在驱动测试中直接失败。禁止在不同特性的 SourceProductionContext 回调之间传递可变字典。
+2. OutputClaim 由生成单元 (Module,Owner)、Role、Hint 和预留的 C# 名称组成，多个输出按声明重复提交。名称比较使用命名空间和完整嵌套类型名、泛型元数、成员种类与 C# 重载签名。非方法与同名方法互斥，方法间忽略返回类型、可空性和参数名，ref/in/out 在重载键中归入同一组。partial 扩展只申报新增成员。用户已有符号在同一语义读取中解析，预留名冲突沿用领域专属码。Hint 按 OrdinalIgnoreCase 检查，C# 名称按 Ordinal 检查。ConflictSet 只含冲突单元及原因的有序去重值，位置由各自诊断支路补回。
+3. 每个 bind 合入自己单元的冲突结果后再做值比较。冲突的单元整组不发射，同一个聚合表有一项失败即不发布该表。直接依赖无效生成单元的输出也要停发，保留独立根。只把冲突状态传给发射端，禁止从生成后的树补读声明。换行、移动或新增无关声明均不应更改现有业务源码。删除输入后 Roslyn 可重新对齐索引，按输出身份和字节判断变化，不把位置重排误判为领域产物变化。
 
 ## 特性登记与版本协定
 
@@ -35,7 +43,7 @@
 | AI | KxTool | ToolInvoker，静态声明类。ToolCatalog，@assembly |
 | Harness | KxAgent | AgentTable，@assembly |
 
-**格式版本与包版本分离。** 每个支持生成的 Kx 运行时程序集（包括消费声明需要的 RPC 桥）以 BCL 的 `[assembly: AssemblyMetadata("Kx.Generation", "1")]` 表明生成协议。这个整数只描述标记和调用约定，不是程序集版本、NuGet 版本、消息 Version、持久化 Schema 或 JSON 类型版本。生成器不向消费者代码注入运行时版本探测。Roslyn 只核对当前特性实际触达的 Kx 引用，不检查无关包。开发版和发布版使用同一值。
+**格式版本与包版本分离。** 每个支持生成或专属分析规则的 Kx 运行时程序集（包括消费声明需要的 RPC 桥）以 BCL 的 `[assembly: AssemblyMetadata("Kx.Generation", "1")]` 表明生成协议。这个整数只描述标记和调用约定，不是程序集版本、NuGet 版本、消息 Version、持久化 Schema 或 JSON 类型版本。生成器不向消费者代码注入运行时版本探测。Roslyn 只核对当前特性实际触达的 Kx 引用，不检查无关包。开发版和发布版使用同一值。
 
 1. 当声明命中后按程序集简单名与类型元数据名识别，再读取已引用程序集的 AssemblyMetadata。缺失、重复或不认识的值记 KXGEN001。版本 1 的较新包如果只增加非必需成员，旧生成器仍能工作。不能改动旧签名或静默赋予不同语义。破坏性修改先保留 v1 所需成员发布可读两版的工具，再按主版本推出 v2，最后经旧消费者回放后移除 v1。
 2. 各特性对将发射的每个外部调用保留签名清单，比较方法所在类型、可访问性、静态性、元数、泛型约束、参数顺序与 ref-kind、返回类型和可空约定。只比较本次所需闭合签名。缺少基础签名或无法唯一解析报 KXGEN002。RPC 明确缺少指定桥和流能力优先报 KXRPC005，不再报 002。诊断附最短缺失签名，定位请求该特性的用户标记。
@@ -114,7 +122,7 @@ DI 只消费 Build 的**签名**，不能借助方法体解析尚未生成的代
 2. 按精确类型和 Key 解析。null Key 只取无键注册。标量必须唯一；可空引用且声明默认值为 null 的参数在缺失时传 null，存在时正常建边，多候选仍失败。`IReadOnlyList<T>` 取同 Key 的全部注册，按 id 的 Ordinal 升序，零项用空数组。列表是保留形状，不另行注册。KxContext 为唯一内建依赖，依赖当前 resolver.Context，不可注册、装饰或从根导出。
 3. 逐个注册应用同 Key 装饰器，order 小的在外，反序建立包装节点。每层继承被包装者生命周期，首参指向上一个内层节点。其他参数正常建边，禁止装饰器通过其他参数或集合再次获得自己。服务先成功创建，包装对象再登记，释放顺序相反。集合、可选实际命中、工厂显式参数和装饰器均加入完整图。
 4. 对全部有效注册做三色 DFS，按 id 和参数顺序稳定遍历，回边输出完整环路。随后按依赖优先拓扑序缓存每节点第一条到 Scoped/Context 的路径。任何 Singleton 能到达这种节点即失败，即使绕经瞬态或列表。工厂黑箱内部错误由 [Core](core.md) 保底。检查复杂度 O(V+E) 加稳定排序和错误路径输出，禁止枚举所有路径。
-5. 只从导出方法反向可达的节点发射 private static readonly KxSlot<T>，每个注册与包装层唯一，用 static 工厂和 `resolver.Get(...)` 直连，无运行时 Type 查找、反射构造或全局容器。依赖优先初始化，工厂函数内才访问其他槽。未用根不应根化未用实现。手装、生成和组合装配对同一 Core 用例给出相同结果。
+5. 只从导出方法反向可达的节点发射 private static readonly KxSlot<T>，每个注册与包装层唯一，用 static 工厂和 `resolver.Get(...)` 直连，无运行时 Type 查找、反射构造或全局容器。依赖优先初始化，工厂函数内才访问其他槽。未用根不应根化未用实现。槽放在生成的嵌套 private static class `__KxSlots`，与用户 partial 静态字段初始化顺序隔离。占名报 KXDI006。按依赖优先序编号 S0、S1…，同级以原 id 和装饰层从内向外排序。允许在导出方法内访问嵌套槽，禁止在用户静态初始化器中触发业务解析。手装、生成和组合装配对同一 Core 用例给出相同结果。
 
 | 错误 | 位置和触发条件 |
 | --- | --- |

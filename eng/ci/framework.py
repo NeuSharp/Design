@@ -22,7 +22,7 @@ def table(name, columns):
         reader = csv.DictReader(file, delimiter="\t")
         require(reader.fieldnames == columns.split(), name + " header")
         rows = list(reader)
-    require(all(None not in row and all(row.values()) for row in rows), name + " shape")
+    require(all(None not in row and all(v and v == v.strip() for v in row.values()) for row in rows), name + " shape")
     return rows
 
 
@@ -53,6 +53,16 @@ def catalog(packages, gates):
     for name, row in by_name.items():
         if name.lower() in MODULES:
             require(row["module"] == name.lower(), "Wrong primary owner " + name)
+    # The portable contracts can gain a reverse edge without forming a cycle.
+    # Keep the optional DTO codec and the legacy data slice independent.
+    require(all("Serialization" not in edges for edges in refs.values()), "Codec must be opt-in")
+    require(not refs["Sqlite"] and not refs["Cloudflare.Abstractions"], "SQL baseline dependency")
+    require(refs["Testing"] == {"Core"}, "Test fixture leakage")
+    require(all(by_name[target]["module"] == "sqlite"
+                for name in by_name if by_name[name]["module"] == "sqlite"
+                for target in refs[name]), "SQL slice must not import upper modules")
+    require(all(by_name[name]["module"] == "sqlite" or "Sqlite" not in edges
+                or name == "Reliability.Sqlite" for name, edges in refs.items()), "SQL adapter leakage")
     tuple(TopologicalSorter(refs).static_order())
     require(distinct([g["owner"] for g in gates], "gate owners") == MODULES, "Gate coverage")
     require(distinct([g["id"] for g in gates], "gate IDs") ==
@@ -95,6 +105,12 @@ def flows(gates):
         require(len({row[k] for k in ("fixture", "cut", "assertion", "recovery")}) == 4,
                 "Incomplete scenario " + row["id"])
     require(covered == {g["id"] for g in gates}, "Unknown or unreachable gate")
+    by_flow = {row["id"]: set(row["gates"].split(",")) for row in rows}
+    require({"F02", "F09", "F10", "F17"} <= by_flow["E02"], "Missing rollback prerequisite")
+    require({"F11", "F19", "F23", "F24"} <= by_flow["E05"], "Missing recovery prerequisite")
+    require(by_flow["E09"] == {"F27"} and all("F27" not in group for key, group in by_flow.items()
+                                            if key != "E09"), "Document work is independent")
+
     return rows
 
 

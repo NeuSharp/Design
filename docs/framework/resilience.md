@@ -59,6 +59,14 @@ Closed 保留最近 Window 个完成样本，成功记 0，暂时故障、超时
 
 Snapshot 只供当前实例观察。禁止序列化许可、等待者、取消源、单调时间、重试委托或熔断环形缓冲。实例重造时 Closed，Generation=0、样本与并发计数均零。应用配置只绑定 Options 的具名整数，同名重复或未知字段拒绝，缺项按签名默认值。没有 Resilience 私有网络帧。跨实例重试由 Execution 保存绝对到期时刻与已消耗次数，由 Reliability 保留原始意图与可重放证据。旧版无法解释的重放类别统一停发，不映射为 ReadOnly。适配器必须把真正的提交状态显式转换为 Observation，禁止按其他模块枚举序号强转。例如 Messaging 的 Accepted=2 只证明入队，应用回执仍可能是 Unknown。
 
+## 装配证明与失败裁决
+
+运行库声明 `[assembly: AssemblyMetadata("Kx.Generation", "1")]`。四参构造器默认禁用 ProviderKey。增加五参重载，末参为 `IReplayEvidence evidence`，唯一方法 `long? ValidUntilUnixMs(string key,KxContext context)`。它由固定上游绑定提供，同步查询已经核实的原始授权和去重范围，返回该租户、目标及原操作键的排他截止。无证明返回 null，禁止临时生成或续期。StableKey 只允许 ProviderKey 使用，1..128 个 ASCII 字符 `[A-Za-z0-9_.~-]`。前置验证要求有效截止严格大于 now+总剩余毫秒，失败报 `resilience.replay_unavailable` 且不入队。每次发送前按原始截止与现证明取较早值，并以单调时间限制初始剩余窗口。排队后首发条件不再满足返回同码 NotSubmitted。已有尝试则交回最后的累积证据。适配器须按原键发送完全相同请求，无法固定请求或保证期限内接纳时选择 Never。
+
+- 计次从 1 开始。未知枚举、无 Error 却未 Confirmed、失败带非默认 Value、成功带 RetryAfterMs 均报 `resilience.invalid_result`，不启动下一次。非法 jitter 值报 `resilience.invalid_jitter`。重试时任何一次 Unknown 持续有效，此后某一次 NotSubmitted 不能抵消它。仅同一操作已 Confirmed 才清除不确定性，否则返回最后错误与 Unknown，异常退出由持久调用方保留未决记录。
+- 入队到期取 QueueWaitMs 与总剩余较小者，等时先父取消、再总限、再队列限、最后发槽。总限在首发前耗尽返回 timeout 和 NotSubmitted，重试等待中耗尽则交回已累积结果。busy、queue_timeout、open 和 timeout 的 Error.Retryable=true，重试资格仍须另判。其余配置或协议错误抛 KxException，不采样。回调 OCE 只有父取消或子计时器实际到期才归因，否则保留原异常。
+- 每次逻辑调用只以最终结果计样。迟到 Confirmed 仍返回原值，但本次记超时失败。及时成功记成功，Retryable 故障或未分类异常记失败，及时非 Retryable 业务拒绝不采样。Open 拒绝在队列和并发额度判定前短路，不入等待队列。半开无样本时探针位释放，代数不变，下一调用仍可成为唯一探针。
+
 ## 研究对照
 
 2026-12-23 读取 Polly 稳定 [8.9.1](https://github.com/App-vNext/Polly/tree/8c62032728ca06347daea183d1b45792cbf47216) 及 main，[RetryResilienceStrategy.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/src/Polly.Core/Retry/RetryResilienceStrategy.cs)、[RetryResilienceStrategyTests.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/test/Polly.Core.Tests/Retry/RetryResilienceStrategyTests.cs) 和 [TimeoutResilienceStrategyTests.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/test/Polly.Core.Tests/Timeout/TimeoutResilienceStrategyTests.cs) 抽查同版。`ExecuteAsync_CanceledDuringDelay_EnsureNotExecutedAgain`、`Execute_CallerCancellation_EnsureExceptionCarriesCallerToken` 对应 RS03/04。[RetryHelperTests.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/test/Polly.Core.Tests/Retry/RetryHelperTests.cs) 的溢出与最大延迟对照 RS02。这里使用有界全抖动，未复刻 Polly 的具体随机分布。

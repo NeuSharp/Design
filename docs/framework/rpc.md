@@ -17,6 +17,7 @@ public sealed class RpcServiceAttribute : Attribute
 public sealed class RpcOperationAttribute : Attribute
 {
     public RpcOperationAttribute(string name, string verb);
+    public string? ResourceMember { get; init; }
 }
 public sealed class RpcGenerateAttribute : Attribute
 {
@@ -76,7 +77,7 @@ public interface ICatalog
 | Kx.Rpc.SignalR.IRpcHubChannel | `Task<string?> InvokeAsync(string target, string argumentsJson, KxContext context)` 和 `IAsyncEnumerable<string> StreamAsync(string target, string argumentsJson, KxContext context)` |
 
 * GET 仅允许 Unary，request 必须是非空、扁平、不可空标量属性 DTO，无请求体。字段按线名 ordinal，键值均以 UTF-8 对 RFC3986 非 unreserved 字节做大写百分号编码。bool 为 true/false，double 为 invariant round-trip，string 保持原值。拒绝额外字段、重复键、缺失键与非法标量，禁止隐含 query/body 合并。POST 使用单一 JSON 对象，Content-Type application/json，禁止携带查询参数。无自动重试。响应为 Unary 200 JSON、Void 204、Stream 200 text/event-stream，Stream 只用 POST 加 fetch reader，浏览器原生 EventSource 仅用于普通 HTTP GET 流。SSE 映射见 [HTTP](http.md)。此版 RPC 恢复位置由请求 DTO 显式提供，不另接受 Last-Event-ID，避免双重位置。
-* Hub 调用使用标准 Invocation 或 StreamInvocation，arguments 为仅含一个 DTO 的数组，context 不计入参数。Completion 缺 result 表示 Void，有结果必须符合声明。流式走 StreamItem，item 形如 `{"sequence":"1","kind":"item","value":{},"cursor":null}`，Cursor 为 null 时也保留键。对应 SSE 的 sequence、event、value、id。跨两种映射共用 Streaming.Guard，同一侧仅包一次。Kx.SignalR 的独立上传流和反向调用不伪装成 HTTP 操作。
+* Hub 调用使用标准 Invocation 或 StreamInvocation，arguments 为仅含一个 DTO 的数组，context 不计入参数。Completion 缺 result 表示 Void，有结果必须符合声明。流式走 StreamItem，item 形如 `{"sequence":"1","kind":"item","value":{},"cursor":null}`，Cursor 为 null 时也保留键。对应 SSE 的 sequence、event、value、id。跨两种映射共用 StreamPump.Guard，同一侧仅包一次。Kx.SignalR 的独立上传流和反向调用不伪装成 HTTP 操作。
 * 客户端先验证 HTTP 状态与媒体类型。错误响应读取有界 problem code，白名单之外按 `rpc.remote` 处理；缺方法 HTTP 404 http.not_found/Hub signalr.unknown 统一为 `rpc.unknown`。绑定错误 HTTP 400（code=rpc.payload）或 Hub error=rpc.payload；验证失败 HTTP 400 或 Hub error=validation.invalid。授权与可用性遵循 [Security](security.md)。服务端响应已提交的中断归 `rpc.interrupted`，不得误报普通成功。HTTP 正文由客户端 finally 释放，流体所有权转给 SseReader；提前停止必须取消底层请求或 Hub 订阅。取消与截止沿用 Core，未知结果禁止自动重试。
 * 生成的静态 `<Interface>Contract` 除 `IReadOnlyList<RpcMethod> Methods` 还提供 `string OpenApiJson()` 和 `string TypeScript()`，只在消费程序集显式请求 HTTP 绑定时发射后两项。OpenAPI 3.1.0 固定 operationId、参数、body、媒体类型、上述响应与 JSON Schema，Int64/decimal 使用 string，流使用 text/event-stream 并提供事件值 schema 扩展 x-kx-event。TS 生成 DTO 类型与 fetch 方法签名，Hub 客户端使用官方 SDK。生成器只添加 C# 源，文档消费程序调用这两个方法导出 UTF-8 LF 文件，不在编译期间写任意文件。
 * 更名、改类型、增加必需字段、改变权限与动词、修改返回形状均需提升 major。新旧客户端在迁移期分别引用旧路径与旧 Hub target，双方都通过后才停旧入口。不修改 Core 来承载协议细节。
@@ -104,3 +105,15 @@ Spring Framework [稳定 7.1.1](https://github.com/spring-projects/spring-framew
 | WatchAsync | POST body 为 `{"Cursor":null}`，Accept 为 text/event-stream，Hub 使用 type=4。每项的 sequence 均为字符串，value 使用上行 Change 对象 | HTTP 200 JSON 数组、Hub type=1 调流、普通 result 代替流终态均失败。取消后不得推进持久位置 |
 
 HTTP 普通成功正文上限 1048576 UTF-8 字节，problem 上限 16384，SSE 帧上限 65536。Hub 以整条记录除 RS 后的 32768 为限，包含 target、ID 和 arguments。若载荷在 HTTP 合法而超出 Hub 限额，Hub 明确拒绝，禁止隐式拆分为多次调用或切换传输。客户端本地编码、对端成功帧类型错误、语法正确但 DTO 值不合要求统一为 `rpc.payload`。HTTP 响应错误且 problem 缺省、格式异常、超限、status 不符或 code 未知时为 `rpc.remote`，不可传播任意服务端文字。未知操作仅对 HTTP 404 携带 http.not_found 或已识别的 Hub 错误映射 `rpc.unknown`。不得把业务自行返回的 404 误认为缺方法。
+
+## 组合根接线与真实客户端
+
+**资源和校验。** 示例为 `[RpcOperation("find","GET", ResourceMember="Id")]`。值是顶层**线名**，只允许不可空类型 string、int、long，数值转规范十进制文本。无绑定返回 null。生成的两种 server 分别提供 `public static Task<string?> ResourceAsync(string operation,HttpCall call,KxContext context)` 和 `public static string? Resource(string operation,HubCall call)`，组合根据此注册 [Security](security.md) 选择表。读取器先核对固定路径和方法或 target 与 operation 一致，再从规范查询、一次 JSON 视图或唯一 Hub 实参中抽取。错误形状或重复 ID 为 rpc.payload。只做语法与资源抽取，授权后才构造 DTO，实际执行从相同不可变输入解析，ID 必须与选择器一致。不可空性、字段名或类型不符报 KXRPC006；启动时策略要求资源与选择器存在性不一致拒绝装配。
+
+`Kx.Rpc` 增加 `public sealed record RpcValidationIssue(string Path,string Code)` 和 `public sealed class RpcValidationException : Exception`，构造 `RpcValidationException(IReadOnlyList<RpcValidationIssue> errors,bool truncated)`，同名首字母大写只读属性，按 [Validation](validation.md) 复核路径与规则码并复制 1..32 项，truncated 为真要求 32 项，非法输入抛 ArgumentException。validate 回调投影后抛此异常，HTTP server 按原序映射为 HttpValidationException，Hub server 仅将 validation.invalid 交给 Completion。无共享状态，其他故障不得伪装成字段错误。
+
+**HTTP。** 生成客户端以 channel.Clock 复查停止。普通响应取得后在 finally 关闭 Body。流式请求在 Guard 首次 Move 内才 Send，状态或媒体错误由接收方释放，成功后由外层迭代器保留所有权直至 SseReader 开始读取，交接后由 reader 释放。以一次性关闭门处理读前取消与释放竞争。[Blazor WebAssembly](https://learn.microsoft.com/en-us/aspnet/core/blazor/call-web-api?view=aspnetcore-11.0) 应用保留浏览器响应流，使用 `HttpClient.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,token)` 和异步 ReadAsStreamAsync，Body 释放时关闭流及 response。JS 使用 fetch、AbortController、response.body.getReader()，取消时 abort 并在 finally 释放 reader 锁。都由组件在交互阶段发起订阅，组件卸载取消并等待读取退出，预渲染阶段不打开第二份订阅。禁止对无限流先调用 text、json 或整流缓冲。
+
+**Hub。** 官方 SDK 的依赖留在应用端。先把 argumentsJson 解析为长度 1 的数组。Blazor 取唯一 JsonElement.Clone() 放入 `object?[] args`，调用 [InvokeCoreAsync](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/csharp/Client.Core/src/HubConnection.cs#L486-L490) 并传 typeof(JsonElement) 和调用 token。无结果的 null 引用传回 channel 的 null，实际 JsonElement 用 GetRawText，显式 null 得字符串 "null"。流改用 [StreamAsyncCore<JsonElement>](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/csharp/Client.Core/src/HubConnection.cs#L958-L984)，逐项转文本，提前退出取消 token 并释放枚举器。[JS invoke](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/ts/signalr/src/HubConnection.ts#L489-L506) 用 `connection.invoke(target,dto)`，undefined 表示缺失，null 仍是值。用 `connection.stream(target,dto).subscribe(observer)` 订阅并保存 disposable，离开时 dispose。所有 SDK 仅负责标准传输，数值字符串不可转 JS Number。SDK 可能先解析、合并重复键或缓存待消费项，原始帧的重名检测和峰值缓存须另用协议夹具和真实客户端分别测量，不能把 Kx 队列上限归给 SDK。
+
+**失败。** HTTP 仅放行 status/code 配对 400 的 rpc.payload、validation.invalid、streaming.cursor、streaming.unsupported，401 的 security.unauthenticated，403 的 security.forbidden，410 的 streaming.expired，503 的 security.unavailable、validation.unavailable、core.deadline_exceeded，以及前述未知操作特例。Hub 仅精确匹配对应码与 signalr.unknown，不截取异常字符串的片段。未知远端错误归 rpc.remote，传输丢失且缺少终态归 rpc.interrupted，本地停止按 Core 优先裁定。

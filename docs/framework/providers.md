@@ -9,7 +9,7 @@ namespace Kx.Providers;
 
 [Flags] public enum StoreFeatures {
     None = 0, Range = 1, ConditionalRead = 2, ConditionalWrite = 4,
-    Paging = 8, StrongReadAfterWrite = 16, AbortBeforeCommit = 32
+    Paging = 8, StrongReadAfterWrite = 16, AbortBeforeCommit = 32, CreateOnly = 64
 }
 public sealed record ObjectInfo(string Key, string ETag, long Size);
 public sealed record ObjectPage(IReadOnlyList<ObjectInfo> Items, string? Cursor);
@@ -30,6 +30,9 @@ public interface IObjectStore {
     Task<WriteStatus> DeleteAsync(string key, KxContext context);
     Task<ObjectPage> ListAsync(string prefix, int limit, string? cursor, KxContext context);
 }
+public interface ICreateOnlyObjectStore : IObjectStore {
+    Task<ObjectWrite> CreateAsync(string key, long length, IObjectBody source, KxContext context);
+}
 public interface IProviderMap<T> where T : class {
     T Require(string name, KxContext context);
 }
@@ -37,7 +40,7 @@ public interface IProviderMap<T> where T : class {
 
 `ProviderMap<T>(IReadOnlyDictionary<(string TenantId,string Name),T> entries, IClock clock)` 按键复制快照，大小写敏感，空名称和重复逻辑键拒绝。仅注册闭合泛型，构造时注入已验证的请求级绑定，借用实例。Require 先检查 deadline、取消和 SubjectId、TenantId，使用已验证 TenantId 和精确别名查表。无租户报 `providers.identity`，未登记报 `providers.unbound`，无默认租户、空别名、跨资源重试或枚举 secret。存储实例同时绑定单一 tenant，所有操作都要复核。跨租户共享 bucket 时编排层对每个租户提供唯一、非空且末尾为斜杠的固定前缀，禁止前缀相互包含。
 
-`Kx.Providers.Cloudflare.R2Store(ICfR2 binding, string tenantId, string prefix, IClock clock)` 校验前缀与调用上下文。对象 key 按 UTF-8 原样拼接，禁空、前导斜线、反斜线、控制字符、空路径段和单独的 . 或 .. 段，含前缀最多 1024 字节，不隐式解码。列表查询允许空前缀和单个末尾斜线。返回项必须全部属于请求前缀，只移除固定租户前缀，任一违规即整页失败。ETag 是无引号的供方不透明值，不推断内容摘要。offset 和 length 同时缺省或同时存在，offset≥0、length>0、相加不溢出，长度和偏移不超过 JS 安全整数及已核实宿主上限。超出文件末尾的起点报 `providers.range`，尾部可缩短。禁止自动改用全量下载。
+`Kx.Providers.Cloudflare.R2Store(ICfR2 binding, string tenantId, string prefix, IClock clock)` 校验前缀与调用上下文。对象 key 按 UTF-8 原样拼接，禁空、前导斜线、反斜线、控制字符、空路径段和单独的 . 或 .. 段，含前缀最多 1024 字节，不隐式解码。列表查询允许空前缀和单个末尾斜线。返回项必须全部属于请求前缀，只移除固定租户前缀，任一违规即整页失败。ETag 是无引号的供方不透明值，不推断内容摘要。offset 和 length 同时缺省或同时存在，offset≥0、length>0、相加不溢出，长度和偏移不超过 JS 安全整数及已核实宿主上限。起点大于或等于全长报 `providers.range`，尾部可缩短。禁止自动改用全量下载。
 
 ## 云端边界
 
@@ -63,12 +66,25 @@ public interface ICfR2 {
     Task<CfPage> ListAsync(string prefix, int limit, string? cursor,
         CancellationToken cancellation);
 }
+public interface ICfR2Create : ICfR2 {
+    Task<ICfUpload> BeginCreateAsync(string key, long length, CancellationToken cancellation);
+}
 ```
 
 1. Supports 的键依次为 `range`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`，按位映射。缺少所需能力直接报 `providers.unsupported`，禁止以先 HEAD 再 PUT 模拟 CAS。云端 GET 返回 null 表示缺失，返回 metadata 但无 body 表示条件失败，非空 body 即使零字节也是命中。只有 Found 包含由消费者释放的 body，异步读取不可并发。元数据 Size 为对象全长，范围读取按实际 EOF 结算。
-2. PUT 使用固定长度的宿主写流，最多一个在途 64 KiB 缓冲，长度 0 也必须读出 EOF。调用方拥有 source，桥只释放 upload。Begin 后循环检查停止条件，读取一片、验证累计长度、等待对应 WriteAsync，再读取下一片。实际长度不匹配报 `providers.length`。EOF 后确认未停止才允许 Complete。AbortBeforeCommit 要求成功 Complete 之前宿主不得暴露新结果。若实现不能保证，关闭该位并拒绝这类上传。按声明长度保留最后一片到 Complete，空对象只在 Complete 时提交。严禁先发全部字节再试图撤销可见对象。
-3. Open → Completing → Committed / PreconditionFailed / Unknown。Open 期间失败、取消或 Dispose 只发一次 Abort，等待其结算并释放。Abort 失败须保留原始错误与辅助观察；无法证明未提交时返回 Unknown。Complete 返回 null 只在附条件且确认失败时表示 PreconditionFailed，成功含 metadata；已发送后失联、错误响应无法解析或提交确认丢失均为 Unknown。未知写入不重放，留给调用者用独立证据核对。Delete 未附条件，已确认缺失也算完成，超时后保持 Unknown。绝不补发删除来“回滚”。
+2. PUT 使用固定长度的宿主写流，最多一个在途 64 KiB 缓冲，长度 0 也必须读出 EOF。调用方拥有 source，桥只释放 upload。Begin 后循环检查停止条件，读取一片、验证累计长度、等待对应 WriteAsync，再读取下一片。实际长度不匹配报 `providers.length`。EOF 后确认未停止才允许 Complete。AbortBeforeCommit 要求发出 Complete 之前宿主不得暴露新结果。若实现不能保证，关闭该位并拒绝这类上传。按声明长度保留最后一片到 Complete，空对象只在 Complete 时提交。严禁先发全部字节再试图撤销可见对象。
+3. 正常提交为 Open → Completing → Committed / PreconditionFailed / Unknown。提前拒绝走 Open → PreconditionFailed，缺少确证走 Open → Unknown。Open 期间失败、取消或 Dispose 只发一次 Abort，等待其结算并释放。Abort 失败须保留原始错误与辅助观察；无法证明未提交时返回 Unknown。Complete 返回 null 只在附条件且确认失败时表示 PreconditionFailed，成功含 metadata；已发送后失联、错误响应无法解析或提交确认丢失均为 Unknown。未知写入不重放，留给调用者用独立证据核对。Delete 未附条件，已确认缺失也算完成，超时后保持 Unknown。绝不补发删除来“回滚”。
 4. List 的 limit 为 1..1000，按单页拉取。Truncated 必须有非空新 cursor，结束时 Cursor=null，不以返回条数判断终止。单页相同 token 报 `providers.cursor`。公开静态 `ObjectListings.Pages(IObjectStore store, string prefix, int limit, KxContext context)` 返回 `IAsyncEnumerable<ObjectPage>`，从空 token 开始，保存本次序列的已见 token，拒绝环和超过 1024 页的继续读取，退出时释放集合。游标仅由原调用在同租户、资源和查询范围内复用。跨页不提供并发写入时的快照保证。
+
+**上传泵提前终止。** 仅在条件替换或仅创建的 BeginAsync、BeginCreateAsync、WriteAsync 收到 `CfPortException` 且 Code 为 `cloudflare.precondition_failed`、Observation 为 `Submission.NotSubmitted` 时映射为 `new ObjectWrite(WriteStatus.PreconditionFailed, null)`。Begin 未返回句柄时泵不清理未取得的对象。Write 失败立即停止读取，调用 AbortAsync 和 DisposeAsync 各一次。即使桥已关闭 writer，Abort 也只回收剩余资源。清理故障作为辅助观察，不改已确认的拒绝。两条路径均不得调用 CompleteAsync。收到 `Submission.SubmittedUnknown`、异常码与观察不符或无条件请求收到条件拒绝时返回 Unknown、Info=null，执行同等清理，不重发。
+
+## 流式写与不可变引用
+
+* R2Store 实现 ICreateOnlyObjectStore。构造时仅从已验证的绑定快照读取 Supports，未知名返回 false。`create_only` 需 ICfR2Create、相应资格和 abort_before_commit 同时成立。现有 Put 的 ifMatch=null 仍为无条件写，不复用特殊 ETag 作创建标记。Create 在同一次 R2 put 的 [onlyIf](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/) 传入 Headers 的 `If-None-Match: *`，须实测空键、已有键、竞争三条路径才启用。现存键返回 PreconditionFailed，无写入。缺接口或能力在读 source 前报 providers.unsupported，不可 HEAD 后盲写。普通条件替换用 etagMatches 原值。成功的 ObjectWrite.Info 必填并验证键和全长，其余状态为 null。Missing 的 ObjectRead 两项为 null，条件失败只给经过验证的 Info。无条件 Get 返回无 body 的元数据为 providers.malformed。
+* 正长度写使用 [FixedLengthStream](https://developers.cloudflare.com/workers/runtime-apis/streams/transformstream/)，宿主 put 消费 readable，writer 逐片写入 writable。第一片非尾片才启动宿主 put，不能先等待 put 完成再写入。终片和仅一片的输入推迟到 Complete，零长度用空字节数组。Complete 先置 Completing，再写尾片、关闭 writer、等 put 结算。Abort 在 Open 中丢弃尾片，若已启动则中止 writer 并等 put 终态。并发关闭造成 writer 失败时也检查同一 put 的确定条件拒绝，禁止把它当作成功或再发一次。无法验证终片保留、提前拒绝和中止结算的桥只开放读。这里保证发出 Complete 之前不暴露写入，调用之后即使未收到回复也可能已提交。
+* [Harness](harness.md) 的 ISnapshotObjects 由应用组合根实现。固定按已验证的租户和主体隔离前缀，静态授予创建和读取，禁用覆盖和删除。仅对 CreateOnly 和 StrongReadAfterWrite 均可用的绑定接通此实现。提交引用前以独立 Get 校验长度及全部字节。结果未知或回读不符时不提交引用，交给原操作键核对。重启后的新绑定重新检查身份与能力，不保存对象句柄、ETag 或分页 token 充当授权。此适配不产生 Providers 与 Harness 间的依赖。
+
+R2 快照 ID 为 `s_` 后接 SHA-256 的 64 位小写十六进制。依次对已验证的 tenantId、subjectId、runId、operationId、role 的严格 UTF-8 字节以及原始 data 共六段计算，每段均前置四字节无符号小端长度。仅使用经过目标验证的标准摘要实现，缺能力则不开放该组合。按 ID 创建时若键已存在，独立回读完全相同的字节才允许返回同一 ID，异文拒绝且不覆盖。未提交的并发候选正文不同则自然获得不同 ID，只有通过任务提交检查的 ID 才能发布。读取时仍在已授权前缀内按已提交引用查询。
 
 ## 提供者选择、编码及资源上界
 

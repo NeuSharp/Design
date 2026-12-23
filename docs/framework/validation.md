@@ -24,7 +24,7 @@ public interface IViolationText {
 ```
 
 - `ValidationResult` 复制输入为只读视图，Errors 不允许 null、空项、非法路径或代码、长度超过 32，truncated=true 要求长度等于 32。违约抛 ArgumentException。`IsValid` 当且仅当 Errors 为空。所有有效结果可共享同一不可变实例，外部不能修改已有错误。
-- 路径遵循 [RFC 6901 §3–5](https://datatracker.ietf.org/doc/html/rfc6901#section-3) 的 JSON 字符串形式。根为 `""`，成员名中先将 `~` 转 `~0` 再将 `/` 转 `~1`，数组使用十进制索引，路径总长上限 2048 UTF-16 单元。禁止把未受信任的字典键、输入值、参数内容拼成路径。错误码限定 `[a-z][a-z0-9_]{0,47}`，如 `required`。本地化由展示层通过 IViolationText 查 `(locale,code)`，缺失原样显示 Code。持久化与跨传输比较仅用 Path、Code、顺序和 Truncated。
+- 路径遵循 [RFC 6901 §3–5](https://datatracker.ietf.org/doc/html/rfc6901#section-3) 的 JSON 字符串形式。根为 `""`，成员名中先将 `~` 转 `~0` 再将 `/` 转 `~1`，数组使用十进制索引，路径总长上限 2048 UTF-16 单元。禁止把未受信任的字典键、输入值、参数内容拼成路径。结果构造时，非空 Path 必须以 / 开始，仅允许 ~0 与 ~1 转义，禁止孤立代理项和控制字符。构造器不猜测某个数值段对应数组还是对象属性，规范数组索引由生成器保证。错误码限定 `[a-z][a-z0-9_]{0,47}`，如 `required`。本地化由展示层通过 IViolationText 查 `(locale,code)`，缺失原样显示 Code。持久化与跨传输比较仅用 Path、Code、顺序和 Truncated。
 - `ValidationChain<T>(IValidator<T> local, IReadOnlyList<IAsyncValidator<T>> checks, IClock clock) : IAsyncValidator<T>` 是公开 sealed 类。依次执行 local 和外部 checks，首个无效结果即返回，不同时占用多个宿主 I/O。外部检查不得产生副作用，不跨请求缓存成功。每次调用前后检查 `context.ThrowIfStopped(clock)`。取消、截止时间原样传播。外部检查异常转 `KxException(KxError("validation.unavailable", "Validation unavailable", true))`，不作为错误输入。业务入口不得在数据读取、授权或校验不可用时放行。
 
 ## 生成与手写一致性
@@ -47,9 +47,16 @@ public interface IViolationText {
 4. 编译时预排序并发射直接属性访问和循环，不复制整个对象图。成功路径共享空结果，路径以有界段栈延迟物化，避免每个成功字段分配字符串。预算内时间上界与节点及实际字符串长度之和成正比，存储与深度及错误数成正比。原生 AOT、NetWasm、.NET 12 WASI 分别运行同一 UTF-16、长整型和终止测试。构建期元数据不能进入运行时闭包。
 5. 外层收到无效结果时使用 `validation.invalid`，保留只读结果供调用端提取。HTTP 返回 400。SignalR 与 RPC 遵循其协议允许的 Completion/错误封装，不能把原始异常、DTO 或本地化字符串塞入消息。跨入口等价性比较编码前的结构化结果。流式输入逐项校验，在首个无效项时终止，已提交的前项仍算已提交。
 
+## 消费者装配和确定性顺序
+
+1. 组合根为每个 (Operation, DTO) 恰好注册一条 ValidationChain，未要求验证的入口在清单中显式登记跳过。构造时复制 checks，拒绝 null、重复实例或超过 16 项。链不拥有注入的检查器，含 I/O 的检查器只在当前调用的 scope 内使用，最后一个检查及其异步清理都结束后才释放 scope。独立同步场景直接使用生成的 IValidator。按清单整体替换新规则，单次调用及其流固定一份规则和同一字段表，无后台更新。回放只对照错误，不能从先前成功推导本次有效。
+2. 图中访问声明了任一校验规则的公共实例属性，单独的 FieldName 不触发验证。对象根计一个节点，ValidateCall 的全部参数共用一个合成根。成员与参数同样按最终线名排序。先检查停止、深度和剩余节点，若已超预算则直接报告该路径，**不取值**。随后只取一次 getter，列表的 Count 只读一次，索引只访问一次。深度上限的节点仍可检查自身，超深的子节点只报 limit；总量耗尽立即终止整图。每次外部 getter 返回后复查停止。手写索引器或 Count 异常、负 Count 归 validation.fault。校验期间禁止原地改变输入，运行时有不受信任可变容器时先由传输入口构造私有 DTO。
+3. null 的判断优先于 Length。标记 Required 的 null 字段或 Each 的 null 元素报 required，只有 NotBlank 的普通 null 字段报 blank，其他 null 一律跳过，包含缺 Required 的非空注解字段。非空先判断容器/字符串硬上限，字符串单次扫描同时检查代理对、标量数与空白集合；非法编码优先于其他字符串规则。再按 Required、NotBlank、Length、IntRange、Nested 或 Each 顺序应用，容器失败不读元素。Required 不要求数组非空，非空集合须另用 Length(1,...)。Length 下限须非负，范围均要求 min≤max；Each 与 Nested 互斥。Each 自身遍历元素，Required 只作用于容器，null 元素独立判 required。Each 的 NotBlank 不会使 null 容器失败。只有 Each 才枚举列表。错误上限 32 时继续判定是否确有第 33 个错误，恰好 32 不能提前设 Truncated。
+4. 外部检查按构造参数顺序运行，每次异常或返回 null 时先复查原上下文停止条件。真正的取消/截止照原样传播，其余本地故障为 `validation.fault`，外部故障为 `validation.unavailable`。两类都不产生 Violation，不转成客户端参数错误。外层本地故障只暴露 HTTP 500 http.internal，外部不可用为 503。`IViolationText` 由消费界面注入，按显式 locale 与 Code 的 Ordinal 键查询，禁止回退到线程区域或用请求文本当格式模板。找不到本地化时显示 Code。
+
 ## 线名、错误投影和例子
 
-只把经验证器产生的公开错误映射到线路。`ValidationResult`、异常、对象原值、DisplayName、语言环境和内部属性名均不直接序列化。应用作用域在验证失败时保存该次调用的只读结果，再抛 `KxException(new KxError("validation.invalid","Validation failed"))`。HTTP 输出适配器仅为匹配本调用的 validation.invalid 追加 `errors`，按原顺序投影为 `{"code":Code,"path":Path}` 数组，不额外传播 Truncated。SignalR 仅暴露允许的 Completion 错误码。清理在当前尝试的 finally 中完成，不能按 TraceId 在进程表中查找，共用追踪 ID 的并发调用也必须独立。
+只把经验证器产生的公开错误映射到线路。`ValidationResult`、异常、对象原值、DisplayName、语言环境和内部属性名均不直接序列化。独立业务入口可使用 `KxException(new KxError("validation.invalid","Validation failed"))` 返回固定码。需要错误明细时由本次调用的同步投影复制 Path、Code 和 Truncated。RPC 的 validate 委托抛 `Kx.Rpc.RpcValidationException(IReadOnlyList<RpcValidationIssue> errors, bool truncated)`，RPC 的 HTTP 分支转成 `Kx.Http.HttpValidationException(IReadOnlyList<HttpValidationIssue> errors, bool truncated)`，普通 HTTP 入口直接抛后者。两种 Issue 构造参数均为 `(string Path, string Code)`，异常中的问题数须为 1..32，按 ValidationResult 同样检查路径、码与截断标志。转换代码归组合根或传输层，不给 Validation 新增传输包引用。HTTP 输出适配器仅为本次结构化异常追加 `errors`，按原顺序投影为 `{"code":Code,"path":Path}` 数组，不额外传播 Truncated。遵照 [HTTP](http.md) 的 16384 字节 problem 总上限，超限从末尾去除整项，保留最长可容纳的前缀，仅记录输出截断，不能改写原始验证结果。SignalR 仅暴露允许的 Completion 错误码。清理在当前尝试的 finally 中完成，不能按 TraceId 在进程表中查找，共用追踪 ID 的并发调用也必须独立。
 
 示例使用共享 RPC DTO 属性声明，属性特性放在显式的 property 目标上。验证器名称和方法从用户源码生成。
 
@@ -68,7 +75,7 @@ public sealed record Payload(
 {"code":"validation.invalid","errors":[{"code":"range","path":"/a~1b~0c/2"},{"code":"blank","path":"/z"}],"status":400,"title":"Bad Request","traceId":"11111111111111111111111111111111","type":"about:blank"}
 ```
 
-以上 HTTP 样本按字段值和错误数组顺序比对，不约束对象成员顺序。对应调用 ID 为 7 的 Hub 错误为 `{"type":3,"invocationId":"7","error":"validation.invalid"}` 后随一个 0x1e。无 invocationId 的通知不回帧。内部观测仅记录错误数量和 Truncated。若独立应用需要编码可重放的测试结果，另建 `ValidationSample(ViolationSample[] errors, bool truncated)` 和 `ViolationSample(string code,string path)` 两个 sealed record DTO，通过应用注册的 IJsonCodec 编解码。反序列化后重新执行 ValidationResult 构造检查，不信任外部提供的有效性结论。
+以上 HTTP 样本按字段值和错误数组顺序比对，不约束对象成员顺序。对应调用 ID 为 7 的 Hub 错误为 `{"type":3,"invocationId":"7","error":"validation.invalid"}` 后随一个 0x1e。无 invocationId 的通知不回帧。内部观测仅记录错误数量和 Truncated。若独立应用需要编码可重放的测试结果，将根声明为 `[KxJson("kx.validation.sample", 1)] public sealed partial record class ValidationSample(ViolationSample[] errors, bool truncated);`，子记录为 `public sealed record ViolationSample(string code,string path);`，使用应用注册的 IJsonCodec。版本由测试清单指定，改动线名、码或截断语义需提升版本并分开回放，未知版本不读取。反序列化后重新执行 ValidationResult 构造检查，不信任外部提供的有效性结论。
 
 ## 研究依据 · 2026-12-23
 

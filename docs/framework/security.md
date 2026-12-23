@@ -32,9 +32,27 @@ public interface ISecurityGate {
 - `CredentialRef` 使用对象引用相等，ToString 恒为 `[redacted]`，不携带原文或身份字段。每次入口由调用方的请求级 verifier 生成新对象，**仅在该 verifier 持有的当前调用映射中**与宿主提供的凭据或受控会话关联。用完在 finally 删除关联并释放宿主资源。新建空引用、跨请求引用及反序列化对象均无法命中。禁止序列化引用、完整 AccessRequest 或 VerifiedIdentity。不得把映射、身份、I/O 句柄、令牌装入 singleton、缓存键、DO 附件或任务状态。
 - 身份生成必须满足 Core 的 SubjectId/TenantId 约束。主体在部署的信任域内唯一，多个发行方的同名主体由 verifier 按受信发行方分区后映射到不同内部 ID。验证结果必须来自当前时刻有效的主体、租户绑定和会话。外部租户、资源或角色字符串都是请求参数，不能作为授权证据。
 
+## 凭据归属与标准入口
+
+提供一个无令牌字段的通用宿主适配器，省去每个调用方维护全局凭据映射的需要。构造参数由应用组合根从本次可信入口创建，委托只闭包当前入口的受控会话。verify 通过已验证的宿主或库核验该会话，release 释放本次租约。二者禁止写入业务数据。
+
+```csharp
+public sealed class CredentialBinding : IIdentityVerifier, IAsyncDisposable {
+    public CredentialBinding(Func<KxContext, Task<VerifiedIdentity?>> verify,
+        Func<ValueTask> release);
+    public CredentialRef Reference { get; }
+    public Task<VerifiedIdentity?> VerifyAsync(CredentialRef credential, KxContext context);
+    public ValueTask DisposeAsync();
+}
+```
+
+- 每次独立入场新建一个 Binding 和一个 Reference。SecurityGate 借用 Binding，AccessRequest 传同一个 Reference。只在 Open 且引用相同时可转为 Verifying，引用不符、已使用或已关闭均返回 null，宿主调用数为 0。即使验证抛异常也转为 Spent，权限撤销后的下一次入场必须重取当前宿主会话。用私有短同步段登记状态，调用用户代码和等待均在段外。
+- 组合根在 EnterAsync 的 finally 中等待 DisposeAsync **完成后**才建立业务作用域。Dispose 先关闭新验证入口，在途 verify 结算后清除引用，仅调用 release 一次。并发 Dispose 等待同一释放结果。若在验证完成前关闭，丢弃在途身份，返回 null。释放失败且尚无错误时终止入场并归 security.unavailable，已有主错误时保留主错误并单独记录脱敏清理失败。无凭据时直接传 Credential=null 和返回 null 的无状态 verifier，公开路径不解析身份。长连接保留的受控会话由连接宿主管理，与每次短租约分开。
+- HTTP 单一 Bearer 入口依据 [RFC 6750 `2.1](https://datatracker.ietf.org/doc/html/rfc6750#section-2.1) 在保留原有重复字段的头集合中读取。TLS 是部署条件。字段名及 scheme 用 ASCII 忽略大小写，去 HTTP 字段两端 OWS 后，Bearer 与凭据间要求至少一个 ASCII 空格。凭据只接收一个以上 ASCII 字母、数字或 `-._~+/`，随后可有零个以上等号，原文字节不做 URL 解码。多份 Authorization、合并逗号、空值、非法词法或提供额外 access_token 渠道报 400 http.bad_request，Verifier 调用 0 次。无 Authorization 或仅有其他合法方案按缺凭据处理。浏览器 Hub 的查询凭据仅限 [SignalR 升级路径](signalr.md)，同样禁止双渠道。Access、服务凭据和 Bearer 各按部署显式选其一，不能验证失败再换方案。验证库认定失效时返回 null，不能判定时抛异常，只有受信任组件成功返回的完整身份才参与策略评估。
+
 ## 入口声明与静态检查
 
-在可远程访问的接口方法或静态 HTTP 入口方法上标注二选一的 public sealed 特性。`PublicAccessAttribute(string operation)` 仅有只读 Operation。`RequireAccessAttribute(string operation, params string[] permissions)` 有只读 Operation 和 Permissions，另有可命名赋值的 `bool TenantRequired`、`bool ResourceRequired`（均默认 false）与 `Match Match`（默认 All）。操作由编译期分发表确定，资源由该分发表指定的已解码参数提取，租户来自可信路由期望值或显式请求。ResourceRequired 的绑定来自声明方同名的静态资源选择表，逐 Operation 注册一个纯函数，从规范路由、Hub 参数或任务引用中取得唯一 ID。在启动时拒绝缺失的手写绑定。ResourceRequired 场景的 evaluator 必须按**最终实际资源**与已验证租户的关联判定，授权和后续操作共用同一规范资源 ID，不能再用请求体替换。
+在可远程访问的接口方法或静态 HTTP 入口方法上标注二选一的 public sealed 特性。`PublicAccessAttribute(string operation)` 仅有只读 Operation。`RequireAccessAttribute(string operation, params string[] permissions)` 有只读 Operation 和 Permissions，另有可命名赋值的 `bool TenantRequired`、`bool ResourceRequired`（均默认 false）与 `Match Match`（默认 All）。操作由编译期分发表确定，资源由该分发表指定的已解码参数提取，租户来自可信路由期望值或显式请求。ResourceRequired 的绑定来自声明方同名的静态资源选择表，逐 Operation 注册一个纯函数，从规范路由、Hub 参数或任务引用中取得唯一 ID。在启动时拒绝缺失的手写绑定。RPC 若从 DTO 取资源，必须用 [RpcOperation.ResourceMember](rpc.md) 明确同一成员，授权与执行使用同一字段描述符，字段名不符按 KXRPC006 拒绝。ResourceRequired 场景的 evaluator 必须按**最终实际资源**与已验证租户的关联判定，授权和后续操作共用同一规范资源 ID，不能再用请求体替换。
 
 组合根需要静态策略清单时，以无参的 `Kx.Security.AccessSurfaceAttribute` 标记顶层非泛型接口或静态入口类，标记为 public sealed，不继承、不重复。该类型的所有公开普通方法均为入口。Kx.Generators 的 Security 特性按此显式声明在声明方命名空间生成 `internal static <DeclaringType>AccessRules.Create()` 返回 `IReadOnlyList<AccessRule>`，角色 AccessRules。组合根合并并校验所有已公开入口。没有采用特性时手写索引和入口清单执行相同检查。Operation 是区分大小写的稳定技术 ID，匹配 `[A-Za-z][A-Za-z0-9_.-]{0,127}`，permission 按同一规则，列表内不重复。公开入口要求 Permissions 为空、Match=All 且两个 Required 均为 false。受保护入口要求 1..16 个 permission，Match 指定为 All 或 Any。
 
@@ -54,9 +72,15 @@ public interface ISecurityGate {
 5. WebSocket 握手时校验受支持来源，浏览器受保护入口只允许静态白名单 Origin。每个 Hub 调用、入组、恢复、向受保护流发送下一项及每个持久步骤恢复均重新查受控会话和权限。休眠仅保留非凭据型关联 ID，宿主重建须同时验证连接归属、主体和租户，无法重验则终止并要求重新建立连接。队列和任务只能凭服务身份或当前仍有效的委托恢复，不能信任载荷中的身份。权限撤销后拒绝新的副作用，已提交操作不回滚。资源所属关系可变时在业务写边界再次比对授权条件。
 6. 错误经 KxException 暴露固定码与固定消息，仅 unavailable 标记 Retryable，不自动重试写入。安全事件只保留 TraceId、已登记 Operation、结果类别、公开错误码与耗时。HTTP 受保护 Bearer 入口的无凭据响应为 401 并附 `WWW-Authenticate: Bearer`，无效凭据为 401 和 `error="invalid_token"`，不足权限为 403，身份服务不可用为 503；多重凭据等格式错误在 Gate 前返回 400。Hub 使用已有错误帧，任务由执行器判断暂停或终止。无论哪条路径都不透出内部异常或策略细节。
 
+## 策略更新与决策生效点
+
+1. 组合根以单调正 long 版本发布一份只读入口清单，包含路由到 Operation、资源提取函数、深复制的规则及各权限名数组、身份适配器工厂、权限服务工厂。无匹配项或同一 Operation 对应不同选择器即在发布前失败。版本只存在于部署和进程控制面，不进入 KxContext、请求载荷或五字段日志。每次入场读取整份清单引用，先用该版本提取一次资源，再用同一版本求值。禁止在同一链混用两代策略。发布新版本只原子替换整个引用，旧版本不可原地修改。回滚同样递增版本。
+2. 最后一次 evaluator 返回时，以及释放凭据后调用处理器之前，都复查父停止条件、身份到期和清单引用。清单检查由组合根包裹末次权限回调及入场结果完成，Gate 本身只见该次借用的规则副本。授权后若只掌握已收紧的截止，先检查父停止，再检查子截止，子截止单独到达即身份已过期。版本变化即以 security.unavailable 终止本次调用，不自动重放。跨进程即时撤权必须由当前权限服务及提交端共同保证。写入以同一规范 Resource、已验证主体和租户复查当前授权及资源版本，使用同一次条件写入，条件失败不写。无法满足此语义的敏感写入口不注册。长流项、排队任务、工具及嵌套业务按新的清单重新入场；同时保持既有身份一致性及较早截止，不复用历史 Gate 结果。
+3. 请求结构错误与授权失败分开。缺 Operation、未注册项或有孤立代理项的资源归 forbidden。provider 抛错也先检查原父取消、父截止和已知身份到期，再判 unavailable，不能通过伪造的取消异常取消其他上下文。错误 Message 固定为对应完整 Code。已过验证的操作到期仍按 Core 的执行中截止处理。已提交的结果不因清单更换改判失败，后续操作重新入场。
+
 ## 序列化白名单与入口实例
 
-CredentialRef、VerifiedIdentity、AccessRequest、KxContext、令牌、密钥、宿主会话对象和授权决定都不参与请求 DTO、响应 DTO 或恢复载体的生成。KXSECURITY004 检查显式安全入口能到达的线 DTO 图，检查构造器参数和公共实例属性，递归进入数组、可空底层类型及已闭合的泛型实参。以类型符号和所属程序集判等，访问集合防循环，定位到首次引入受禁类型的声明。基础设施方法的末尾 KxContext 是调用参数，绝不进入线 DTO。手写 codec 必须逐项列出输出字段并执行相同的负样本，禁用将整个上下文转成 object 的兜底序列化。安全事件投影只允许固定五个字段 `code`、`operation`、`outcome`、`traceId` 和 `elapsedMs`，其中 outcome 固定为 `permit`、`deny`、`unavailable`、`cancelled` 之一，code 为已登记的错误码或成功时的空串。未知 operation 记录固定值 `unknown`，不回显请求值。耗时使用非负 int 毫秒，超过上限饱和。日志记录与授权来源严格隔离。
+CredentialRef、CredentialBinding、VerifiedIdentity、AccessRequest、KxContext、令牌、密钥、宿主会话对象和授权决定都不参与请求 DTO、响应 DTO 或恢复载体的生成。KXSECURITY004 检查显式安全入口能到达的线 DTO 图，检查构造器参数和公共实例属性，递归进入数组、可空底层类型及已闭合的泛型实参。以类型符号和所属程序集判等，访问集合防循环，定位到首次引入受禁类型的声明。基础设施方法的末尾 KxContext 是调用参数，绝不进入线 DTO。手写 codec 必须逐项列出输出字段并执行相同的负样本，禁用将整个上下文转成 object 的兜底序列化。安全事件投影只允许固定五个字段 `code`、`operation`、`outcome`、`traceId` 和 `elapsedMs`，其中 outcome 固定为 `permit`、`deny`、`unavailable`、`cancelled` 之一，code 为已登记的错误码或成功时的空串。未知 operation 记录固定值 `unknown`，不回显请求值。耗时使用非负 int 毫秒，超过上限饱和。日志记录与授权来源严格隔离。
 
 示例规则为 `new AccessRule("document.read",false,true,true,Match.All,new[]{"read","owner"})`。路由 `/tenants/A/docs/r` 已在入口解码一次，组合根构造 `new AccessRequest("document.read","r","A",credential)`。credential 的可信映射为 u/A、到期 120。now=100、父截止 105，请求从匿名上下文进入。若 read=Permit、owner=Abstain，抛 security.forbidden，委托计数 2，业务处理器计数 0。固定示例耗时为 2ms，仅允许输出以下事件，字段顺序按 JSON 对象语义比较。
 

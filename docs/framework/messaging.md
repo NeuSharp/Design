@@ -56,6 +56,25 @@ public interface IMessageDispatch {
 
 投递端按最小头、字段边界、Kind/Version、总长、正文解码、已验证上下文、处理器顺序检验。外层封套版本未知走 `messaging.unsupported_version`，完整帧与逻辑 ID 保留在隔离库。DTO 增删必需字段、数值表示变化或序列化器切换均注册新 Version，旧版双读路径保留至活跃队列、死信、Outbox 与重放窗口同时清空。回滚保留双读器，禁止用新模型重编码旧持久帧后复用原 ID。恢复隔离帧先复核来源、权限和消费者版本，按原帧投递；明确要转换正文时作为新事件，另分配 ID，CausationId 使用旧 ID。
 
+## 可装配入口与主机翻译
+
+```csharp
+public interface IMessageTransport {
+    Task<IReadOnlyList<Receipt>> SubmitAsync(string destination,
+        IReadOnlyList<ReadOnlyMemory<byte>> frames, KxContext context);
+}
+public interface IMessageBindings {
+    void Input<T>(string source, string kind, int version, IMessageCodec<T> codec,
+        Func<KxScope,IMessageHandler<T>> resolve);
+    void Output<T>(string destination, string kind, int version, IMessageCodec<T> codec);
+}
+```
+
+- 以 `MessageTable.Create(Action<IMessageBindings> bind)` 同步运行一次装配，返回封闭的 MessageTable，不得再改。生成代码仅调用同一注册入口。不同 T 复用同一个输出三元组同样拒绝，避免在线路上产生歧义。codec 是无共享可变状态的纯函数。处理器通过 scope 解析，归该作用域所有。实例入口为 `MessageBus(MessageTable table,IMessageTransport transport,IClock clock)` 和 `MessageDispatch(MessageTable table,KxRoot root,IQuarantine quarantine,IClock clock)`。
+- `QueueBus(IReadOnlyDictionary<string,ICfQueue> queues)` 实现传输层，复制已验证的逻辑目标映射，1 条使用 SendAsync，2..100 条使用 SendBatchAsync。按名字转换 Submission 或 CfPortException.Observation，每项返回对应帧 Id。其他传输允许乱序回执，以 Ordinal Id 还原，重复项即使值相同也标未知，无法识别的 ID 不匹配任何条目。已交传输后无证据的异常整批未知。禁止仅凭 HTTP 状态推断未提交。单发等价于长度 1 的批次。
+- `QueueConsumer(IMessageDispatch dispatch,IClock clock)` 仅接收已由绑定入口核验的批次。部署按实际 Queue 名登记 Source，必须符合逻辑名约束，无动态别名。共享入口无法证明整批同一已授权租户时拒绝整批。先快照全部条目并验证来源、宿主 ID（非空、严格 UTF-8 1..512 字节且无 NUL）、唯一性、Attempts≥1；任何元数据错误在首个结算前失败。每条以 `context.Child(default,null)` 建新上下文，DispatchAsync 用 OpenScope 再解析处理器，await 释放后才返回决定。外部直接调用 DispatchAsync 同样要求可信来源及合法元数据。
+- 处理前复制原帧，隔离使用原副本。合法帧最短 24 字节，超上限走 `messaging.limit`，未知 Kind 走 `messaging.unknown_kind`，已知 Kind 未登记版本走 unsupported_version，坏 DTO 走 malformed。codec 仅用 FormatException 表示坏正文，其他异常按处理故障。Quarantine 的 Reason 为已登记静态码，Retry 的 Reason 允许 null 或静态码，Ack 必须为 null。DispatchAsync 内部完成隔离，只返回 Ack 或 Retry，消费循环不再隔离。隔离唯一键为可信租户分区内的 (source,receiptId)，原字节不同时拒绝覆盖、Retry(5) 并告警。处理期间发生父取消或截止立即终止，同一条尚未调用宿主结算时由供应商重投；已明确完成的条目维持原决定。
+
 ## 研究对照与限制
 
 2026-12-23 获取，链接锁定源码提交。Spring Framework 稳定 [v7.1.1](https://github.com/spring-projects/spring-framework/tree/e800fef560027f0508e7c82af2115d7efa446e13)，main 的 [MessageHeaders.java](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-messaging/src/main/java/org/springframework/messaging/MessageHeaders.java) 与 [MessageBuilderTests.java](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-messaging/src/test/java/org/springframework/messaging/support/MessageBuilderTests.java) 在抽查文件与标签相同。`idHeaderValueReadOnly`、`createIdRegenerated` 对应 MSG01/02。转用固定字段隔离业务与传输身份，重发时保留生产者 ID。

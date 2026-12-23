@@ -40,7 +40,9 @@ public sealed class HubSession : IAsyncDisposable
     public HubSession(string connectionId, IReadOnlyList<HubMethod> methods,
         HubAdmission admit, IHubDirectory directory, IHubOutput output, IClock clock);
     public Task ReceiveAsync(ReadOnlyMemory<byte> textUtf8, KxContext context);
+    public Task ReceiveAsync(ReadOnlyMemory<byte> textUtf8, IHubOutput eventOutput, KxContext context);
     public Task TickAsync(KxContext context);
+    public Task TickAsync(IHubOutput eventOutput, KxContext context);
     public Task NotifyAsync(string target, string argumentsJson, KxContext context);
     public Task<string?> InvokeClientAsync(string target, string argumentsJson, KxContext context);
     public byte[] Snapshot();
@@ -49,7 +51,15 @@ public sealed class HubSession : IAsyncDisposable
 }
 ```
 
-HubSession 用匿名上下文调用 HubAdmission，调用身份仅允许验证通过后绑定一次。目录是受信任的宿主边界。先核验上下文所属租户与连接绑定。ReserveAsync 原子保留入站 ID，直到 RemoveAsync 或会话过期，重复返回 false。目录禁止跨租户查询。组键为已验证租户、Hub 路径、逻辑组名的长度前缀组合。每次加入、组播均重新授权，幂等移除；最多 32 组/连接、256 成员/组，超限拒绝 `signalr.capacity`。枚举复制排序快照，逐连接校验仍在组且仍有权限后串行 NotifyAsync，单连接失败独立记录，不能据此重发整组。通知只保证宿主接受写操作。
+### 连接上下文与调用上下文
+
+1. 两种 ReceiveAsync 与 TickAsync 的 context 都由宿主在升级或唤醒复验后提供，记为 connection。宿主按受控连接记录绑定 connectionId、Hub 路径、SubjectId 与 TenantId，每次事件在交给会话前核对归属和有效期。主体必需，单租户部署未指定租户时 null 也参与精确比对。上下文缺少绑定或与受控记录不符时关闭 1008，零占号、零分派。connection 只供目录分区、连接级控制写入及本次调用的预算和归属校验，不能直接交给 Gate 或业务。
+2. 先对每个入站 ID 调用 `directory.ReserveAsync(connectionId,id,connection)`。目录按受信记录核对主体与租户，将检查和占号放在同一原子操作。归属不匹配抛 security.forbidden 并关闭 1008。重复才返回 false。无 ID 的通知跳过调用 ID 占号，仍执行准入。受理调用后即使核验失败，已用 ID 也只在 RemoveAsync 或会话过期后释放。
+3. 调用前分别构造 `new KxContext(connection.TraceId,connection.Cancellation,connection.DeadlineUnixMs)`，将这个匿名上下文交给 HubAdmission。组合根按 HubCall.ConnectionId 取得当前受控会话，按操作清单调用 [Security](security.md) 的 EnterAsync。受保护操作独立创建 CredentialBinding，RequestedTenant 使用连接的可信租户，入场结束在 finally 等待释放短租约。Gate 返回后核对停止条件、身份有效期和策略版本。按 Ordinal 比较返回的 SubjectId、TenantId 与 connection 两个字段，缺少主体、主体变化或租户变化均为 security.forbidden，即使新主体具备相同权限也拒绝。带 ID 时给该 ID 一个错误 Completion，无 ID 时仅留脱敏诊断。拒绝时不创建 scope、不调用业务、不更改目录归属。
+4. 只有静态声明的公开操作可以返回匿名上下文。组合根对此向 Gate 传空凭据、空资源和空租户，业务保持匿名，不继承连接身份。受保护操作禁止降级到此路径。HubAdmission 返回的上下文保留原 TraceId、Cancellation，截止只能收紧。随后用 Link 叠加已登记的调用取消 token，复查停止后才用 lease.Context 开 scope。若准入期间已收到取消，则不进入业务。
+5. 逐项写流、入组及出站消息都对目标连接重复匿名入场和归属比较。对流使用当前调用已链接的取消及已收紧的截止，主体、租户须同时匹配原调用与连接。发生漂移时不写该项，清理已有 scope，以仍有效的连接写令牌发送一次错误终态。恢复时发现身份漂移直接拒绝恢复，不等首个业务调用再检查。
+
+目录禁止跨租户查询。组键为已验证租户、Hub 路径、逻辑组名的长度前缀组合。每次加入、组播均重新授权，幂等移除；最多 32 组/连接、256 成员/组，超限拒绝 `signalr.capacity`。枚举复制排序快照，逐连接校验仍在组且仍有权限后串行 NotifyAsync，单连接失败独立记录，不能据此重发整组。通知只保证宿主接受写操作。
 
 显式 HubMethod[] 是运行时注册面。可选源生成用 `HubEndpointAttribute(string target, string operation, bool streams = false, int uploadCount = 0)` 标记静态 HubHandler 同签名方法。特性为 public sealed，只标一次，构造参数对应同名 PascalCase 只读属性。以角色 HubMethods、所有者 @assembly 生成 `Kx.Generated.HubMethods.Create() → HubMethod[]`。重复 target 忽略 ASCII 大小写报 KXSIGNALR001，签名、命名和上传数错误报 KXSIGNALR002。target 为 1..128 个 ASCII 字母、数字、点、下划线和连字符。执行按原名 ordinal 匹配。RPC 直接生成 HubMethod，无需再次扫描生成文件。
 
@@ -58,7 +68,7 @@ HubSession 用匿名上下文调用 HubAdmission，调用身份仅允许验证�
 1. **升级**。先校验 Origin 与显式应用允许列表，原生非浏览器客户端允许缺省 Origin，使用独立受信任凭据。浏览器遵循[官方选项](https://learn.microsoft.com/aspnet/core/signalr/configuration)并仅在 TLS 的目标 WebSocket 路径读取 `access_token`，绝不写查询到日志。POST /hub/negotiate?negotiateVersion=1 先认证，返回 no-store 的 `{"negotiateVersion":1,"connectionId":"…","connectionToken":"…","availableTransports":[{"transport":"WebSockets","transferFormats":["Text"]}]}`。请求版本 >1 降至 1，缺省或 0 返回 200 的 error 对象。宿主用经过验证的安全随机源签发独立一次性连接句柄，30 秒有效，存储绑定到主体、租户与路径。GET /hub?id=… 原子消费句柄并复验身份，重放、超期、归属错误统一 404。无 id 的直连按新连接验权。禁用隐式从错误句柄降级直连。缺少升级头返回 426。过期需新连接。
 2. **AwaitHandshake**。15 秒内仅接受 `{"protocol":"json","version":1}` 后接单字节 RS=0x1e。成功回 `{}<RS>`，错误回 `{"error":"signalr.handshake"}<RS>` 后关 1002。文本按 RS 切，残帧保留至下次输入，握手限 4096 字节、其余每记录 32768 字节，均不含 RS，单次输入最多 256 KiB，记录总数至多 64。每记录严格 UTF-8、单个对象、最大深度 32。字段可调序，拒绝重复协议字段、非法必需字段或未知 type，额外 JSON 属性跳过，headers 仅接受字符串字典且不用作身份。超限 1009，二进制 1003，协议错误 1002，非法 UTF-8 1007。
 3. **Open**。一条连接最多 8 个活动调用。type=1 Invocation 要求 target 和 arguments，invocationId 可缺，缺即通知且不回 Completion。type=4 StreamInvocation 必有 ID。每个来自调用方的 ID 为非空可打印 ASCII，至多 64 字节，连同 streamIds 占本方向 ID 空间。先 ReserveAsync，重复为协议错误。连接累计 4096 个 ID 后主动发 Close 允许重连。反方向 ID 独立，服务器使用 s 加递增十进制计数。未注册目标、返回形态错误、参数错误、过载分别为 `signalr.unknown`、`signalr.shape`、`signalr.arguments`、`signalr.capacity`。映射为该 ID 的 type=3 错误，无 ID 仅记脱敏诊断。
-4. **分派**。对每次调用创建新匿名上下文，经 HubAdmission 取得新已验证上下文，按 Core.Link 叠加本次取消 token，独立 scope 覆盖整个调用与流。输入接收只串行解析和登记，不能跨业务 await 持锁。将已开始的任务纳入当前 ReceiveAsync 返回任务，先解析同批后续控制记录再等待任务，后来的 ReceiveAsync 也能推进取消、上传和客户端结果。禁止 fire-and-forget。按记录顺序保留 ID，业务可以并发完成，每方向每连接仅一个实际 writer。等待发送至多 16 帧和 65536 字节，任一溢出关闭 1013。每次向受保护流写项之前，从当前 TraceId、Cancellation、DeadlineUnixMs 重建匿名上下文，经同一 HubAdmission 重新授权，比较主体和租户，拒绝身份切换，保留当前预算上限。仅传入已检查语法的 HubCall，资源标识的绑定必须与执行共用。客户端结果需要宿主支持重入事件，不具备时在调用前报 `signalr.unsupported`。
+4. **分派**。按上节规定占号、匿名入场、核对归属并链接调用取消。独立 scope 覆盖整个调用与流。输入接收只串行解析和登记，不能跨业务 await 持锁。将已开始的任务纳入当前 ReceiveAsync 返回任务，先解析同批后续控制记录再等待任务，后来的 ReceiveAsync 也能推进取消、上传和客户端结果。禁止 fire-and-forget。按记录顺序保留 ID，业务可以并发完成，每方向每连接仅一个实际 writer。等待发送至多 16 帧和 65536 字节，任一溢出关闭 1013。每次向受保护流写项之前，从当前 TraceId、Cancellation、DeadlineUnixMs 重建匿名上下文，经同一 HubAdmission 重新授权，比较主体和租户，拒绝身份切换，保留当前预算上限。仅传入已检查语法的 HubCall，资源标识的绑定必须与执行共用。客户端结果需要宿主支持重入事件，不具备时在调用前报 `signalr.unsupported`。
 5. **流与完成**。type=2 StreamItem 每次一项，type=3 Completion 中 result 与 error 互斥，流完成二者皆无或只有 error。普通结果由 HubHandler 返回，流式 handler 只可 YieldAsync 且最终返回 null 引用。上传 streamIds 次序对应声明顺序，最多 4 条，每条至多 16 项且 65536 字节，满则取消所属操作，报 `signalr.overflow`，不阻塞控制帧。入站 2/3 必须对应上传或服务器发出的客户端调用。客户端返回 error 只暴露 `signalr.client_error`。客户端结果等待上限 30 秒或更短父预算，超时终止该连接，防止把迟到结果归给新调用。双向表按方向和消息角色分开，服务器发出的 s 前缀与上传 ID 可能冲突，上传注册与出站选号均检查入站 Completion 路由表，歧义拒绝。
 6. **取消**。type=5 未知 ID 忽略，已知则标记 cancelling、触发一次取消、丢弃未交给宿主的待发项，等待清理。非流调用若已提交保留真实结果，否则协作终止返回 error=signalr.cancelled。流取消回无错误 Completion。竞争完成与取消用单个终态门，Completion 用仍有效的连接写令牌，不复用已取消的调用令牌。断开后不再写。业务 KxException 仅透传公开白名单码，其他为 signalr.internal。已交给宿主的字节无法撤回。
 7. **活跃与关闭**。type=6 Ping 不进业务，常驻模式空闲写满 15 秒发 Ping，收到任意合法帧刷新读时钟，读空闲达 30 秒关闭。宿主每秒 TickAsync 推进时间条件。type=7 Close 或断线进入 Closing，取消在途、等待释放，移除目录，幂等进入 Closed。协议/权限错误不允许重连，暂时性关闭发 allowReconnect=true。断线重连必须使用新 connectionId、新授权和重新加入组，不重放调用。可恢复流通过业务游标重开。
@@ -68,7 +78,7 @@ HubSession 用匿名上下文调用 HubAdmission，调用身份仅允许验证�
 `Kx.Cloudflare.SignalR` 引用 Core、SignalR、Cloudflare.Runtime。静态 `CfHubBridge.Attach(ICfSocket socket) → IHubOutput`，`Save(ICfSocket socket, HubSession session) → void`，`Restore(ICfSocket socket, HubSession session) → void`。通过 ICfSocket.SendTextAsync/CloseAsync/SaveAttachment/LoadAttachment 转接，不跨事件复用 Worker 请求对象。组合根的会话目录须支持原子预留、持久组映射和会话到期清扫，按房间或租户路由同一 DO，不在 SignalR 引入数据库依赖。
 
 * 使用 DO.acceptWebSocket 与 getWebSockets。SharpFlare [v0.2.1](https://github.com/sebastienros/SharpFlare/releases/tag/v0.2.1) 后的 [主线 State](https://github.com/sebastienros/SharpFlare/blob/1563d5dfddf7e2db95367013ff80c7eaae3db9f2/src/SharpFlare/Bindings/CfDurableObject.cs) 和 [CfWebSocket](https://github.com/sebastienros/SharpFlare/blob/1563d5dfddf7e2db95367013ff80c7eaae3db9f2/src/SharpFlare/CfWebSocket.cs) 可见接受、枚举和发送，后者没有公开 attachment 方法。由宿主桥补齐并在真实 Worker 验证。失败禁用休眠，不能拿普通 Accept 替代。
-* 仅在 Open、无残帧、无在途调用、无等待写入时 Snapshot。忙则 `signalr.busy`，不得挂起正在运行的调用。进入忙态前先使旧快照失效。快照为 UTF-8 JSON，字段 v=1、connectionId、protocol=1、nextServerId、expiresUnixMs。上限 1024 字节，不保存 token、授权结论、Scope、任务、真实用户内容。expiresUnixMs 固定连接创建后 1 小时，身份过期或撤销更早生效。Load 后核对版本、连接、存活目录与有效期，重新取受控会话；恢复失败关闭要求新握手，不执行之前的副作用。新匿名上下文和逐次授权是恢复必经路径。
+* 仅在 Open、无残帧、无在途调用、无等待写入时 Snapshot。忙则 `signalr.busy`，不得挂起正在运行的调用。进入忙态前先使旧快照失效。快照为 UTF-8 JSON，字段 v=1、connectionId、protocol=1、nextServerId、reservedCount、expiresUnixMs。上限 1024 字节，不保存 token、授权结论、Scope、任务、真实用户内容。expiresUnixMs 固定连接创建后 1 小时，身份过期或撤销更早生效。Load 后核对版本、连接、存活目录与有效期，重新取受控会话；恢复失败关闭要求新握手，不执行之前的副作用。新匿名上下文和逐次授权是恢复必经路径。
 * 休眠仅在空闲 Open 暂停 Tick，不保持定时器。使用独立 DO，客户端 Ping 到达后由已握手会话应答一次 type=6。此举会唤醒 DO。未在握手前启用 [DO 全局 auto-response](https://developers.cloudflare.com/durable-objects/api/state/#setwebsocketautoresponse)，避免把无效首帧当合法 Ping。自动响应仅作独立计费对照探针，不默认启用。客户端持续单向发送而无 Ping 时，收到入站记录且自上次写满 15 秒即补 Ping。空闲时依赖客户端超时与下次事件清扫，不保证服务端精确 30 秒清理。
 * [休眠附件](https://developers.cloudflare.com/durable-objects/best-practices/websockets/#extended-methods) 只随健康连接存续。[关闭约定](https://developers.cloudflare.com/workers/runtime-apis/websockets/#close-behavior) 要求休眠 socket 在收到对端 Close 时完成应答；1006 不回送。合法关闭原因至多 123 UTF-8 字节。宿主 send 返回不证明对端收到，无法对 WebSocket 流提供持久交付。
 
@@ -86,3 +96,11 @@ HubSession 用匿名上下文调用 HubAdmission，调用身份仅允许验证�
 已知字段出现在不适用的帧时拒绝；扩展属性在通过结构与重名检查后忽略。Hub 顶层结构错误为 1002，DTO 字段在语法有效但类型错误、越界或重复时由绑定层给出对应错误 Completion。通知不发错误响应。外发统一先校验完整记录，再一次性追加 RS。超限时若尚能安全发送小帧，给当前 ID 回 error=signalr.capacity，不能再发送超大原值，控制帧也不可发送时关闭 1009。发送成功是宿主接受写入的观察值，不能计作消费确认。
 
 **休眠期间的事件归属。** 连接 ID、方法表和快照可复用。ICfSocket 仅在当前宿主事件的借用期可用，IHubOutput 为按事件绑定的转发器。入站解析和取消表绑定会话，待处理调用各自拥有原事件的写出能力。其他事件可触发取消标记，不得替另一事件使用旧句柄写入。所有在途处理完成后才允许保存新快照。旧快照失效使用零长度附件，Restore 遇到零长度必须拒绝。缺少事件内重入或句柄重取能力时，受影响的实时能力在该宿主关闭。
+
+## 客户端、目录和宿主接线
+
+* 协商入口归应用宿主，在创建 HubSession 前完成。只对 /hub/negotiate 读取 negotiateVersion，只对 /hub 升级读取 id 和适用的 access_token。重复或空的保留参数拒绝 400，未知附加参数不得影响认证。禁用 stateful reconnect 且不返回 useStatefulReconnect。句柄的过期判断用 now >= issued + 30000，校验和消费一个原子操作。仅在成功升级后创建会话。直连模式 SDK 可能不报告 connectionId，以服务端目录证明重连换号。
+* 入站按调用 ID、streamIds 数组顺序登记。先判整组能否容纳，累计 4096 个可用，再多一个请求发 type=7、allowReconnect=true 并关闭，不分派新调用。目录拒绝重复时关闭 1002，部分成功的保留随整个连接清理。登记后 DTO 或业务失败不返还 ID。服务器 ID 从 s1 开始，跳过仍可路由的上传 ID，nextServerId 保存下个候选数字。上传操作提前结束时，未结束的上传 ID 留作只丢弃的路由，直到其 Completion 或断线。只丢弃所属流迟到的 type=2，不能影响其他调用。重复终态和无路由的 2/3 关闭 1002。待丢弃路由也算忙，30 秒仍未收尾则关闭并允许重连。
+* NotifyAsync 和 InvokeClientAsync 使用组合根在宿主登记的出站 target 白名单，出站 operation 固定为 target；构造 HubCall（InvocationId 取本次选号，通知为 null，StreamIds 为空），在登记或入队前由 HubAdmission 逐连接重新核验对应操作和实际接收人，核验失败不入队。结果等待表必须先登记再发送，写失败清除等待者。出站通知使用无 ID 的 type=1，反向调用使用带 ID 的 type=1。关闭时令所有等待者失败，禁止将断开解释为空结果。入站错误可公开的业务码只限 security.unauthenticated、security.forbidden、security.unavailable、validation.invalid、validation.unavailable、rpc.payload、streaming.cursor、streaming.expired、streaming.unsupported、core.deadline_exceeded。内部异常统一 signalr.internal，不反射客户端传来的错误文字。
+* 常驻模式使用构造器输出。对短借用期的 socket，宿主传入不保存句柄的默认转发器，接收时调用 ReceiveAsync 三参数重载，计时回调调用 TickAsync 双参数重载，分别传入本事件 CfHubBridge.Attach(socket) 的结果。事件出口只随本工作项入队。调用的 StreamItem、Completion 捕获原始调用事件的出口，即使取消信号来自后续事件。握手、独立 Ping 回复、超时 Close 与本事件协议错误由触发事件的出口发送。连接共用一条 FIFO 队列和同一发送额度，写泵从每个工作项读取对应的出口，绝不替换会话全局出口。事件返回前等待所属写入结算，其他事件可继续解析控制输入。某出口失效时终止本连接并唤醒所有排队等待者，禁止改投另一个事件的出口。默认出口仅能通过宿主按当前事件重新取得有效写能力，做不到则拒绝主动通知、反向调用和无事件出口的定时写，禁止回用首事件句柄。保存快照前必须无任何引用事件出口的工作项。
+* 恢复只对新建、尚无输入的会话执行一次。宿主先异步查目录、核验连接及凭据，再同步 Restore 校验严格快照形状、connectionId、protocol、v、reservedCount 范围 0..4096、nextServerId 正整数和原始截止时间。失败关闭，不能改走普通新握手。恢复成功转 Open，不回第二次握手；首个输入前清空旧附件。预留历史以目录为准，快照只延续容量计数。目录缺失或计数矛盾时关闭。每次从休眠重建均沿用最初到期点，禁止每次续一小时。

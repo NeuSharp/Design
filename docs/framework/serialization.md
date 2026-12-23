@@ -67,6 +67,14 @@ public sealed partial record class Change(decimal Amount, long Id, string?[] Tag
 
 错误不发该根代码。其他可用根继续发射。全局生成版本缺失按 KXGEN 诊断。Rpc 引用同一已标记 DTO 时复用该 codec；跨程序集检查静态属性和版本，原有 RPC-only DTO 仍支持自身生成。双方以 [F28](gates.tsv) 的字节对照约束行为。
 
+## 从声明到运行的补充裁决
+
+* 生成与 RPC 共用编译期字段模型，独立于任一运行时包。根和嵌套声明都必须有可见、非泛型、非抽象的密封 record class 形状；只有直接标记的根必须为顶层 partial。只检查公开实例属性，排除合成的非公开 EqualityContract。禁止索引器、公开实例字段、ref/out 参数、普通 set、单侧不可见的 get/init、额外计算属性、形参与属性可空性不一致。位置记录的线名取生成属性上的 `[property: JsonPropertyName(...)]`。除这一特性外，改变字段读写行为的 System.Text.Json.Serialization 特性均报 003。线名为空、控制字符、孤立代理项或长度超限同报 003。未知可空性报 004。不可访问或形状不合法的子类型给根报 004 并给出从根开始的最短成员路径，按线名 Ordinal 打破并列。生成层按符号身份遍历并记忆每个类型，访问栈检测环，已完成节点可重复使用。类型图最长容器路径超过 16（数组也占一层）或静态字段数超过 256 报 004。引用的其他已标记子类型仍按嵌套值展开，不重启深度计数、不写版本信封。
+* 属性名与已知及未知字符串的读取都要完成合法性校验。确认 TokenType 后才调用 [GetString](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/System.Text.Json/src/System/Text/Json/Reader/Utf8JsonReader.TryGet.cs#L17-L42)。该调用因非法字节或转义代理项抛出的 InvalidOperationException 在此小范围转 syntax。构造器和 getter 的同类异常单独转 construction，异常对象不保留原始 InnerException。未知键同样执行 1..48 名长限制，超长报 limit，空键和控制字符报 syntax。键先查有效性，再查重名，再计新键容量。未知值中的数字按 JSON 数字语法扫描，不投影为 double，不为将来可能的新字段推断数值范围。声明为 double 的字段由 [TryGetDouble](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/System.Text.Json/src/System/Text/Json/Reader/Utf8JsonReader.TryGet.cs#L1169) 转换后显式查有限性。判断非零下溢只看指数前的有效数字，`0e-400` 和 `-0.00e99` 均为合法零。
+* 已识别重复字段定位第二次属性起始双引号，缺失字段定位对应对象结束大括号，类型/数值/无效字符串定位对应值的 token 起点。未知名字的错误只暴露已知父路径。BOM 定位 0，总长超限定位首个越界字节 1048576。底层 [BytePositionInLine](https://learn.microsoft.com/en-us/dotnet/api/system.text.json.jsonexception.bytepositioninline) 配合 LineNumber，在原始字节中找到第 N 个 LF 后的起点再相加，N=0 取 0，CRLF 只算一个换行。禁止按字符数换算。构造或 getter 失败 ByteOffset=null，Path 为该对象或该属性的已知路径。编码根 null 和读取 null 根均为 type、空路径，前者无偏移，后者为首个非空白 token。
+* 读取按完整文档验证再构造，避免合法前缀触发用户逻辑。第一遍以固定类型分支验证并丢弃临时标量，不调用用户代码。确认根结束且无第二根后，用同样的输入第二遍从内至外各构造一次，未声明值只消费不构造。借用期间调用方冻结输入。数组按实际元素数增长，单个数组容量不得超过 1024，禁止按声明上限为每个节点预留。写入按 Ordinal 逐属性取值一次并立即验证写入，私有缓冲最终 Flush 成功后才公开结果。无预扫 getter。传递路径包含同一实例两次时按两处 JSON 值分别编码，解码不重建引用身份。
+* 绑定只存在于消费组合根。以 `(TypeId,Version)` 查找时键完全相同且 DTO 和 codec 引用均相同的重复声明折叠，其他重复绑定启动即拒绝。缓存把 Schema 显式对齐请求版本，消息把 Kind 和 Version 显式对齐，RPC 按声明绑定方法和 DTO。任一未知映射在创建对应处理器前失败。静态 codec 不跨版本补缺字段。
+
 ## 版本、领域接入和成熟参照
 
 调用方将 `(change,1)` 绑定到消息 Kind/Version、缓存 TypeId/Schema、明确的 RPC DTO。RPC major 在服务定义另行声明。它们在用例中同为 1，不允许推导业务协议版本。写入 v2 前先部署 v1/v2 读者，按原始版本选择 DTO，显式纯转换升级，可保留原文用于幂等比较。新增必需属性同样升版，旧数据重读不能自动补默认值。停旧写、排空队列及历史恢复窗口，再退役旧读者。不能用重编码后的字节替换已经确认的原始请求。Harness 快照、AI 工具 Schema、Hub 帧、外部 API 和签名原文遵从各自协议。

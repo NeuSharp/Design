@@ -55,6 +55,13 @@ public interface IPricing {
 3. 所有计算用 checked Int64。NanoPrice 是每 Basis 个最小计量单位的 10⁻⁹ 货币单位数，非负，Basis 取 1..1,000,000。同段同阶合并后仅舍入一次，取最近整数，恰半取偶。为免中间溢出，对数量 n 和价格 p 分别按 Basis b 做商余分解。先求 `a=(n/b)*p+(n%b)*(p/b)`，`r=(n%b)*(p%b)`，取 `a+r/b` 再据 `2*(r%b)` 与 b 比较进位，等号仅奇数进位。超出最终域即报 `usage.overflow`。报价与结算分开按币种累加，禁止 float/double、默认汇率或按单事件先舍入。账单小数精度超过 9 且多出位非零，报 `usage.precision`。
 4. Compare 只接收已出具且窗口、计量粒度和币种完全相同的供应商行，货币不同报 `usage.currency`。空集的 InvoicedNanos 为 null，明确零额发票是 0。Delta=已开票−估算，任一未知则 null。核对永远不能修改原报价。Check 要求相同币种及非负阈值，未知返回 Unknown，大于等于阈值返回 Reached，其他 Below，不触发封禁或支付。记录字段按固定顺序序列化，数字回读逐字符验证，禁止对负数溢出取绝对值。
 
+### 读写顺序、缺测传播与核对
+
+1. `MemoryUsageStore` 对受信计量账户开放，实例不接受不可信前端直接传入 Meter。先检查取消、字段与维度，再在短临界区内执行查重、容量判定、插入。时间戳与数量非负，Quantity 允许 null，非法为 usage.invalid。ReadAsync 在首次 MoveNext 捕获匹配项的不可变副本，释放锁后按 EventId 的 StringComparer.Ordinal 排序，枚举期间不阻塞写入。外部数据库比较必须等价于 UTF-16 ordinal，不能直接把 UTF-8 二进制排序当同义实现。持久导入器对排序键使用无 BOM 的 UTF-16BE 字节，按字段独立索引，拒绝未配对代理项。
+2. QuoteAsync 在第一次读取前深复制配置并验证第一段起点、末段终点与账期两端严格一致，Tier 首个有限上界必须大于 0。报价对同段事件先合计所有已知值。首个含缺测的段只展示已知 Units 及可确定分配给这些单位的 Free 下界，NanoCost=null，后续所有段保守返回 Free=0、NanoCost=null。ai.input_total 的每一段成本始终为 null，禁止混入差价。HasEstimates 只要见过 Estimated 就为 true，包括数量未知的记录。完整空快照的普通 Meter 每段 Units=Free=NanoCost=0。避免计量缺口被空集冲掉，未完成的 AI 维度组不得发布为完整快照。
+3. 同一账户和 SKU 的模型操作 ID 跨租户及冷启动唯一。导入器按 (Provider,Account,Sku,Region,EventId) 验证相同时间和来源，要求 output 加 input 与 cached 两项，或 output 加 input_total，二者互斥。分次写入中途只留未发布工作项，写入冲突不补新键。已知输入、命中缺测时允许单独报告总输入，不能据此给缓存差价报价。只知道命中而未知总输入时保留原始计数作证据，input_total=null。MemoryUsageStore 仅用于原子性测试，跨维度完整性由导入器在发布前检查，不在每次 Record 时要求其他维度已到达。
+4. CompareAsync 先校验 Estimate 的币种、段数、版本唯一性、0≤Free≤Units、非负成本与合计，已知总计必须等于每个已知段之和，存在未知段则总计必须未知，错误为 usage.snapshot。更正行引用验证在导入与核对两处执行。核对按 Issuer、InvoiceId、LineId 分组流读，每张票最多 65536 行，保存当前票的原行 ID 集和待核引用，换票前逐一检查，跨票、自引、孤立引用和更正再更正均为 usage.snapshot，超限 usage.capacity。开票累加按固定顺序逐步 checked，任一步或最终相减越界报 usage.overflow。不通过绝对值转符号。Check 的阈值负数为 usage.invalid，币种不同优先报 usage.currency，包括金额未知时。
+
 ## 持久化字节与重放
 
 `UsageWire` 为主包静态类。对 Observation、Tariff、Estimate、InvoiceLine 分别提供同名重载 `byte[] Encode(T value)` 和 对应的 `DecodeObservation`、`DecodeTariff`、`DecodeEstimate`、`DecodeInvoiceLine`。解码方法均只收一个 `ReadOnlyMemory<byte> bytes`，返回对应非空记录，不使用运行时泛型分派。一条记录使用一个 JSON 数组，首项为数值 1，第二项分别为字符串 observation、tariff、estimate、invoice，其余依 record 形参顺序平铺。嵌套 record 只写有序字段数组，列表再套外层数组。枚举照写名称，所有整数含 Basis 都是十进制字符串，禁止负零、正号、前导零、小数和指数；空值写 null，布尔为 JSON 布尔。UTF-8 无 BOM、无空白或尾行，禁止孤立代理项，只转义引号、反斜线及控制字符（小写四位十六进制）。每条 ≤ 1 MiB，按最小字段数检查后分配，额外项、非规范重编码、版本/类型错配报 usage.format；不自动将缺测默认成零。

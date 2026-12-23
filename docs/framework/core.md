@@ -63,6 +63,16 @@ await scope.Get(worker).RunAsync(verified);
 - 持久步骤仅保存版本化输入、关联 ID 和已批准恢复信息。重放先重新核验，再建立新 scope。恢复时不从 DTO 填入 SubjectId、TenantId、DeadlineUnixMs。旧截止值若有业务效力须与新调用预算取最小值，绝对不能放宽。
 - Core 无 JSON 依赖。KxContext、KxRoot、KxScope、KxContextLease、KxSlot、KxResolver、KxException 均不得作为可交换 DTO 字段。跨协议失败由传输模块从 KxError 显式映射白名单字段，不调用通用异常序列化器。
 
+## 一个请求中三个不同的所有者
+
+设同一根有两个作用域 A、B。服务 D 是可释放的 Transient，S 是依赖 D 的 Singleton，H 是依赖 S、D 和 Context 的 Scoped。按构造器参数从左到右解析。A 首次取 H，完成次序为 D1、S、D2、HA。S 的工厂结束时必须恢复上一个所有者，故 D1 归根，D2 归 A。B 首次取 H 命中 S，再登记 D3、HB。关闭 A 后 B 仍可使用 S 和 D1。关闭 B 后根才可依次释放 S、D1。这里的顺序只约束同一所有者内的释放，两个作用域没有互相等待的边。
+
+实现时每个同步构造帧保存槽引用、实际所有者及前帧。读取 Context 依据**当前帧**，不能依据最初发起解析的请求。工厂抛错、环、空结果或所有权冲突走同一 finally 恢复前帧。若 S 在创建 D1 后失败，D1 仍由根释放，外层捕获后能继续解析 D2 与 Context。若 S 成功但 HA 失败，重试 HA 复用 S，先前已登记的 D2 不得被新 D 覆盖。没有可释放对象时不创建释放记录。相同槽在一次主动 Get 完成后才允许另一个顶层调用，竞争者等候门闩，只有同步栈内的违规再入报 core.reentrant。
+
+关闭与解析以取得根门闩为先后界。关闭先进入 Closing，随后 Get 即使缓存命中也抛 ObjectDisposedException。Get 先进入，完成登记才允许关闭取快照。返回实例不附加引用计数，**入口必须先汇合使用该实例的工作，再关闭 scope**。关闭中的异步释放器可以启动另一个独立请求，但不能重新打开原 scope。直至最后一项释放结束该 scope 仍计为活跃，同一可释放对象在此窗口被另一所有者登记仍报 core.owner_conflict。不得对冲突对象进行第二次释放。
+
+传输和任务的字段长度、ASCII 限制归各自协议。Core 的标识符比较完全按 UTF-16 码元，WithIdentity 对不成对的代理项抛 ArgumentException，入口在使用 UTF-8 作为存储键之前同样拒绝这种输入，不能用替换字符使两名主体映射到同一键。Core 不据 TraceId 建立请求唯一性或共享 scope。配置快照和观测端通过普通槽显式注入，裸上下文路径不初始化它们。
+
 ## 上游核对与反向约束 · 2026-12-23
 
 下文链接锁定研究时的开发分支。另将 [Spring 稳定提交](https://github.com/spring-projects/spring-framework/commit/e800fef560027f0508e7c82af2115d7efa446e13) 的 DefaultSingletonBeanRegistry.java、[.NET 11.0.1](https://github.com/dotnet/runtime/commit/ee358105ac01d75539f3b08a5afd8230664af4ff) 的 ServiceProviderValidationTests.cs、ServiceProviderEngineScopeTests.cs 和 CircularDependencyTests.cs 分别与所列主线文件对比，四份均字节一致。稳定版号来自发布页或 NuGet，测试方法映射为待实现用例，不表示稳定包已有主干全部行为。

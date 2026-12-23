@@ -25,6 +25,21 @@ class Framework(unittest.TestCase):
             with self.subTest(name=name, ref=ref), self.assertRaises(ValueError):
                 fw.catalog(self.changed(name, references=ref), self.gates)
 
+    def test_acyclic_imports_can_still_violate_contracts(self):
+        for name, ref in [("Rpc", "Core,Serialization"), ("Sqlite", "Core"),
+                          ("Cloudflare.Abstractions", "Streaming"), ("Testing", "Core,Rpc"),
+                          ("Cache", "Core,Sqlite"), ("Sqlite.Local", "Sqlite,Security")]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                fw.catalog(self.changed(name, references=ref), self.gates)
+
+    def test_gate_coverage_elsewhere_cannot_replace_local_dependencies(self):
+        rows = fw.flows(self.gates)
+        for scenario, remove in (("E02", "F02"), ("E05", "F19")):
+            altered = [{**r, "gates": ",".join(g for g in r["gates"].split(",") if g != remove)}
+                       if r["id"] == scenario else r for r in rows]
+            with patch.object(fw, "table", return_value=altered), self.assertRaises(ValueError):
+                fw.flows(self.gates)
+
     def test_gate_roster_invalid(self):
         for delta in ({"participants": "core,typo"}, {"id": "F02"},
                       {"participants": "ai,harness"}, {"owner": "aop"}):

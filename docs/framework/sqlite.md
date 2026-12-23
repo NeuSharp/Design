@@ -16,6 +16,16 @@
 3. [可靠性模块](reliability.md)拥有业务写与 outbox 的适配，不向 Sqlite 注入事件概念。DO / Local 的校验、业务写、事件唯一插入共享同一子 DslContext，预期影响一行而实际为零时抛出并回滚。框架持久化写必须按 Reliability 的 kx_op、kx_cell、kx_guard、kx_effect 协议对每个预期单行 DML 追加 `INSERT INTO kx_guard VALUES(changes())`，CHECK(ok=1) 保证任一 CAS 失配中止整批。以下 D1 受限模板仅作裸 SQL 单更新对照，不作为 Reliability 实现。对照只接收带主键和版本谓词的单表单行 CAS。紧随的 `INSERT INTO event(id) SELECT ? WHERE changes()=1` 必须与业务 UPDATE 同批、无中间 DML、无 IGNORE/REPLACE/视图/隐式抑制触发器，使用独立唯一键约束失败触发整批中止。读取每步紧随的直接计数，不读计费计数。零行表示未应用，两步都应为零。1/0、0/1 或计数损坏一律停止发布并按已知提交证据核对，不能事后宣称回滚。对照模板中的多行 CAS、结果依赖写等不满足前提的请求在派发前拒绝。
 4. 可靠状态转为可推送事件前已关闭游标并完成提交。D1 只缓冲，DO 游标只活在同步 turn 内。长读使用固定上界、唯一排序键和页游标分段，各页独立读取，不承诺同一快照。金额采用业务显式单位、范围和舍入策略。INTEGER 的精确传输遵守[文本投影](../sqlite/runtime/cloudflare.md#value-transport)，金额十进制文本不能用隐式 REAL 运算。聚合溢出是错误，不转浮点续算。
 
+## 旧合同、安装产物和资源迁移
+
+框架增量只增加验收。历史锁仍验证原 Design 提交的合同、包图和行为摘要。框架锁另行验证当前 Design 提交。合并时先按原路径逐字节核对旧锁定输入，再核对框架新增的 S1–S6 和上层消费。两个提交号可以不同。若历史签名、依赖边、能力位或故障含义需要改动，先升级对应合同修订号、消费向量与受影响 SQ 节点的输入锁，再重新验收该节点及所有后继。未完成时保留已通过的旧候选和新旧差异，禁止只改锁或把旧证据转签。
+
+遵守[成对替换试验](../sqlite/runtime/upgrades.md#paired-upgrade-trial)。冻结同一完整候选的 Sqlite（含 Generator）、Local、Tool、Cloudflare.Abstractions 和 Sqlite.Cloudflare 五套包及符号。Cloudflare.SharpFlare 为第六套，单列实现。升级试验根只替换具体实现与入口，旧根用原六套，两个根都禁用上层源码引用。实测还原后的 DLL 和生成输出与归档同等重要。先按缺证据或验收失败判 `blocked`，公开面、生成内容或行为改变判 `contract-review`，同包选中不同可移植资产判 `asset-review`，仅剩宿主替换且所有比较等价才判 `host-only`。主动更改冻结的应用输入或包字节使该次对照无效，重建全套候选。任何替换均须重新走常规六包验收才能发布。
+
+**数据库版本推进由部署消费者持有。** 每次只处理一个已核验资源，先隔离流量、排空旧写者、留存可恢复的旧数据版本。部署清单按 [Tool 快照](../sqlite/api/codegen.md) 的文件顺序储存从 1 开始的连续序号、原文件字节 SHA-256 和逐前缀产生的快照摘要。每资源首次显式初始化空表 `CREATE TABLE kx_schema_history(n INTEGER PRIMARY KEY CHECK(n>0), file_hash TEXT NOT NULL, snapshot_hash TEXT NOT NULL)`。此表由部署器独占，排除在业务 schema 输入之外。已有数据且无可信历史时禁止自动领养。重读所有历史行按 n 排序，要求精确等于清单前缀。缺口、同号异文、未知新版本或绑定变更均停在隔离态。已完整应用时不再执行 DDL。
+
+每个新增文件与其末尾的参数化 `INSERT INTO kx_schema_history(n,file_hash,snapshot_hash) VALUES(?,?,?)` 在同一资源的同一原子边界执行。Local 和 DO 使用同步事务，提交前消费外键检查全部行，非空即抛错。D1 仅接受已逐项验证支持的、预先拆好的同一[原子批次](https://developers.cloudflare.com/d1/worker-api/d1-database/)，不放事务控制语句，不按分号切割，文件超限或需要看中间结果才能决定后续语句时派发前拒绝。提交后用新的权威读取核对历史与已锁定的列投影、约束正反例。DO 用新事件，D1 用新 first-primary session。回执丢失先核对，未决时禁止重发。确认原子失败且仍为旧前缀才能重新申请该步。结构验证失败继续隔离，不删除历史行。回退只允许经旧消费者复测兼容的新结构，或恢复已验证的旧副本并复核数据水位。禁止直接倒跑 DDL。
+
 ## 逐项复核与新增判据
 
 | 参考和范围 | 新增验收，不重复计算旧通过数 |

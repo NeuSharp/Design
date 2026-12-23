@@ -59,7 +59,7 @@ public interface ILookup {
 }
 ```
 
-生成 `ILookupProxy(ILookup target, IClock clock, CheckRead advice0, ReadCache advice1)`。以构造器直接调用或装配根中手写的显式工厂接入。编译期 DI 声明不能引用尚未生成类型，工厂声明只使用已有接口和具体目标类型，工厂体直接构造代理。代理内部的构造器不会被另一个生成步骤扫描。
+生成 `ILookupProxy(ILookup target, IClock clock, CheckRead advice0, ReadCache advice1)`。以构造器直接调用或装配根中手写的显式工厂接入。编译期 DI 声明不能引用尚未生成类型，工厂声明只使用已有接口和具体目标类型，工厂体直接构造代理。代理内部的构造器不会被另一个生成步骤扫描。internal 代理只在声明接口的程序集产生。跨程序集使用时，声明方提供手写公开工厂，例如 `public static ILookup Create(ILookup target, IClock clock, CheckRead check, ReadCache cache)`，参数类型均 public。方法体直接构造 ILookupProxy，消费者只见 ILookup。不得在引用方再次生成同一代理或依赖 InternalsVisibleTo。若契约库要求不引用 Aop，则该接口不加代理标记，由应用自己声明本地代理接口及适配器。
 
 | 诊断（均为 Error） | 定位与处理 |
 | --- | --- |
@@ -100,7 +100,18 @@ public interface ILookup {
 
 代理传给每一步的 next 绑定当前输入和身份，仅能通过 Link 缩短预算和增加取消来源，内层结束后释放 lease。默认只能调用一次，只有 replaySafe 且位于 Resilience 的 next 可按 1、2、3…顺序重用，次数上界、退避和瞬态分类归 Resilience。每个异步调用跟踪实际进行中的内层 Task；并发重入、越界重放、外层已退出后延迟调用一律拒绝 `aop.invalid_next`。外层返回而内层仍运行时先禁止新调用，等待已启动任务清理，若另有主错保留主错，否则报 `aop.unjoined`。不得以不同线程或未 await 的 Task 脱离调用。捕获 continuations 的状态必须属于本次调用，不能缓存在策略单例内。同步重入和单线程 WASM 上的嵌套回调遵守相同检查。
 
-**流的结束点是枚举终态。** Stream 返回时不取目标，不开启策略。每个返回值仅允许一次枚举，重复报 `aop.consumed`。首次 Move 以枚举器 token 和 Context 建 lease，逐个 Enter，把已成功的非空 exit 压栈，然后才取得目标枚举器。Move 前后检查取消和预算，禁止并发 Move 或并发释放（`aop.busy`），每次最多拉一项，不缓冲。未开始就 Dispose 不触发 Enter。耗尽、失败、取消、主动 break 分别为 Completed、Failed、Canceled、Abandoned，预算耗尽为 Failed。取源、Current 或 Enter 抛错时也退出已经进入的栈。先释放源，再逆序 await 所有 ExitAsync，最后释放 lease。失败时保留第一主错，后续清理异常只交诊断适配器，单独清理失败则整次失败并向外层报告 Failed。完成后的 Dispose 幂等。scope 由入口在整个枚举结束后关闭。
+**流的结束点是枚举终态。** Stream 返回时不取目标，不开启策略。每个返回值仅允许一次枚举，重复报 `aop.consumed`。首次 Move 以枚举器 token 和 Context 建 lease，逐个 Enter，把已成功的非空 exit 压栈，然后才取得目标枚举器。Move 前后检查取消和预算，禁止并发 Move 或并发释放（`aop.busy`），每次最多拉一项，不缓冲。未开始就 Dispose 不触发 Enter。耗尽、失败、取消、主动 break 分别为 Completed、Failed、Canceled、Abandoned，预算耗尽为 Failed。取源、Current 或 Enter 抛错时也退出已经进入的栈。先释放源，再逆序 await 所有 ExitAsync，最后释放 lease。失败时保留第一主错，后续清理异常只交诊断适配器，单独清理失败则整次失败并向外层报告 Failed。完成后的 Dispose 幂等，关闭后再次 Move 返回 false，Current 在没有已交付项时抛 InvalidOperationException。scope 由入口在整个枚举结束后关闭。
+
+### 单值调用的可观察边界
+
+手写和生成入口复用同一链校验。只允许同步链使用 Transaction。异步链或流违规均在 InvokeAsync 或 Stream 调用时拒绝 aop.invalid_chain，流仍延迟到首次 Move 才执行 Enter。流步骤快照在返回可枚举对象前完成，后续修改源列表不起作用。无特性成员走空链，同样执行停止检查和流的单枚举约束。操作名为空、超长或格式不符同样拒绝，不依赖安装编译期插件。
+
+每一层有独立的开放位、已调用次数和当前在途记录。调用 next 在短同步区内检查开放位、重放许可和在途记录并占位，区外再进入 Link 与目标。占位必须先于目标的同步前缀。目标同步抛错、取消、建立链接失败、异步结束都在 finally 释放自建资源后才完成该记录。外层结束先关闭入口，再等待已占位的调用。禁止在同步区内运行用户代码或等待任务。同步 next 只允许发起同步调用的线程在当前栈使用，禁止投递给线程池。单事件循环仍检查在途占位。
+
+- 外层返回时若内层仍在运行，先等到内层清理完成。外层已有异常则保留该对象，否则报 aop.unjoined，迟到的内层错误单独观测。外层直接返回 next 的 Task 属于正常汇合。若内层 Task 早已完成，管道无法从 Task 反推调用方是否实际 await。此时按完成处理，直接丢弃语法交给 KXANA005。使用屏障区分这两个断言，禁止按延时猜测。
+- Resilience 层和更外层见到 Attempt=1。只有其 next 第 k 次合法占位才让之后的步骤读到 Attempt=k。两次尝试都从本层原始 Context 派生，不能串联上次已取消的令牌或更短的局部截止。目标签名本身没有 Attempt 参数，计数由内层 User 步骤记录。同步事务测试用同步、确定次数的测试策略，不能把异步 RunAsync 阻塞在同步事务里。
+- 异步桥按操作静态绑定 CallSpec。无 ReplaySafe 时 MaxAttempts 必须为 1。只读操作的正常返回映射为 Confirmed，已登记的瞬态读取错误映射为 Unknown 和原 KxError，未分类异常原样抛出。写操作须由资源适配器提供派发证明，无证明时记 Unknown，禁止单凭 Retryable 判为 NotSubmitted。最终失败时若错误来自目标，保留最近一次对应的原异常。准入或熔断拒绝时没有 next，桥抛返回的 KxError 所对应的 KxException，不产生 aop.missing_next。
+- 流只在已链接令牌确已取消且收到对应取消时判 Canceled。无关 OperationCanceledException 判 Failed。取到 true 后在同一次 Move 内读取源 Current 一次再检查预算并发布快照，外部多次读取 Current 不重复调用源。源或某层清理第一次失败令尚未退出的所有外层收到 Failed 和该异常。成功退出的层不重入，已有主错或已确定的取消不会被清理异常覆盖。
 
 ## 上游实读 · 2026-12-23
 
