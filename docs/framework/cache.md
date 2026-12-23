@@ -1,0 +1,89 @@
+# Kx.Cache · 有界本地缓存与显式一致性
+
+主包 `Kx.Cache → Kx.Core` 只读已验证身份，提供强类型 API、静态编码边界和显式内存实现。可选 `Kx.Cloudflare.Cache → Kx.Cache + Kx.Cloudflare.Runtime + Kx.Core` 使用 KV。业务数据库、授权结果、扣费、唯一性约束、幂等记录、锁和任务状态不得以缓存为权威。没有隐式多级回填、后台续期或跨实例互斥。
+
+## 公开签名
+
+```csharp
+public enum CacheConsistency { Instance = 0, Eventual = 1 }
+public enum CacheScope { Subject = 0, Tenant = 1, Public = 2 }
+public sealed record CacheKey<T>(string Region, int Schema, string Id,
+    CacheScope Scope = CacheScope.Subject) where T : notnull;
+public readonly record struct CacheRead<T>(bool Found, T? Value) where T : notnull;
+public interface ICacheCodec<T> where T : notnull {
+    string TypeId { get; }
+    byte[] Encode(T value);
+    T Decode(byte[] bytes);
+}
+public interface ICache<T> where T : notnull {
+    CacheConsistency Consistency { get; }
+    Task<CacheRead<T>> GetAsync(CacheKey<T> key, KxContext context);
+    Task PutAsync(CacheKey<T> key, T value, int ttlSeconds, KxContext context);
+    Task RemoveAsync(CacheKey<T> key, KxContext context);
+}
+public interface ILoadingCache<T> : ICache<T> where T : notnull {
+    Task<T> GetOrLoadAsync(CacheKey<T> key, int ttlSeconds,
+        Func<KxContext,Task<T>> load, KxContext context);
+}
+```
+
+主包的 public sealed `MemoryCache<T>(ICacheCodec<T> codec, IClock clock, int maxEntries = 256, int maxBytes = 1048576) : ILoadingCache<T>` 与适配包的 public sealed `KvCache<T>(ICfKv kv, ICacheCodec<T> codec, IClock clock) : ICache<T>` 均约束 T 为 notnull。前者按实例发布，保证同一实例内发布、失效及读快照有确定先后，后者只声明最终一致性，不暴露自动加载。API 的 miss 为 `(false, default)`，必须检查 Found，命中 0 或 false 仍是命中。禁止存 null、异常、流、句柄和凭据。Codec.TypeId 在构造时冻结，消费方提供已注册的静态编码器，同一 Region、TypeId、Schema 只允许单一值契约。结构或编码改变须递增 Schema，旧键自然过期，不尝试反序列化其他版本。
+
+## 物理键、字节格式与时间
+
+1. Region 与 TypeId 均匹配 `[a-z][a-z0-9_.-]{0,31}`，Schema 为正 int，Id 为非空、无控制字符的有效 Unicode 字符串。Id 必须覆盖改变返回值的全部规范输入，不能用不稳定 GetHashCode。组合键由生成的调用方按每个字段的 UTF-8 字节长度十进制、冒号和原文拼接，字段按键成员清单的显式顺序，整型用 invariant 十进制，区分空文本与未提供。禁止未声明输入、格式化日期、本地化大小写折叠和隐式 ToString。组合多字段时 null 表示为 `-1:`。初版生成规则只接 string、int、long 和 bool（`1` 或 `0`），复杂类型必须用显式纯函数输出 Id。
+2. Subject 必须有 SubjectId，包含可空的 TenantId；Tenant 要求 TenantId 非空且允许全租户共读；Public 仅限匿名上下文与全局公开数据。缺失或越权报 `cache.scope`。实际物理键按 `kx1|region|typeId|schema|scope|tenant|subject|id` 拼接，scope 为 0/1/2，最后三段由严格 UTF-8 字节的逐字节小写十六进制构成，空槽用 `-`。Tenant 忽略 subject，Public 两槽均空。先按字节预算计长，最多 512 个 ASCII 字节，不截断、不做 Unicode 规范化，超限、格式错误或未定义枚举报 `cache.key`。编码可逆，禁用秘密及敏感个人信息，部署使用不含业务语义的标识，日志不记录键。
+3. 值布局为四字节 ASCII `KXC1`、8 字节有符号大端写入 Unix ms、8 字节有符号大端过期 Unix ms、Codec 字节。总长 20..65536 字节，超限 `cache.limit`。使用 checked 的 `now + ttlSeconds * 1000L`，本地 TTL 1..86400，KV TTL 60..86400，其余或溢出报 `cache.ttl`，不静默向上取整。写入时刻在编码后、实际提交前读取；过期与写入差应为范围内的整秒。读取检验长度、魔数和时间字段，`now < written` 或 `now >= expires` 视为 miss。不可解码、空返回或非法字段报 `cache.corrupt`，绝不当作默认值。编码器失败报 `cache.codec`。失败不重试，不将原消息输出。
+4. 输入和输出均复制私有字节，读取和每个等待者分别调用 Decode，已返回的可变对象不能改变后续命中。调用前、外部 await 前及读取结果后执行 `context.ThrowIfStopped(clock)`；提交成功不因稍后超时重标失败。宿主明确拒绝归 `cache.provider`，仅明确未提交的瞬态故障标记 Retryable。写或失效在发出后确认丢失报 `cache.unknown`，不声称已撤销。外层组合根只允许在读取 provider 故障时绕过缓存做一次已授权的无副作用查询，不能在写结果不明时重放业务。
+
+## 静态键生成
+
+`Kx.Cache.CacheIdAttribute(params string[] members)` 是可选 public sealed、只用于顶层封闭 sealed class 或 record 的单次标记，含只读 `string[] Members`。传入 1..16 个互异、可读、非索引、无副作用的实例属性名，按**标记中的显式顺序**编码，不受源码调序影响。字段类型限 string、int、long、bool 及其 nullable 形式。Kx.Generators 的 Cache 特性生成同命名空间的 `internal static class <Type>CacheId`，公开静态方法 `string Create(<Type> input)` 返回上文逐字段拼成的 Id。角色 CacheId。空清单、重复或超额报 KXCACHE001，属性不存在、不可访问或类型不支持报 KXCACHE002。生成函数不收主体或租户，隔离槽只由缓存从当前上下文填入。字段增删、次序或类型变更必须提高 Schema。手写键经相同金样验证。
+
+## 逐字节示例和编解码边界
+
+端口的值分两层。Cache 拥有物理键、帧头、大小限制和生命周期。应用提供 `ICacheCodec<T>` 并在组合根按 `(Region, TypeId, Schema)` 注册，要求每个三元组唯一绑定一个 Kx 值类型、一种载荷格式和一份键字段顺序。重复注册即在装配时拒绝。类型、格式与版本只从固定注册表获取，禁止按不受信任的载荷选择 CLR 类型或尝试另一个解码器。内存和 KV 使用完全相同的字节帧。仅当应用选择 JSON 时，应用自己的 codec 才能调用 Kx.Serialization 的静态 DTO 编解码器。主包和 KV 桥都不引用该包。禁止对二进制帧再做 JSON 包装、额外 base64、换行或 BOM。
+
+示例为同一程序集内的消费者声明，`clock` 测试时间为 1000，`context` 的租户为 A、主体为 u。`valueCodec` 是应用注册的 `ICacheCodec<Counter>`，TypeId 为 v。组合根对照固定的 (v, 1) 校验 `Kx.Serialization.IJsonCodec<Counter>.TypeId` 和 Version，失败时拒绝装配。应用实现的适配器只把 Encode 传给 JSON codec，Decode 将传入的私有 byte[] 作为 ReadOnlyMemory<byte> 读取。若通用 JSON codec 接受未知属性，则在本适配器额外验证成员清单。示例的 JSON 载荷仅接受一个名称为 n 的字段，类型为规范十进制字符串，精确映射 Int64，字段缺失、额外字段、重名、前导零、数字 token 和尾随内容均拒绝。
+
+```csharp
+[CacheId("Locale", "Name", "Live", "Limit")]
+public sealed record Filter(string? Locale, string Name, bool Live, int Limit);
+[Kx.Serialization.KxJson("v", 1)]
+public sealed partial record class Counter(long n);
+```
+
+在消费者异步方法中使用以上类型。
+
+```csharp
+var id = FilterCacheId.Create(new Filter(null, "é", false, 12));
+var key = new CacheKey<Counter>("profile", 1, id);
+var cache = new MemoryCache<Counter>(valueCodec, clock);
+await cache.PutAsync(key, new Counter(9007199254740993L), 60, context);
+var hit = await cache.GetAsync(key, context);
+```
+
+类型声明与该消费者放在同一命名空间。每步都可单独比较。
+
+| 位置 | 必须得到的值 |
+| --- | --- |
+| FilterCacheId.Create | `-1:2:é1:02:12`，14 字节，此处 é 为 U+00E9。若改成空 Locale，开头变成 `0:` |
+| 完整物理键 | `kx1\|profile\|v\|1\|0\|41\|75\|2d313a323ac3a9313a30323a3132`，52 字节，表格分隔转义表示实际 ASCII 0x7c |
+| 头部 [0,4)、[4,12)、[12,20) | `4b584331`、`00000000000003e8`、`000000000000ee48`，分别是版本 1、1000 和 61000 |
+| 载荷 [20,44) | `{"n":"9007199254740993"}` 的严格 UTF-8。最后一字节是右花括号 |
+| 命中值 | Found=true，Value.n=9007199254740993L。单项 LRU 预算恰为 96 字节 |
+
+读路径严格按以下顺序分类，物理 KV 无值返回 miss，宿主返回零字节表示有值但帧损坏。短于 20 或大于 65536 的已存帧、魔数不匹配、checked 的过期减写入溢出、TTL 不在所属后端范围或不是整秒，均报 `cache.corrupt`，不进入 Decode。帧头合法后才判时间窗，窗外不调用 Decode。通过才把剩余的全部字节交给同一 codec，必须完整消费。Decode 抛出或返回 null 报 corrupt，不能驱逐 KV 的后来值或自动回源。写路径先验键、作用域、TTL 和非空值，再调用 Encode。空引用或编码异常报 `cache.codec`；字节数为零合法，仅代表 codec 允许的空载荷。超过 65516 字节拒绝写入。Codec 只负责载荷，调用方负责在编码前后检查停止条件。KV 的 NotSubmitted 与 SubmittedUnknown 分别映射 provider 与 unknown。KV 条目旧版本不能凭本地锁或读后删除获得全局一致性。
+
+## 本地状态机
+
+- 构造时要求 maxEntries 在 1..4096、maxBytes 在 20..16777216，超界抛 ArgumentOutOfRangeException。字典索引加双向 LRU，容量按物理键 ASCII 字节数与完整值帧总和计，附加元数据按 maxEntries 另计。命中移到表头，过期直接删除。单项超过总预算报 limit，不连带淘汰其他键。替换先扣除旧项，再从尾部淘汰到两个约束都满足。私有短锁只管索引、链表、不可变帧交换和加载登记，不在锁内解码或调用用户代码。Worker 同样采用同步临界段，不把 await 放进临界段。
+- 每个物理键有一个**当前加载记录**。未命中者在锁内二次检查。若已有同一 KxContext 引用、同一 TTL、同一键的加载，加入现有等待，调用方保证同键同加载语义。此时只运行一次 load，共享停止条件，最多 32 个等待者。同一上下文遇到不同 TTL 的在途记录报 `cache.busy`，不加入、不重复调用。不同上下文即使 TraceId 或租户相同，也绝不共享 Task 和请求 I/O。它们各自执行 load，但不登记为该键的发布者，不回填。所有加载者包括绕过共享的调用都受同一实例 32 个进行中 load 的上限，超限或超额等待者报 `cache.busy`。load 不得递归调用同一加载器，生成的实现只把剩余管道传给 load。
+- 登记加载者在锁外执行并编码。成功后仅当字典中记录仍与其**引用相同**，才在同一个临界段写入和移除登记。Remove 即使键为空也先撤销登记，显式 Put 同样撤销，随后执行删除或替换。加载完成或失败只清除自己的登记，绝不删除后继。撤销时已开始的读允许得到先前结果，后来的读不得加入旧加载。失败、取消、截止、无效值均不回填，清理后才在锁外唤醒等待者。load 原始异常保留。加载委托只能用于当前调用，在请求结束前必须等待加载清理。等待者不能脱离当前上下文延续宿主句柄，独立取消的调用使用不同子上下文。
+- 缓存透明接入点位于 Security、Validation、Idempotency 之后，仅对可复读的单值查询生效。缓存命中不进入下层重试和事务。写成功且已确认提交才触发 Remove，失败不驱逐，写后失效失败用独立事件记录，不能将已提交业务改判失败。需要强一致读的路径直接走权威存储。
+
+## KV 与上游核对 · 2026-12-23
+
+- KV 桥按单次调用使用 `ICfKv.GetAsync(key,context.Cancellation)`、`PutAsync(key,bytes,ttlSeconds,context.Cancellation)`、`DeleteAsync(key,context.Cancellation)`。每个操作至多一次宿主调用。不跨请求复用绑定。[KV 写约束](https://developers.cloudflare.com/kv/api/write-key-value-pairs/) 给出 512 字节键与最短 60 秒 TTL。[一致性说明](https://developers.cloudflare.com/kv/concepts/how-kv-works/) 表明负缓存也会滞后，因此删除完成后仍可能读到旧值。使用业务提供的不可变对象版本作为 Id 的一部分，绝不以 KV 失效保障撤权。写热点和需要条件更新的路径走权威 DO 存储，禁止抽象出虚假的全局 CAS。
+- Spring Framework v7.1.1 [CacheAspectSupport](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/main/java/org/springframework/cache/interceptor/CacheAspectSupport.java) 区分执行前后驱逐。[AbstractCacheAnnotationTests](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/testFixtures/java/org/springframework/context/testfixture/cache/AbstractCacheAnnotationTests.java) 的 `testCacheableSync`、`testEvictException` 对应 CA03、CA05。Kx 采用成功后失效，放弃自动表达式和空值缓存。主线 [6774ccd](https://github.com/spring-projects/spring-framework/commit/6774ccd8e29d35898ef2fa47073e86ade0fc0501) 所查文件与稳定版相同。
+- dotnet/extensions v11.1.0 [DefaultHybridCache.Stampede](https://github.com/dotnet/extensions/blob/ec513f282588f3913b27da41b51bca01c333b3a7/src/Libraries/Microsoft.Extensions.Caching.Hybrid/Internal/DefaultHybridCache.Stampede.cs) 与 [StampedeTests](https://github.com/dotnet/extensions/blob/ec513f282588f3913b27da41b51bca01c333b3a7/test/Libraries/Microsoft.Extensions.Caching.Hybrid.Tests/StampedeTests.cs) 在主线 [c6f509d](https://github.com/dotnet/extensions/commit/c6f509d560aca7c03cf60cd5105046e029a56594) 所查文件相同。`CompletedOldOperationDoesNotRemoveReplacement`、`MutableTypesNeverShareFinalTask` 映射 CA03、CA04。[Worker 请求 I/O 归属](https://developers.cloudflare.com/workers/observability/errors/#cannot-perform-io-on-behalf-of-a-different-request) 使跨请求合并不适用。以上是预定验证项，不能据此声称宿主已通过。

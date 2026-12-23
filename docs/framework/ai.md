@@ -1,0 +1,85 @@
+# Kx.AI · 模型调用、工具协议与用量
+
+一次模型调用产出消息、候选工具调用和用量。调用工具需要显式授权。多轮决策、预算分配和可恢复执行归 [Harness](harness.md)。主包只引用 [Core](core.md) 和 [Streaming](streaming.md)。模型、检索、MCP、用量分别装配。任何 DTO、检查点、日志及错误都不能携带凭证。适配器在当前请求内按已验证身份和配置别名解析用户自带或宿主托管的凭证，端点来自静态配置。
+
+## 公开契约
+
+命名空间同包名。字符串标识用 ordinal。所有列表、字节视图在异步边界前防御性复制一次。JSON 采用严格 UTF-8，拒绝重名键、注释、非有限数、孤立代理项及深度超过 32 的值。
+
+```csharp
+public enum ChatRole { System, User, Assistant, Tool }
+public enum PartKind { Text, Resource, Call, Result }
+public enum Stop { Completed, Calls, Limit, Filtered }
+public enum ToolMode { Pure, Idempotent, Uncertain }
+public sealed record Part(PartKind Kind, string Value, string? Id = null, string? Name = null);
+public sealed record Message(ChatRole Role, IReadOnlyList<Part> Parts);
+public sealed record Tool(string Name, string Description, string SchemaJson, ToolMode Mode);
+public sealed record Model(string Provider, string Name, int Window, bool Streaming,
+    bool Tools, bool JsonOutput, bool Resources);
+public sealed record Request(string OperationId, Model Model, IReadOnlyList<Message> Messages,
+    IReadOnlyList<Tool> Tools, int MaxOutput, string? OutputSchemaJson = null);
+public sealed record Tokens(long? Input, long? Output, long? CachedInput);
+public sealed record Reply(Message Message, Stop Stop, Tokens Tokens);
+public sealed record Update(int Index, Part? Part = null, Stop? Stop = null, Tokens? Tokens = null);
+public interface IModelClient {
+    Task<Reply> CompleteAsync(Request request, KxContext context);
+    IAsyncEnumerable<StreamEvent<Update>> StreamAsync(Request request, KxContext context);
+}
+public interface IModelRouter { IModelClient Select(Model model, KxContext context); }
+public interface IToolPolicy { Task<bool> AllowAsync(Tool tool, Part call, KxContext context); }
+public interface IToolCatalog {
+    IReadOnlyList<Tool> Definitions { get; }
+    Task<Part> InvokeAsync(string operationId, Part call, KxContext context);
+}
+public interface IEmbedder {
+    Task<IReadOnlyList<ReadOnlyMemory<float>>> EmbedAsync(
+        Model model, IReadOnlyList<string> texts, KxContext context);
+}
+public sealed record Hit(string Id, float Score, string Reference);
+public interface IRetriever {
+    Task<IReadOnlyList<Hit>> SearchAsync(string index, ReadOnlyMemory<float> vector,
+        int limit, KxContext context);
+}
+public interface ITokenObserver {
+    Task RecordAsync(string operationId, long atUnixMs, Model model, Tokens tokens, KxContext context);
+}
+```
+
+* 主包提供 `ModelRouter(IReadOnlyList<(Model Model, IModelClient Client)> routes)`。按 `(Provider,Name)` 唯一索引，能力须完整匹配部署清单，客户端不得扩大能力。重复注册抛 ArgumentException。未知模型、输出上限不在 1..Window、请求含不支持的工具/流/结构化输出/资源，均在出网前报 `ai.unsupported`。单次选路，不因超时、限流或部分响应切换供应商。服务拥有客户端，调用只释放响应和枚举器。
+* 允许首条 System，后续 User/Assistant 非空，Tool 消息只能回应紧邻 Assistant 提出的调用，逐个按顺序返回且下一次推理前无待回应项。Text 的 Value 为文本，Resource 仅允许配置中授权的对象引用。两者的 Id、Name 为空。Call 仅出现在 Assistant，Result 仅出现在 Tool。两者均要求 Id、Name 和单个完整 JSON 对象 Value。按本轮 Id 唯一匹配结果。请求总长 ≤ 1 MiB、最多 128 条消息、每次最多 16 个工具声明及 8 个调用，工具参数或结果各 ≤ 64 KiB。越界 `ai.limit`，形状错误 `ai.invalid`。
+* 主包提供 `[KxTool(string name, string description, ToolMode mode)]` 对应的 `KxToolAttribute`。仅允许静态非泛型、可访问的 `Task<TOut> Method(TIn input,string operationId,KxContext context)`。TIn/TOut 为封闭 record，schema 以属性声明名按 ordinal 排序，非 nullable 必填，nullable 可缺省或 null。支持 string、bool、int、嵌套 record、上述类型一维数组，禁止额外属性、引用循环和运行时多态。工具名 `[A-Za-z][A-Za-z0-9_-]{0,63}`，重复、签名错误、schema 不支持分别报 KXAI001/002/003。由 [Generators](generators.md) 读用户声明生成 `Kx.AI.Generated.ToolCatalog(IToolPolicy policy)`、schema、静态编解码与按名分发。手写目录须走同一契约测试。不得从另一生成器输出发现模型。每个静态类只生成一个角色 ToolInvoker，程序集级 ToolCatalog 独立汇总工具名称，修改 DTO 不重发其他类的 Invoker。
+* 仅当请求声明和已装配目录都含相同定义，完成参数解码并通过本次 `IToolPolicy`，才按已验证名称分发。未知、拒绝或策略缺失报 `ai.denied`，未执行。模型请求不能设置 ToolMode。Pure 仅计算，Idempotent 要求供应商按 operationId 原子去重和查询，其他一律 Uncertain。工具失败不把原始异常传回模型。结构化输出用同一 schema 子集验证，超集在请求前报 `ai.unsupported`，回复不匹配报 `ai.protocol`。
+
+## 流和失败边界
+
+1. 每条流单消费，首次 MoveNext 才出网。枚举取消通过 `KxContext.Link` 合并，每次 I/O 前后检查 `ThrowIfStopped`，finally 释放上下文租约及响应。Sequence 从 1 开始连续，Cursor 为 null。背压采用逐次 pull，禁止提前拉完上游。
+2. `ai.text` 按非负 Index 追加 Text，`ai.part` 写入独立资源或已完成的 Call。分片参数只在适配器内按供应商 slot 汇集，收到明确完成标志并完整解码后发一次 Call，不把增量当作调用。支持交错 slot，最终按连续 0..n-1 组装。若同槽类型改变、同 Id 重复、额外候选或消息、参数截断、结束后还有数据，报 `ai.protocol`。限制 128 槽，响应累计 ≤ 1 MiB。完整调用也须等整轮成功后才可交付执行。
+3. 只在确认上游结束后发唯一 `ai.finish`，Index=-1、Part=null、Stop 与 Tokens 非空，随后正常结束。Calls 必须存在完整调用，Completed 禁止调用。Limit、Filtered 不交付工具。空 EOF 或缺结束标志为 `ai.protocol`，消费者提前退出释放资源，不补成功。stream 与 complete 共享归一化校验。取消遵循 Core，超时沿用 Core 代码。429 映射 `ai.rate_limited`，已发送而状态不明映射 `ai.unknown`，均不自动重试。仅明确未接受的限流可标 Retryable。
+4. 用量按单次 operationId 合并。主包以 `ObservedModelClient(IModelClient inner, ITokenObserver observer, IClock clock)` 装饰选中的客户端，出网前读取一次时钟，持久调用随原始请求保存这一时刻，补录沿用原值。增量 checked 相加，快照取最后一次，供应商编码模式在部署清单固定，禁止混用。负数、溢出、CachedInput 大于已知 Input 为协议错误，缓存命中已包含在输入内。未知字段保留 null。**每次出网结束最多一次观察回调**，响应正常完成时仅上报已知权威计数，其他为 null。中断时本地记录当前缺测状态，不把未完成计数写成最终观测；恢复时使用完整权威数据补录，避免同键异值。回调失败不得重放模型调用，由外层记为缺测。需要可靠计量时从持久化响应派生同一键补录。
+5. Embedding 每批 1..32，维度用部署清单的 1..4096 正整数，输入输出位置一一对应，验证向量长度及有限值。检索按已验证租户隔离索引命名空间，未配置隔离拒绝，limit 1..50。只支持越大越相似的分数，降序后按 Id ordinal 打破平局，重复 Id 和越界结果为协议错误。不得先读全局候选再过滤租户。
+
+## 独立适配包与发布隔离
+
+| 包及直接依赖 | 入口和行为 |
+|---|---|
+| Kx.AI.Microsoft → AI、Core、Streaming、Microsoft.Extensions.AI.Abstractions 11.1.0 | `MicrosoftModelClient(Microsoft.Extensions.AI.IChatClient client)` 实现 IModelClient，借用客户端，映射 GetResponseAsync / GetStreamingResponseAsync、ChatMessage/ChatOptions、TextContent、FunctionCallContent、FunctionResultContent 与 UsageDetails。工具只发声明，不启用自动调用。只接单 Assistant 消息，拒绝未知内容和不支持的结构化选项。 |
+| Kx.AI.Mcp → AI、Core、ModelContextProtocol.Core 2.5.0 | `McpToolCatalog(McpClient client, IReadOnlyList<Tool> allowed, IToolPolicy policy)` 借用请求级客户端。Definitions 返回已批准清单。调用前用 ListToolsRequestParams 逐页核对授权后的同名 schema，最多 16 页/256 项，游标环、重名和变更均拒绝，再经策略以 CallToolRequestParams 调用一次。仅接受 complete 且非 isError 的 structuredContent 对象或单个文本块包装为 `{"text":...}`。input_required 映射 `ai.input_required`，不自动同意。 |
+| Kx.AI.Cloudflare → AI、Core、Streaming、Cloudflare.Runtime | `CloudflareClient(ICfAi binding, string? gateway)` 实现 IModelClient、IEmbedder、IRetriever。按 [Runtime](cloudflare.md) 的 RunAsync 映射 messages/max_tokens/stream 与 embedding text，QueryAsync 映射向量、namespace、topK。Gateway 只传配置别名。ICfBody 以 8 KiB 分块读取至 0 并异步释放。首个文本模型锁定 `@cf/meta/llama-3.1-8b-instruct` 的文本子集，按 response 字段和 SSE data JSON + [DONE] 处理，embedding 读 data，向量查询读 matches，能力未经实测保持关闭。 |
+| Kx.AI.Usage → AI、Core、Usage | `TokenObserver(IUsageSink sink, string account, string region)` 实现 ITokenObserver，按 [Usage](usage.md) 发观测。Provider、Sku 分别来自 Model.Provider、Name，Account 和 Region 来自构造参数，Unit=token，EventId=operationId，AtUnixMs=atUnixMs，Source=Measured。先写 ai.output，再在命中和总输入均已知时写 ai.input、ai.cached，否则写 ai.input_total。正常完成时供应商未提供的维度仍用 null 保存，不能事后拿推算值改写。每个维度独立幂等，部分失败只按原字段重放。已知命中时 input 只记未命中数，未知时保留总量并禁用差价估算。 |
+
+MCP 使用 [2026-07-28 版本](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) 的 Streamable HTTP，客户端显式选版，先 server/discover 验证 tools 能力。请求逐条带 protocolVersion、clientInfo、clientCapabilities 元数据，核对 HTTP 版本头。禁止隐式降级、stdio 子进程和任意回调，协商版本不符拒绝。关闭响应只能表示客户端取消。适配包若在 NetWasm 或 .NET 12 WASI 上不能通过运行测试，只关闭该组合，主包不得引入 SDK。离线测试用录制协议或假传输。[Workers AI 绑定](https://developers.cloudflare.com/workers-ai/configuration/bindings/) 在开发模式仍可能远程收费，默认不发起真实请求。
+
+## 编码与适配器版本
+
+* 模型协议与工具 DTO 分层。供应商字段按固定适配器版本解码，不对外发送内部 Request。Cloudflare 文本子集仅接受 System、User、Assistant 的单个 Text，出站 body 固定为 messages（逐项小写 role 与 content）、max_tokens、stream。禁止把其他内容拼入文本。非流式 response 对应一条 Assistant Text。流式仅接受 event-stream 的 data，允许 LF/CRLF、冒号注释、空行分隔，同行只去冒号后一个空格，多行 data 用 LF 连接。增量 UTF-8 解码器必须跨块保存未完成字符，EOF 时冲刷并校验。每个事件上限 65536 字节，终止标记后除注释和空行外只允许 EOF。每个有效 response 非空值按 Index=0 追加，唯一 [DONE] 后要求干净 EOF；工具和结构化输出使用独立能力位。
+* 静态工具 schema 以 JSON Schema 2020-12 的 object 子集表达，顺序为 type、properties、required、additionalProperties。字段名和 required 用相同 ordinal 排序。int 明确 minimum=-2147483648、maximum=2147483647，拒绝小数、指数及带引号数字。数组为 type 和 items。nullable 的 type 写为原类型与 null 的数组，可缺省，缺省解码成 null，输出总写字段。仅对输入对象忽略字段顺序，属性名解转义后按 ordinal 查重。新 schema 需换定义版本且在重新授权前不能重用旧目录。远端 MCP schema 对象递归按键排序后比对，数组顺序保留，未支持的约束或引用直接拒绝，不执行降级校验。
+* 对照与持久化用 AI 格式 1。唯一 envelope 为 `{"v":1,"kind":"reply","value":...}`，kind 枚举 request、reply、update、tokens。value 为上面对应 record，按构造参数顺序、首字母小写，空值写 null，枚举大小写如声明，Int64 十进制字符串，Int32 JSON 整数。Part 中 JSON 参数先按 schema 重新编码为紧凑对象，再转义为外层 Value 字符串。文本 UTF-8 无 BOM，无空白及尾 LF，仅转义双引号、反斜线和 U+0000..001F，控制字符用小写四位十六进制。嵌入 Harness 时由其版本 1 绑定此 value，无第二个 envelope。内部未知枚举、缺键、重复键、额外字段、超限或版本错配一律 ai.protocol。读取旧版仍使用旧版静态 schema，模型或工具版本不存在时明确暂停，禁止用新版重新解释待执行参数。外部协议允许其规范定义的无关元数据，不透传进内部模型。
+* 仅完成且持久化的 Reply 可用于重放。持久用量工作项一次性记录 operationId、原始 atUnixMs、account、region、provider、sku、Tokens 和逐维度确认位。按固定顺序写，只有 Inserted 或 Duplicate 才设置该位，崩溃重读未确认项时沿用同一主键与字节。冲突暂停核对，全部写完才确认工作项。实时 observer 为尽力通知，不能代替可靠写入。半个 Update 流不构造新的请求补齐。
+
+## 2026-12-23 参考与测试映射
+
+以下是拟实现测试，源码链接为当日开发分支快照，标签指向独立稳定提交。只复用协议和行为，不复制上游测试实现。
+
+* Spring AI [v2.1.1](https://github.com/spring-projects/spring-ai/tree/1f43782107aecddd1cb164a3bafc8c5cab62c527) · [main `5108ce58ca02`](https://github.com/spring-projects/spring-ai/tree/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc)（Apache-2.0）。[ChatClient](https://docs.spring.io/spring-ai/reference/chatclient/index.html) 的调用/流式入口与 [MessageAggregator.java](https://github.com/spring-projects/spring-ai/blob/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc/spring-ai-model/src/main/java/org/springframework/ai/chat/model/MessageAggregator.java) 的槽位合并对应 AI-02，参考 [MessageAggregatorTests.java](https://github.com/spring-projects/spring-ai/blob/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc/spring-ai-model/src/test/java/org/springframework/ai/chat/model/MessageAggregatorTests.java) 的 indexedDeltasMergeByIndexInIndexOrder 和 toolCallDeltasWithoutTheCompleteCallDoNotAggregateToAToolCall。AI-03 对照 [DefaultToolCallingManager.java](https://github.com/spring-projects/spring-ai/blob/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc/spring-ai-model/src/main/java/org/springframework/ai/model/tool/DefaultToolCallingManager.java) 与 [DefaultToolCallingManagerTests.java](https://github.com/spring-projects/spring-ai/blob/5108ce58ca0295e3c0d6bf77ec6f5e5b26a850fc/spring-ai-model/src/test/java/org/springframework/ai/model/tool/DefaultToolCallingManagerTests.java) 的 whenToolCallbackFallbackIsDefaultThenUnlistedToolIsRejected，WASM 不采用阻塞调度器。
+* dotnet/extensions [v11.1.0](https://github.com/dotnet/extensions/tree/ec513f282588f3913b27da41b51bca01c333b3a7) · [main `c6f509d560ac`](https://github.com/dotnet/extensions/tree/c6f509d560aca7c03cf60cd5105046e029a56594)（MIT）。[IChatClient.cs](https://github.com/dotnet/extensions/blob/c6f509d560aca7c03cf60cd5105046e029a56594/src/Libraries/Microsoft.Extensions.AI.Abstractions/ChatCompletion/IChatClient.cs)、[RoutingChatClientTests.cs](https://github.com/dotnet/extensions/blob/c6f509d560aca7c03cf60cd5105046e029a56594/test/Libraries/Microsoft.Extensions.AI.Abstractions.Tests/ChatRouting/RoutingChatClientTests.cs) 的 Create_DoesNotReselectAfterFailure → AI-01。对照 [ChatResponseUpdateExtensionsTests.cs](https://github.com/dotnet/extensions/blob/c6f509d560aca7c03cf60cd5105046e029a56594/test/Libraries/Microsoft.Extensions.AI.Abstractions.Tests/ChatCompletion/ChatResponseUpdateExtensionsTests.cs) 的多消息边界 → AI-04，超出单候选明确拒绝。已核对 [NuGet 11.1.0](https://www.nuget.org/packages/Microsoft.Extensions.AI.Abstractions/11.1.0) 的 net10/net11 资产与仓库提交。
+* MCP C# SDK [v2.5.0](https://github.com/modelcontextprotocol/csharp-sdk/tree/4e4544d127659e0966aeaa404c12932cc0e1572f) · [main `09dafc9c8723`](https://github.com/modelcontextprotocol/csharp-sdk/tree/09dafc9c8723554f30367daea8fb036b050dfcda)。[McpClient.cs](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/src/ModelContextProtocol.Core/Client/McpClient.cs)、[July2026ProtocolConnectionTests.cs](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/tests/ModelContextProtocol.Tests/Client/July2026ProtocolConnectionTests.cs) 与 [July2026ProtocolListMetaEmissionTests.cs](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/tests/ModelContextProtocol.Tests/Client/July2026ProtocolListMetaEmissionTests.cs) 的 Client_ListTools_NoOptions_EmitsRequiredMeta → AI-05。[NuGet 2.5.0](https://www.nuget.org/packages/ModelContextProtocol.Core/2.5.0) 对 net10/net11 引入 AI.Abstractions 11.1.0、Logging.Abstractions 11.0.1，包声明 Apache-2.0，仓库 [LICENSE](https://github.com/modelcontextprotocol/csharp-sdk/blob/09dafc9c8723554f30367daea8fb036b050dfcda/LICENSE) 另记历史 MIT 贡献。发布独立核对依赖和许可。

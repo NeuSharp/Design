@@ -58,6 +58,15 @@ class Routes(unittest.TestCase):
         self.assertTrue(run.select(changes, set(changes[:-1])))
         self.assertEqual(run.select(changes[:-1], set(changes[:-1])), {})
 
+    def test_framework_rename_routes_both_sides(self):
+        import framework
+        base = self.commit("docs/framework/core.md")
+        self.git("mv", "docs/framework/core.md", "docs/framework/sqlite.md")
+        tip = self.commit("docs/framework/sqlite.md")
+        paths = run.changed_paths(self.root, "pull_request", base, tip)
+        self.assertEqual(framework.changed_modules(paths), ["core", "sqlite"])
+        self.assertIn("framework", run.select(paths, {"docs/framework/sqlite.md"}))
+
     def test_branch_creation_and_wrong_head(self):
         event = {"ref": "refs/heads/topic", "before": "0" * 40, "after": self.base}
         bounds = self.event("push", event)

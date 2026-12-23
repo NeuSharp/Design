@@ -1,0 +1,88 @@
+# Kx.SignalR · JSON Hub 协议与可休眠连接
+
+## 兼容范围与证据
+
+`Kx.SignalR → Kx.Core`。支持标准 [Hub Protocol](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/docs/specs/HubProtocol.md) 的 JSON v1，WebSocket Text，服务端和客户端均可调用、返回单值或错误，支持服务端流、客户端上传流、通知、组播、取消和普通重连。Kx.Http 的 SSE 是独立端点。明确拒绝 MessagePack、Hub 的 SSE/Long Polling 降级、stateful reconnect、Ack/Sequence 和连接内刷新认证扩展。这些能力没有被隐式协商。独立部署可只开放 WebSockets 直连。默认也提供 [negotiate v1](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/docs/specs/TransportProtocols.md)。
+
+2026-12-23 核对 [NuGet Client 11.0.1](https://www.nuget.org/packages/Microsoft.AspNetCore.SignalR.Client/11.0.1) 与 [npm 11.0.0](https://www.npmjs.com/package/@microsoft/signalr/v/11.0.0)。GitHub Releases 的 latest 标记指向维护版 10.0.16，本轮稳定 .NET 依据 NuGet 与 [v11.0.1 tag](https://github.com/dotnet/aspnetcore/tree/eaa350d1b3433cb72cdc1c80529274914e73374e)。[JS](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/ts/signalr/src/HubConnection.ts#L249-L259) 与 [.NET](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/clients/csharp/Client.Core/src/HubConnection.cs#L535-L548) 在关闭 stateful reconnect 时使用握手 v1。不能只看 JsonHubProtocol.version 常量。主线 [JSON parser](https://github.com/dotnet/aspnetcore/blob/115002ae995bb61bf4e25b725a6be81e88355207/src/SignalR/common/Protocols.Json/src/Protocol/JsonHubProtocol.cs) 比稳定 tag 多重名属性检查，Kx 固定拒绝重名。参考 [DefaultHubDispatcher](https://github.com/dotnet/aspnetcore/blob/115002ae995bb61bf4e25b725a6be81e88355207/src/SignalR/server/Core/src/Internal/DefaultHubDispatcher.cs) 追踪可取消调用，不能推断所有旧客户端都会发送单次调用取消帧。
+
+## 公开签名和边界
+
+命名空间 Kx.SignalR。argumentsJson 为完整 JSON 数组，itemJson/resultJson 各为单一 JSON 值，null 引用表示没有 result，字符串 `"null"` 表示 JSON null。宿主端负责 HTTP 升级与实际凭据。Kx.SignalR 不引用任何 HTTP、Cloudflare、Streaming 或 ASP.NET 包。
+
+```csharp
+public sealed record HubCall(string ConnectionId, string Target, string? InvocationId,
+    string ArgumentsJson, IReadOnlyList<string> StreamIds);
+public interface IHubOutput
+{
+    Task SendAsync(string record, KxContext context);
+    Task CloseAsync(int code, string reason);
+}
+public interface IHubExchange
+{
+    IAsyncEnumerable<string> Upload(string streamId, KxContext context);
+    Task YieldAsync(string itemJson, KxContext context);
+}
+public delegate Task<string?> HubHandler(HubCall call, IHubExchange exchange, KxContext context);
+public delegate Task<KxContext> HubAdmission(HubCall call, string operation,
+    KxContext context);
+public sealed record HubMethod(string Target, string Operation, bool Streams,
+    int UploadCount, HubHandler Handler);
+public interface IHubDirectory
+{
+    Task<bool> ReserveAsync(string connectionId, string id, KxContext context);
+    Task SetMembershipAsync(string connectionId, string group, bool member, KxContext context);
+    Task<IReadOnlyList<string>> MembersAsync(string group, KxContext context);
+    Task RemoveAsync(string connectionId, KxContext context);
+}
+public sealed class HubSession : IAsyncDisposable
+{
+    public HubSession(string connectionId, IReadOnlyList<HubMethod> methods,
+        HubAdmission admit, IHubDirectory directory, IHubOutput output, IClock clock);
+    public Task ReceiveAsync(ReadOnlyMemory<byte> textUtf8, KxContext context);
+    public Task TickAsync(KxContext context);
+    public Task NotifyAsync(string target, string argumentsJson, KxContext context);
+    public Task<string?> InvokeClientAsync(string target, string argumentsJson, KxContext context);
+    public byte[] Snapshot();
+    public void Restore(ReadOnlyMemory<byte> snapshot);
+    public ValueTask DisposeAsync();
+}
+```
+
+HubSession 用匿名上下文调用 HubAdmission，调用身份仅允许验证通过后绑定一次。目录是受信任的宿主边界。先核验上下文所属租户与连接绑定。ReserveAsync 原子保留入站 ID，直到 RemoveAsync 或会话过期，重复返回 false。目录禁止跨租户查询。组键为已验证租户、Hub 路径、逻辑组名的长度前缀组合。每次加入、组播均重新授权，幂等移除；最多 32 组/连接、256 成员/组，超限拒绝 `signalr.capacity`。枚举复制排序快照，逐连接校验仍在组且仍有权限后串行 NotifyAsync，单连接失败独立记录，不能据此重发整组。通知只保证宿主接受写操作。
+
+显式 HubMethod[] 是运行时注册面。可选源生成用 `HubEndpointAttribute(string target, string operation, bool streams = false, int uploadCount = 0)` 标记静态 HubHandler 同签名方法。特性为 public sealed，只标一次，构造参数对应同名 PascalCase 只读属性。以角色 HubMethods、所有者 @assembly 生成 `Kx.Generated.HubMethods.Create() → HubMethod[]`。重复 target 忽略 ASCII 大小写报 KXSIGNALR001，签名、命名和上传数错误报 KXSIGNALR002。target 为 1..128 个 ASCII 字母、数字、点、下划线和连字符。执行按原名 ordinal 匹配。RPC 直接生成 HubMethod，无需再次扫描生成文件。
+
+## 连接与调用状态机
+
+1. **升级**。先校验 Origin 与显式应用允许列表，原生非浏览器客户端允许缺省 Origin，使用独立受信任凭据。浏览器遵循[官方选项](https://learn.microsoft.com/aspnet/core/signalr/configuration)并仅在 TLS 的目标 WebSocket 路径读取 `access_token`，绝不写查询到日志。POST /hub/negotiate?negotiateVersion=1 先认证，返回 no-store 的 `{"negotiateVersion":1,"connectionId":"…","connectionToken":"…","availableTransports":[{"transport":"WebSockets","transferFormats":["Text"]}]}`。请求版本 >1 降至 1，缺省或 0 返回 200 的 error 对象。宿主用经过验证的安全随机源签发独立一次性连接句柄，30 秒有效，存储绑定到主体、租户与路径。GET /hub?id=… 原子消费句柄并复验身份，重放、超期、归属错误统一 404。无 id 的直连按新连接验权。禁用隐式从错误句柄降级直连。缺少升级头返回 426。过期需新连接。
+2. **AwaitHandshake**。15 秒内仅接受 `{"protocol":"json","version":1}` 后接单字节 RS=0x1e。成功回 `{}<RS>`，错误回 `{"error":"signalr.handshake"}<RS>` 后关 1002。文本按 RS 切，残帧保留至下次输入，握手限 4096 字节、其余每记录 32768 字节，均不含 RS，单次输入最多 256 KiB，记录总数至多 64。每记录严格 UTF-8、单个对象、最大深度 32。字段可调序，拒绝重复协议字段、非法必需字段或未知 type，额外 JSON 属性跳过，headers 仅接受字符串字典且不用作身份。超限 1009，二进制 1003，协议错误 1002，非法 UTF-8 1007。
+3. **Open**。一条连接最多 8 个活动调用。type=1 Invocation 要求 target 和 arguments，invocationId 可缺，缺即通知且不回 Completion。type=4 StreamInvocation 必有 ID。每个来自调用方的 ID 为非空可打印 ASCII，至多 64 字节，连同 streamIds 占本方向 ID 空间。先 ReserveAsync，重复为协议错误。连接累计 4096 个 ID 后主动发 Close 允许重连。反方向 ID 独立，服务器使用 s 加递增十进制计数。未注册目标、返回形态错误、参数错误、过载分别为 `signalr.unknown`、`signalr.shape`、`signalr.arguments`、`signalr.capacity`。映射为该 ID 的 type=3 错误，无 ID 仅记脱敏诊断。
+4. **分派**。对每次调用创建新匿名上下文，经 HubAdmission 取得新已验证上下文，按 Core.Link 叠加本次取消 token，独立 scope 覆盖整个调用与流。输入接收只串行解析和登记，不能跨业务 await 持锁。将已开始的任务纳入当前 ReceiveAsync 返回任务，先解析同批后续控制记录再等待任务，后来的 ReceiveAsync 也能推进取消、上传和客户端结果。禁止 fire-and-forget。按记录顺序保留 ID，业务可以并发完成，每方向每连接仅一个实际 writer。等待发送至多 16 帧和 65536 字节，任一溢出关闭 1013。每次向受保护流写项之前，从当前 TraceId、Cancellation、DeadlineUnixMs 重建匿名上下文，经同一 HubAdmission 重新授权，比较主体和租户，拒绝身份切换，保留当前预算上限。仅传入已检查语法的 HubCall，资源标识的绑定必须与执行共用。客户端结果需要宿主支持重入事件，不具备时在调用前报 `signalr.unsupported`。
+5. **流与完成**。type=2 StreamItem 每次一项，type=3 Completion 中 result 与 error 互斥，流完成二者皆无或只有 error。普通结果由 HubHandler 返回，流式 handler 只可 YieldAsync 且最终返回 null 引用。上传 streamIds 次序对应声明顺序，最多 4 条，每条至多 16 项且 65536 字节，满则取消所属操作，报 `signalr.overflow`，不阻塞控制帧。入站 2/3 必须对应上传或服务器发出的客户端调用。客户端返回 error 只暴露 `signalr.client_error`。客户端结果等待上限 30 秒或更短父预算，超时终止该连接，防止把迟到结果归给新调用。双向表按方向和消息角色分开，服务器发出的 s 前缀与上传 ID 可能冲突，上传注册与出站选号均检查入站 Completion 路由表，歧义拒绝。
+6. **取消**。type=5 未知 ID 忽略，已知则标记 cancelling、触发一次取消、丢弃未交给宿主的待发项，等待清理。非流调用若已提交保留真实结果，否则协作终止返回 error=signalr.cancelled。流取消回无错误 Completion。竞争完成与取消用单个终态门，Completion 用仍有效的连接写令牌，不复用已取消的调用令牌。断开后不再写。业务 KxException 仅透传公开白名单码，其他为 signalr.internal。已交给宿主的字节无法撤回。
+7. **活跃与关闭**。type=6 Ping 不进业务，常驻模式空闲写满 15 秒发 Ping，收到任意合法帧刷新读时钟，读空闲达 30 秒关闭。宿主每秒 TickAsync 推进时间条件。type=7 Close 或断线进入 Closing，取消在途、等待释放，移除目录，幂等进入 Closed。协议/权限错误不允许重连，暂时性关闭发 allowReconnect=true。断线重连必须使用新 connectionId、新授权和重新加入组，不重放调用。可恢复流通过业务游标重开。
+
+## Cloudflare Hibernation
+
+`Kx.Cloudflare.SignalR` 引用 Core、SignalR、Cloudflare.Runtime。静态 `CfHubBridge.Attach(ICfSocket socket) → IHubOutput`，`Save(ICfSocket socket, HubSession session) → void`，`Restore(ICfSocket socket, HubSession session) → void`。通过 ICfSocket.SendTextAsync/CloseAsync/SaveAttachment/LoadAttachment 转接，不跨事件复用 Worker 请求对象。组合根的会话目录须支持原子预留、持久组映射和会话到期清扫，按房间或租户路由同一 DO，不在 SignalR 引入数据库依赖。
+
+* 使用 DO.acceptWebSocket 与 getWebSockets。SharpFlare [v0.2.1](https://github.com/sebastienros/SharpFlare/releases/tag/v0.2.1) 后的 [主线 State](https://github.com/sebastienros/SharpFlare/blob/1563d5dfddf7e2db95367013ff80c7eaae3db9f2/src/SharpFlare/Bindings/CfDurableObject.cs) 和 [CfWebSocket](https://github.com/sebastienros/SharpFlare/blob/1563d5dfddf7e2db95367013ff80c7eaae3db9f2/src/SharpFlare/CfWebSocket.cs) 可见接受、枚举和发送，后者没有公开 attachment 方法。由宿主桥补齐并在真实 Worker 验证。失败禁用休眠，不能拿普通 Accept 替代。
+* 仅在 Open、无残帧、无在途调用、无等待写入时 Snapshot。忙则 `signalr.busy`，不得挂起正在运行的调用。进入忙态前先使旧快照失效。快照为 UTF-8 JSON，字段 v=1、connectionId、protocol=1、nextServerId、expiresUnixMs。上限 1024 字节，不保存 token、授权结论、Scope、任务、真实用户内容。expiresUnixMs 固定连接创建后 1 小时，身份过期或撤销更早生效。Load 后核对版本、连接、存活目录与有效期，重新取受控会话；恢复失败关闭要求新握手，不执行之前的副作用。新匿名上下文和逐次授权是恢复必经路径。
+* 休眠仅在空闲 Open 暂停 Tick，不保持定时器。使用独立 DO，客户端 Ping 到达后由已握手会话应答一次 type=6。此举会唤醒 DO。未在握手前启用 [DO 全局 auto-response](https://developers.cloudflare.com/durable-objects/api/state/#setwebsocketautoresponse)，避免把无效首帧当合法 Ping。自动响应仅作独立计费对照探针，不默认启用。客户端持续单向发送而无 Ping 时，收到入站记录且自上次写满 15 秒即补 Ping。空闲时依赖客户端超时与下次事件清扫，不保证服务端精确 30 秒清理。
+* [休眠附件](https://developers.cloudflare.com/durable-objects/best-practices/websockets/#extended-methods) 只随健康连接存续。[关闭约定](https://developers.cloudflare.com/workers/runtime-apis/websockets/#close-behavior) 要求休眠 socket 在收到对端 Close 时完成应答；1006 不回送。合法关闭原因至多 123 UTF-8 字节。宿主 send 返回不证明对端收到，无法对 WebSocket 流提供持久交付。
+
+## JSON 与 Hub 的双重约束
+
+协议解码器只识别控制字段。按 UTF-8 原字节分 RS，统计的是未转义前在线路上实际出现的字节。完整记录再用严格读取器校验，单个有效 JSON 对象，不接受 BOM、尾随第二个对象、注释、重复控制键或大小写替代。必须按解码后的字段名判断重复。字符串中的 `\u001E` 是六个 ASCII 字节，不是 RS。解析时保存 arguments、item、result 的原始字节范围，完成结构和 ID 检查后再交给对应 handler 绑定。不得把 `string ArgumentsJson` 整体作为 JSON 字符串写入。仅在跨 await 保存输入时复制有效范围，不保留对宿主缓冲的引用。来自独立 Serialization 的适配只处理 payload，不参与握手、Hub 头、ID 或 WebSocket 帧解析。
+
+| 类型 | 入站严格要求 | 出站协议结果 |
+| --- | --- | --- |
+| 1、4 | target 是非空字符串，arguments 是数组，streamIds 缺省或一组互异字符串。4 必须有 ID。1 不带 ID 才是通知 | 无 ID 的失败不回 Completion。已识别的调用参数个数或 DTO 错误只影响当前调用；缺少 arguments 之类的帧错关闭 |
+| 2 | 必须有 ID 和 item，显式 null 交给目标可空性判断。严格检查上传所属调用是否仍活跃 | 每个结果一个独立 StreamItem，禁止以 result 数组替代多项 |
+| 3 | ID 必需，error 必须是非空字符串。以字段存在位区分 null 和缺失。result 与 error 不得同时出现，即使 result 为 null | Void 或正常流终止均无 result；已发流项后再收带 result 的 Completion 是协议错 |
+| 5、6、7 | 5 必须有 ID，6 只有 type，7 的 error 为可选字符串、allowReconnect 为可选 bool | 协议错误不会触发自动重试。保留的其他消息类型不在本次兼容范围 |
+
+已知字段出现在不适用的帧时拒绝；扩展属性在通过结构与重名检查后忽略。Hub 顶层结构错误为 1002，DTO 字段在语法有效但类型错误、越界或重复时由绑定层给出对应错误 Completion。通知不发错误响应。外发统一先校验完整记录，再一次性追加 RS。超限时若尚能安全发送小帧，给当前 ID 回 error=signalr.capacity，不能再发送超大原值，控制帧也不可发送时关闭 1009。发送成功是宿主接受写入的观察值，不能计作消费确认。
+
+**休眠期间的事件归属。** 连接 ID、方法表和快照可复用。ICfSocket 仅在当前宿主事件的借用期可用，IHubOutput 为按事件绑定的转发器。入站解析和取消表绑定会话，待处理调用各自拥有原事件的写出能力。其他事件可触发取消标记，不得替另一事件使用旧句柄写入。所有在途处理完成后才允许保存新快照。旧快照失效使用零长度附件，Restore 遇到零长度必须拒绝。缺少事件内重入或句柄重取能力时，受影响的实时能力在该宿主关闭。

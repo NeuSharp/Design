@@ -1,0 +1,77 @@
+# Kx.Reliability · 提交、去重与副作用恢复
+
+直接依赖 [Core](core.md)、[Messaging](messaging.md)。`Kx.Reliability.Sqlite` 直接依赖 Core、Reliability、Kx.Sqlite，使用 [SQLite 原子边界](../sqlite/runtime/transactions.md)。同一原子域只允许一个数据库连接事务、同一 DO 或一次 D1 batch。跨域用持久意图、独立接收和补偿。队列 Ack、HTTP 调用、抢占租约都不能替代存储提交证明。
+
+## 公开 API
+
+```csharp
+public sealed record Effect(string Key, string Destination, byte[] Payload, bool ReusableKey);
+public sealed record RecordKey(string Area, string Id);
+public sealed record Cell(RecordKey Key, long Version, byte[] Data, long? DueUnixMs);
+public sealed record Operation(string Scope, string Key, byte[] Request);
+public enum Outcome { Committed, Duplicate, Conflict, NotDispatched, RolledBack, PendingParent, Unknown }
+public sealed record CommitResult(Outcome Outcome, byte[]? Response);
+public interface IAtomicWriter {
+    void Put(RecordKey key, long expectedVersion, byte[] data, long? dueUnixMs);
+    void Enqueue(Effect effect);
+}
+public interface IAtomicStore {
+    Task<Cell?> ReadAsync(RecordKey key, KxContext context);
+    Task<IReadOnlyList<Cell>> DueAsync(string area, long throughUnixMs, int limit, KxContext context);
+    Task<CommitResult> CommitAsync(Operation operation, Action<IAtomicWriter> stage,
+        byte[] response, KxContext context);
+    Task<CommitResult?> LookupAsync(Operation operation, KxContext context);
+}
+public sealed record EffectReply(SubmissionState State, byte[]? Response, KxError? Error);
+public interface IEffectSink {
+    Task<EffectReply> SendAsync(Effect effect, KxContext context);
+}
+public interface IRelay {
+    Task<int> PumpAsync(int limit, KxContext context);
+    Task<EffectReply?> LookupAsync(string key, KxContext context);
+    Task ResolveAsync(string key, long fence, EffectReply proof, KxContext context);
+}
+```
+
+Sqlite 叶包增加 `ISqliteAtomicWriter : IAtomicWriter` 的 `void ExpectOne(IQuery mutation)` 和 `ISqliteAtomicStore : IAtomicStore` 的 `Task<CommitResult> CommitSqliteAsync(Operation operation, Action<ISqliteAtomicWriter> stage, byte[] response, KxContext context)`。只收同一上下文的已知普通单表 DML，预期直接修改恰好一行。拒绝 raw、视图、REPLACE、IGNORE、FAIL、DDL、外部事务及未知触发器冲突策略。业务表通过此入口与技术记录一起提交。其余模块仅用 Cell API。
+
+### Key 与所有权
+
+- 每次调用需要已验证的非空 TenantId。公共设施使用显式验证过的系统租户，不把 null 与空串并桶。Scope、Area、Destination 用 Messaging 逻辑名称，Operation.Key、Effect.Key 取 1..128 个 `[A-Za-z0-9_.~-]`。RecordKey.Id 使用同字符集，最长 384。派生复合键用十进制字符数、下划线、原串逐段连接，禁止相邻段歧义。用户不得写 `kx.` 前缀保留区。比较均 Ordinal。
+- Operation 按 `(tenant,scope,key)` 唯一，Request 为操作规范化后的完整字节，包含输入版本、目标与授权分区，不含截止时间、重试次数或 receipt。每次读取缓存结果前重新授权。请求字节不同返回 Conflict，同字节且已提交返回 Duplicate 和已存副本。不存在返回 null，无权确定时返回 Unknown。Inbox 用唯一消费者名作 Scope、生产者消息 ID 作 Key、原帧作 Request。订阅者之间不共享确认。HTTP 幂等请求同理并纳入调用主体分区。
+- 每个输入立即复制，输出每次独立持有，默认上限 Request 120000、Response 32768、Cell.Data 131072、Effect.Payload 32768 字节。每次提交至多 16 个变更（含意图）、合计 512 KiB，实际再取已验证的后端字节、参数、语句数和内存上限。跨界大对象写不可变引用与版本，发布引用前确认对象存在，未引用对象由应用回收。禁止在日志写入原帧、存储凭据、身份令牌或明文回复。
+- 首版不自动删除去重键或未决记录，保证延迟重投不会重新激活。应用做离线压缩时先停止该分区发布与重放，归档全量操作和响应，保留不可复用键墓碑，墓碑命中只返回 `reliability.retired_key`。无法证明重放窗口关闭则保留原记录。
+
+### 原子写算法
+
+1. `ThrowIfStopped`、验证与主节点强读查重，命中时不调用 stage。未命中时同步调用一次，在内存冻结写集，不执行业务 I/O，不自动重试。并发竞争时两个 stage 都可能运行。检测 async 委托、逃逸写者和重入分别报 `KXRELIABILITY001/002/003`，运行时关闭写者后调用报 `reliability.closed`。Put 的 expectedVersion=0 表示仅可插入，后续按版本精确更新并加一。相同键在一组内只能写一次。版本到 9007199254740991 禁止再增加，报 `reliability.version_exhausted`，不能经 JS Number 丢失精度。
+2. 固定五表，文本键 BINARY，所有主键列非空。`kx_op(tenant,scope,key,request,response)` 主键前三列。`kx_cell(tenant,area,id,version,data,due)` 主键前三列，索引 `(tenant,area,due,id)`。`kx_effect(tenant,key,destination,payload,reusable,state,attempt,fence,due,until_ms,response,error,created_ms,valid_until_ms)` 主键前二列，索引 `(tenant,state,due,key)`。`kx_guard(ok INTEGER NOT NULL CHECK(ok=1))` 仅在写事务内使用。另有 `kx_resolution(tenant,key,fence,subject,resolved_ms,state)`，前三列为主键，记录人工核对。数据与响应 BLOB，版本、时间、尝试次数与 fence 为受安全范围约束的 INTEGER。原始请求按完整业务字节计量，不把 SQL 索引与列头算入 512 KiB，另计实际宿主物理限制。DueAsync 取非空 due≤through 的前 1..64 个，按 due、id 升序，结果只用于发现，更新必须再次 CAS。
+3. 先插入 `kx_op`，顺序执行变更，随每个预期一行的变更插入 `INSERT INTO kx_guard VALUES(changes())`，最后清空本事务 guard。不得在 DML 与守卫之间执行其他写入，允许紧邻只读 `SELECT changes()` 计数。所有约束默认 ABORT。Local 与 DO 在同步事务内让异常逃出，D1 用一次完整预编译 batch。要求逐宿主验证直接计数与守卫，未通过报 `reliability.atomic_unavailable` 且零提交。不要在返回后才以行数判断是否应回滚。
+4. 主键冲突或 CHECK 回滚后强读操作键，优先返回 Duplicate/Conflict。未命中且已证实版本失配或意图键碰撞返回 Conflict，其他已证实回滚返回 RolledBack。DO 的 PendingParent 在外层输出门通过前不允许确认或投递。派发后取消、断线、提交后解码失败时保留 [SQLite 写入证据](../sqlite/runtime/transactions.md)，只有已证实提交才返回 Committed，响应丢失从操作表恢复。状态 Unknown 禁止自动重跑 stage 或 ACK，使用独立新调用核对，确认成功或同请求 Duplicate 才 Ack；未决交重投时只重用相同操作键。回调异常不包装成已提交。
+
+### Outbox、恢复与死信
+
+`PumpAsync` 每租户每次取 1..32 行，排序 due、key，每条在独立事务用期望状态和 fence 条件更新，递增 fence 和 attempt，设 30 秒租约，提交后才发。依次处理，返回实际取得的租约数。状态转换如下。
+
+| 当前 | 观察 | 写入与后续 |
+| --- | --- | --- |
+| Ready | 到期抢占成功 | Leased，租约失效前不得二次派发 |
+| Leased | Accepted | Done，保存回复，后续查询返回相同结果 |
+| Leased | 明确 NotSubmitted 且错误可重试 | Ready，延迟按 `min(300,2^(attempt-1))` 秒，最多 8 次含首次 |
+| Leased | 明确永久拒绝或确定未提交且用尽次数 | Dead，保留错误码与原载荷，仅人工授权纠正 |
+| Leased | 提交未知、回执丢失、租约到期 | 只有 ReusableKey 与已登记目标能力均为真且仍在去重有效期内，才允许同键重投。超过 8 次或任一条件不满足转 NeedsReview |
+| NeedsReview | ResolveAsync 提交可核对的 Accepted 或已明确未提交证明 | 重新验权并核对当前 fence，记录授权主体、时间与结果，成功转 Done，确认未发转 Dead；未知证明拒绝 |
+
+每次落库都校验状态和 fence，过期写者不能覆盖新结果。重复提交效果由目标按稳定键去重，fence 只防止本地过期写入。`IEffectSink` 按静态 Destination 分发，队列用 `IMessageBus.SendAsync<byte[]>` 且 Envelope.Id=Effect.Key。普通意图按固定 Kind=`reliability.effect`、Version=1、空关联与父 ID 和持久化 created_ms 封装，重发复用全部原值。Integration 的帧意图按单独静态登记的目的地解码原帧（必须 ID=Effect.Key），直接转发，禁止双重封套。仅在已配 Inbox 的目标声明可重用键。外部请求由适配器保存供应商原生幂等能力、截止时刻与最终响应，默认不支持。LookupAsync 对未找到返回 null，Ready/Leased/NeedsReview 返回 SubmittedUnknown 并附区分状态的错误码，Dead 返回 NotSubmitted，Done 返回 Accepted。队列接受只证明已入队，不能据此唤醒等待业务回执的 Job。配合 [Execution](execution.md) 由宿主事件驱动 Pump，运行时无常驻线程。
+
+## 持久列编码与迁移
+
+技术状态按上面的五张表直接映射，不序列化 CLR 对象图。外层表版本使用独立元数据表 `kx_reliability_schema(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL)` 的 (1,1)，避免占用共享数据库的全库版本号。主键 TEXT 按 UTF-8 严格往返，BINARY 比较，禁止 NUL、类型亲和转换和隐式数字主键。请求、响应、数据与载荷非空 BLOB；空字节写长度零的 BLOB。effect.response 在无回复时为 SQL NULL，与已收到空回复不同。error 保存白名单静态码 TEXT 或 NULL，不存异常。状态 TEXT 使用 Ready、Leased、Done、Dead、NeedsReview 的准确拼写。reusable 为 INTEGER 0/1。due、until_ms、valid_until_ms 无值用 SQL NULL；时间写精确 Unix 毫秒，0 为合法时刻。已损坏或未知状态报 `reliability.corrupt` 并停止派发，不能当空表重建。
+
+原始通道以直接列值为准。Inbox 的 request 为完整 MSG01 帧时长 25 字节，不加额外前缀。Cell.Data 与 operation.request、response 分别使用调用模块已登记的格式。effect.payload 的版本归 Destination 的离散绑定，新格式换目的地名，旧名必须保留到所有 Outbox 处理完成。通用消息的键为 k、目的地 q、载荷 00ff、可重放时，表中依次为 TEXT 'k'、TEXT 'q'、BLOB `00ff`、INTEGER 1，绝不将 BLOB 存为四字节文本。执行核对接口需要传递 EffectReply 时，使用二进制头 01、状态 00=NotSubmitted/01=SubmittedUnknown/02=Accepted、一个字节有无响应（01 追加大端 u32 长度和字节）、一个字节有无错误（01 追加 u8 长度、ASCII 固定码和 00/01 Retryable）。Message 从错误登记表恢复。Accepted 且单字节 ff 的样本为 `01020100000001ff00`；已确认空回复为 `0102010000000000`，无回复为 `01020000`。仅在跨边界核对时使用此表示，不能以调用者自报的编码作为确认依据。
+
+安装前强读元数据与表结构，两者缺一、超前版本、未知列类型直接拒绝写入。迁移按租户分区停写并排空当前租约，导出所有去重键、状态、原始 BLOB 与可回滚快照，使用 SQLite 对应已验证迁移路径。每批比对主键集合、原字节、状态、错误、due、fence 与所有未决意图，全部一致才更新元数据版本并放行。失败保持停写，先核对提交状态再恢复到可读取快照的版本；禁止清表、重发已确认意图或将 NeedsReview 默认回退为 Ready。
+
+## 研究对照
+
+2026-12-23 检索。Spring Modulith 稳定 [2.2.0](https://github.com/spring-projects/spring-modulith/tree/1a51c713c5f62d8bbecc2c7048fd192774805a25)。main [DefaultEventPublicationRegistry.java](https://github.com/spring-projects/spring-modulith/blob/9115f1d89ff292f97c2d5db7f771d3611af9834b/spring-modulith-events/spring-modulith-events-core/src/main/java/org/springframework/modulith/events/core/DefaultEventPublicationRegistry.java) 相比该标签增加事务未提交时移除内存注册的路径，[DefaultEventPublicationRegistryUnitTests.java](https://github.com/spring-projects/spring-modulith/blob/9115f1d89ff292f97c2d5db7f771d3611af9834b/spring-modulith-events/spring-modulith-events-core/src/test/java/org/springframework/modulith/events/core/DefaultEventPublicationRegistryUnitTests.java) 的 `releasesInProgressPublicationsIfPublishingTransactionDoesNotCommit` 映射 REL03。[JdbcEventPublicationRepositoryV2IntegrationTests.java](https://github.com/spring-projects/spring-modulith/blob/9115f1d89ff292f97c2d5db7f771d3611af9834b/spring-modulith-events/spring-modulith-events-jdbc/src/test/java/org/springframework/modulith/events/jdbc/JdbcEventPublicationRepositoryV2IntegrationTests.java) 的 `claimsResubmissionOnce`（GH-1321）映射 REL05。MassTransit develop 与公开标签 [v8.5.13](https://github.com/MassTransit/MassTransit/tree/42e28676e3037acdf496b36b35b959bfe6318802) 同提交，[OutboxConsumeFilter.cs](https://github.com/MassTransit/MassTransit/blob/42e28676e3037acdf496b36b35b959bfe6318802/src/MassTransit/Middleware/OutboxConsumeFilter.cs) 的作用域和 [InboxLock_Specs.cs](https://github.com/MassTransit/MassTransit/blob/42e28676e3037acdf496b36b35b959bfe6318802/tests/MassTransit.EntityFrameworkCoreIntegration.Tests/ReliableMessaging/InboxLock_Specs.cs) 的锁测试映射 REL02，采用数据库唯一约束和 CAS，避免跨 await 持锁。只研究公开行为，没有引入其运行时。另核对 [D1 batch](https://developers.cloudflare.com/d1/worker-api/d1-database/)、[直接改动计数](https://www.sqlite.org/c3ref/changes.html) 与 [队列投递保证](https://developers.cloudflare.com/queues/reference/delivery-guarantees/)。

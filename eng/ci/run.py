@@ -187,6 +187,17 @@ def main() -> int:
             if unknown:
                 raise ValueError("Unregistered current paths (unknown retained files): " + ", ".join(unknown[:10]))
     plan = {"checks": list(selected), "reasons": selected, "changed_paths": paths}
+    modules = []
+    if "framework" in selected:
+        from framework import changed_modules, flows, impact, read_catalog, selected_flows
+        modules = changed_modules(paths)
+        data = read_catalog()
+        plan["framework_modules"], plan["framework_gates"] = impact(set(modules), data)
+        plan["framework_flows"] = selected_flows(flows(data[2]), plan["framework_gates"])
+        if not args.json:
+            print("Framework:", *plan["framework_modules"], flush=True)
+            print("Gates:", *plan["framework_gates"], flush=True)
+            print("Scenarios:", *plan["framework_flows"], flush=True)
     if args.json:
         print(json.dumps(plan, sort_keys=True))
     else:
@@ -201,6 +212,7 @@ def main() -> int:
     requirements = sorted({item for check in selected for item in registry.CHECKS[check].requirements})
     with tempfile.TemporaryDirectory(prefix="document-ci-deps-") as dependency_dir:
         environment = os.environ.copy()
+        environment["KX_CHANGED_MODULES"] = " ".join(modules)
         if args.install_dependencies and requirements:
             subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--quiet",
                             "--target", dependency_dir, *requirements], check=True)

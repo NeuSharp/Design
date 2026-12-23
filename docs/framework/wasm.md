@@ -1,0 +1,29 @@
+# WASM · 编译器与宿主可替换契约
+
+2026-12-23。WASM 是每个模块的兼容性维度，无 `Kx.Wasm` 运行时包。默认研究基线为 SharpFlare 0.2.1 配 NetWasm 0.16.1。NetWasm 0.17.1 和 .NET 12 NativeAOT WASI 分列考察。桌面 NativeAOT、浏览器 WASM、WASI 核心模块和 Cloudflare Worker 的成功不能互相代替。
+
+## 上游、可复现边界与本地反例
+
+| 输入 | 事实和采用规则 |
+|---|---|
+| [SharpFlare 0.2.1 工程](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/SharpFlare.csproj) 和 [SDK.props](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.props) | 工程仅在构建 SDK 主版本至少为 12 时添加 net12.0-wasi。包是否带 WASI 资产取决于打包环境。SDK 在目标选择前导入 NetWasm.Sdk，选 WASI 不能据此声称构建不涉及 NetWasm。 |
+| SharpFlare 主线 [props](https://github.com/sebastienros/SharpFlare/blob/1563d5dfddf7e2db95367013ff80c7eaae3db9f2/src/SharpFlare.Sdk/Sdk/Sdk.props)、[targets](https://github.com/sebastienros/SharpFlare/blob/1563d5dfddf7e2db95367013ff80c7eaae3db9f2/src/SharpFlare.Sdk/Sdk/Sdk.targets) 和 [GenerateSharpFlareWorkerTaskTests](https://github.com/sebastienros/SharpFlare/blob/1563d5dfddf7e2db95367013ff80c7eaae3db9f2/tests/SharpFlare.Tests/GenerateSharpFlareWorkerTaskTests.cs#L195-L376) | 主线已指定 NetWasm 0.17.1。W2 采用 Execute_FetchOnly、IdenticalInputs、WasiRuntimeFlavor 测试的裁剪、稳定输出和旧文件清除要求。WASI reactor 以发布输出和导出表为准，不能把 NetWasm 的 interop.json 复制过来。 |
+| [NetWasm v0.17.1](https://github.com/zion-sati/NetWasm/releases/tag/v0.17.1)，主线 [HostInteropCompilationTests](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/tests/NetWasm.Compiler.Tests/HostInteropCompilationTests.cs) 和 [许可证清单](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/LICENSE.md) | W1/W3 参考 CompilerBuildsIdiomaticTaskAndValueTaskImports、日期与 nullable 边界。编译器、运行库、生成资产和 GC 分别按实际版本登记许可证。Kx 的 MIT 不能替代工具许可审查。 |
+| [.NET 官方 daily 列表](https://github.com/dotnet/dotnet/blob/main/docs/builds-table.md)、[本次 12.0.100-alpha.1.26618.118 源码](https://github.com/dotnet/dotnet/tree/3a82b491c58a94aa5d40387b47f3256d24f0f79d)、runtime 主线 [WasiHttpHandlerTest](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/System.Net.Http/tests/WasiHttpHandlerTests/WasiHttpHandlerTest.cs) | W3 采用 Asynchrony 和 Cancellation 两组语义。条件化的重定向、解压缩和代理能力不作为 Worker 默认值。仓库稳定 SDK 11.0.101 与 12 预览隔离，两者的 BCL 和 NuGet 解析须实测。 |
+
+**2026-12-23 本地记录**。macOS arm64、Node 24.23.0、Wrangler 4.176.0、workerd 1.20261216.1、兼容日期 2026-12-01。三列使用同一研究样例，源文件 SHA-256 为 `b04b05c416a1ffdcf2295914ce20cf589748b9594658311673541154a661a6f1`。手写 Worker 的 fetch 在 4 字节数组偏移 1、长度 2 的 Memory 切片中将相对位置 1 写成 9，ValueTask 返回长度。将两个 CancellationTokenSource 链接，IAsyncEnumerable 先给出 9007199254740993，随后取消第二个父令牌，下次移动前抛取消。返回首个整数、子令牌是否取消、绝对位置 2 的值、切片长度。内部 await 为已完成的 Task，真实 Promise 挂起另测。
+
+| 研究路径 | 观察结果 |
+|---|---|
+| N，.NET SDK 11.0.101，net10.0-netwasm，SharpFlare.Sdk 与 SharpFlare 均为 0.2.1，NetWasm 0.16.1 | Release 的独立 wasm 126,349 字节。workerd HTTP 返回 `9007199254740993\|True\|9\|2`。 |
+| W，SDK 12 预览、wasi-sdk 34.0，net12.0-wasi / wasi-wasm，相同公开 NuGet | 还原选中 `lib/net10.0/SharpFlare.dll`。生成的 SharpFlareExports.g.cs 第 17 行找不到 SharpFlareWasiBridge，CS0103。**此组合禁止标为兼容。** |
+| W 对照，仅替换为上述 0.2.1 同提交源码经 .NET 12 构建的隔离研究包 | 实际选中 `lib/net12.0-wasi1.0/SharpFlare.dll`，NativeAOT 发布的独立 wasm 816,823 字节。workerd 返回同样四项。该包不作为发行依赖。 |
+
+两个 12 预览过程还出现 macOS 的 NwFramerSessionQueue 重复类警告。以上为一次局部机制验证，无 Kx 产品、真实云端或大规模压力结论。体积未计 JS 和压缩，不能据此设定发布预算。保留公开包失败列，直到上游正式资产自身通过。缺少 WASI 资产时不改用桌面 DLL、不引入私有反射或手改生成代码。
+
+## 运行模型和升级决策
+
+* 可移植层使用已登记的 BCL。`Kx.Cloudflare.Runtime` 与 `Kx.Cloudflare.Abstractions` 各只发行一份 net10.0 契约资产，net11.0 消费者必须复验选中的同一 DLL。其余非 SQL 可移植类库统一面向 net10.0 和 net11.0 双目标，SQL 子图按[项目表](../sqlite/contracts/projects.tsv)逐包确定。预览编译器和宿主 import 仅进入独立测试消费者及平台适配实现。编译期工具只从 analyzer 路径进入编译。无运行时 Roslyn 或 ASP.NET 依赖，禁止从反射回退到动态代理。支持某方法须同时证明编译、链接、裁剪后执行和异常分支。
+* manifest 以 `(module,operation,tfm,rid,sdk,compiler,adapter,compatibility_date,flags,environment)` 为精确键。保存 package/version、compile/runtime DLL 路径与 SHA-256、MVID、生成文件摘要、导入和导出名称及签名、桥协议版本、JS 资源、工具校验和、限制值、警告、观测来源。无记录为 Unknown，发现不匹配为 Blocked；静态校验后为 Built，真实本地宿主正反例后为 Local，真实云端实测后为 Remote。更换键的任一项创建新记录。仅同键、同能力、同层级放行。
+* 每次宿主调用独立建立 context、作用域和句柄集合。取消发生在派发前则零次 I/O，派发后必须结算，提交结果不被取消覆盖。Promise 返回时匹配原 invocation 和未释放的 token，重复完成忽略且记录异常，过期回调不得操作新请求。实例被回收时丢弃内存作用域，恢复只读取经过验证的持久化状态。禁止假设线程、文件、定时器、网络套接字或 AsyncLocal 可用。
+* 主线先保持 N 的语义，变更按同编译器换 SDK、同宿主换编译器、同编译器换宿主三个独立对照执行。N+ 只替换 NetWasm 为 0.17.1。W 由具备正式 WASI 资产的上游包重新资格验证。先比较同 TFM 的可移植 API，再比较实际被选中的 net10 与 net11 行为。差异追溯到相关模块和 [U01–U10](../sqlite/contracts/upgrades.tsv)。失败回退至上个通过的完整提交和工具清单。没有通过记录时保持未支持，禁止同一请求运行时切换后端。

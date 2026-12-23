@@ -1,0 +1,77 @@
+# Kx.Serialization · 可选的静态 DTO 编解码
+
+同一个应用 DTO 经 RPC、消息正文和缓存来回使用时，需要一致的线名、空值和数值规则。独立 `Kx.Serialization` 的主包仅用 BCL，目标 net10.0 和 net11.0，支持显式手写 codec。类型标记和 codec 与使用者协同编译，Roslyn 不入运行时。Core、Rpc、Cache、Messaging、AI 均不增加对本包的传递引用。应用选择接入哪个领域。协议外层和历史持久格式继续由各自模块维护。
+
+## 公共 API 与所有权
+
+```csharp
+namespace Kx.Serialization;
+
+[AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+public sealed class KxJsonAttribute : Attribute {
+    public KxJsonAttribute(string typeId, int version);
+    public string TypeId { get; }
+    public int Version { get; }
+}
+public interface IJsonCodec<T> {
+    string TypeId { get; }
+    int Version { get; }
+    byte[] Encode(T value);
+    T Decode(ReadOnlyMemory<byte> utf8);
+}
+public sealed class CodecException : Exception {
+    public CodecException(string code, string path, int? byteOffset);
+    public string Code { get; }
+    public string Path { get; }
+    public int? ByteOffset { get; }
+}
+```
+
+`TypeId` 匹配 ASCII `[a-z][a-z0-9_.-]{0,31}`，Version 1..65535。类型身份是二元组，区分大小写，不依赖 CLR 名称。构造参数非法抛 ArgumentException，生成阶段先报错。无全局注册表、默认动态类型、反射或未知版本猜测。组合根对每个二元组只允许一个闭合 DTO 和一个实例，冲突或找不到指定版本在接收数据前阻止装配。编码只返回 JSON 值，不嵌入类型/版本信封。请求级取消、I/O 和所属租户由外层管理。
+
+```csharp
+[KxJson("change", 1)]
+public sealed partial record class Change(decimal Amount, long Id, string?[] Tags);
+```
+
+根必须为顶层 public sealed partial record class，不继承其他记录，不开放泛型。生成一个只读 `public static IJsonCodec<Change> JsonCodec { get; }`，初始化为该类型内部 private sealed 无状态嵌套类 `__KxJsonCodec` 的唯一实例。程序集声明 `[assembly: AssemblyMetadata("Kx.Generation", "1")]` 的版本要求见 [生成协议](generators.md)。消费者只经公开接口使用。手写实现显式注入，不标 KxJson。DTO 构造器与 getter 必须无 I/O、无副作用。读者借用输入至返回，不修改或保存输入内存；返回对象独占所有数组。编码器对属性取值一次，调用期间调用方不得并发修改数组，返回独立 byte[]。同一实例可重入，不存本次操作状态。
+
+## 语法、数值和目标类型
+
+| 输入类型 | 编码 | 读取和拒绝条件 |
+| --- | --- | --- |
+| DTO | 单公开构造器，参数与 public get/init 实例属性同名同类型；按最终线名 Ordinal 排列 | 不看声明顺序。按原构造器顺序一次构造。所有属性都必须出现，包括 nullable 和有默认值的参数。null 仅给许可的引用或 Nullable |
+| 字符串和属性名 | 有效 Unicode，默认属性名保持原样，重命名只认 JsonPropertyName，输出紧凑 UTF-8，无 BOM、末尾无换行 | 线名 1..48 UTF-16 单元，无控制字符，不规范化。先解转义后按 Ordinal 比较，等价转义算重复。输入不得用替换符掩盖非法 UTF-8 或孤立代理项 |
+| bool、int | 小写布尔，Int32 用 JSON 数字十进制整数 | 布尔不收 0/1。整数只接受 `-?(0\|[1-9][0-9]*)`，负零按零读，禁止指数和小数；溢出失败 |
+| long、decimal | JSON 字符串，InvariantCulture，零一律 `"0"`，无正号、指数、前导零和小数末尾零 | long 覆盖完整 signed 64 位。decimal 先验词法、0..28 位小数、去点后系数不超过 79228162514264337593543950335，按 decimal 构造并重写比较解转义后的原文。拒绝隐式舍入、指数、负零和非最短字符串 |
+| double | 有限 JSON number，按 Utf8JsonWriter 往返数值格式，正负零统一写 0 | 禁 NaN、Infinity、字符串数字与解析后非有限值。非零字面量下溢到零拒绝。只用于近似测量，不用于金额与 ID |
+| 一维数组、嵌套记录 | 数组保持次序，元素按自己的可空性。嵌套 DTO 使用同一组读写规则 | 不收直接数组套数组、object、字典、开放泛型、反射多态、循环、枚举、时间或任意 converter。二进制和时间用应用明确声明的字符串或精确整数 DTO，禁止按宿主区域猜测 |
+
+单值上限 1,048,576 UTF-8 字节；根容器深度 1，最大 16；每数组 1024 项，每对象 256 个键，每字符串 65536 UTF-16 单元。按值递归计数，未知字段也受限。宿主、缓存帧、消息帧、HTTP 和 Hub 更小的限额在各自边界再次生效。标准 JSON 空白可在输入根前后出现，只许一个根，禁止注释、尾逗号和额外内容。未知属性通过全量词法、结构、重名、大小和 Unicode 校验后跳过；不将其扩展保存或解释成权限。协议要求拒绝未知字段时使用协议自身的读者。
+
+## 读写算法、错误与生成诊断
+
+1. 生成器在 Features/Serialization 读取直接标记和引用元数据，复用 Rpc 的 DTO 值模型，角色 JsonCodec。先验证根、成员绑定、名称、类型图、可空注解和版本。Ordinal 排序，按闭合类型生成私有静态读写方法，复用重复形状。用静态调用共享已知声明，不读取本轮其他生成器输出、不把 DTO 注册进全局字典。更改一个字段只失效其可达根。
+2. 读取先检查总长和 BOM。Utf8JsonReader 按顺序处理 Token。属性名解码成有效文本，当前对象独立记录全部名称，已知字段用出现位图，未知子树逐 token 扫描，不得直接 Skip 从而漏掉重名键。已知值在暂存区按类型转换；遇 EndObject 检查缺失字段，多个缺失按线名顺序只报第一项。先确认单一根和无尾项再向上层交付。禁止先绑定到 Dictionary 再检查重名。跨分片交由有界帧读取器合并，切片不完整不得试图交付半个 DTO。
+3. 写出前验证形状、可空性和字符串。使用 Utf8JsonWriter，Indented=false、SkipValidation=false、默认转义器。由受限私有缓冲分段承接，写入值达到字节上限仍合法，超出则丢弃全部，不暴露半个结果。允许 writer 为下一个 token 请求超过剩余空间的暂存区，按实际 Advance 字节判定。单字符串最坏临时区按每 UTF-16 单元 6 字节加标点保留，禁为每个字段都分配 1 MiB。复杂度随输入字节和已验证键数线性增长，成员排序在编译期完成。无每次调用 JSON DOM。
+4. 失败统一 CodecException。Message 固定为 Code，Path 为已知声明的 JSON Pointer，根为空，数字索引从 0 起，`~` 与 `/` 依次转义为 `~0` 与 `~1`。未知字段内部只留最近已知父路径。ByteOffset 为输入 token 起点的零基 UTF-8 字节偏移；词法异常使用 JsonException 的行号和行内字节位置换算，写出或不可定位为 null。异常不包含值、未受信键或原始底层消息。RPC 映射 rpc.payload，缓存读失败 cache.corrupt、写失败 cache.codec，消息解码失败进入隔离。授权、业务校验和重试不在本包。
+5. 先总长，再按读取次序报告首个失败。`serialization.limit` 对应全部上界，`serialization.syntax` 对应 UTF-8、BOM、未配对代理项、畸形或多根，`serialization.duplicate`、`serialization.missing` 对应键，`serialization.type` 对应 null/形状，`serialization.number` 对应范围、非有限或非规范数值，`serialization.construction` 对应用户构造或 getter 异常。数值 token 代替 long 字符串为 type。深度在进入容器前用自有计数检测，底层 Reader 限制设 17，避免先被默认语法异常覆盖。
+
+| 生成诊断 | 位置和排除条件 |
+| --- | --- |
+| KXSERIALIZATION001 | 非法 TypeId 或版本、同程序集不同根抢占同一二元组。报在特性参数 |
+| KXSERIALIZATION002 | 根非 partial、不可访问、非密封或构造器不唯一，定位声明 |
+| KXSERIALIZATION003 | 名称非法、属性和参数不匹配、线名碰撞或冲突特性，定位属性 |
+| KXSERIALIZATION004 | 无法静态表示的类型、未知可空性、嵌套数组或循环，报告完整成员路径 |
+| KXSERIALIZATION005 | 保留的 JsonCodec 或 __KxJsonCodec 已存在，定位已有成员 |
+
+错误不发该根代码。其他可用根继续发射。全局生成版本缺失按 KXGEN 诊断。Rpc 引用同一已标记 DTO 时复用该 codec；跨程序集检查静态属性和版本，原有 RPC-only DTO 仍支持自身生成。双方以 [F28](gates.tsv) 的字节对照约束行为。
+
+## 版本、领域接入和成熟参照
+
+调用方将 `(change,1)` 绑定到消息 Kind/Version、缓存 TypeId/Schema、明确的 RPC DTO。RPC major 在服务定义另行声明。它们在用例中同为 1，不允许推导业务协议版本。写入 v2 前先部署 v1/v2 读者，按原始版本选择 DTO，显式纯转换升级，可保留原文用于幂等比较。新增必需属性同样升版，旧数据重读不能自动补默认值。停旧写、排空队列及历史恢复窗口，再退役旧读者。不能用重编码后的字节替换已经确认的原始请求。Harness 快照、AI 工具 Schema、Hub 帧、外部 API 和签名原文遵从各自协议。
+
+2026-12-23 核读 dotnet/runtime [v11.0.1](https://github.com/dotnet/runtime/tree/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/System.Text.Json) 和 [开发线 Reader](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/System.Text.Json/src/System/Text/Json/Reader/Utf8JsonReader.cs)、[Writer](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriter.cs)。开发线涉及转义位置和跨段 UTF-16 暂存实现变化，故锁定分片、错误位置和代理项复验。按 [官方生成模式](https://learn.microsoft.com/en-us/dotnet/standard/serialization/system-text-json/source-generation-modes) 分清只写优化与读写元数据。采用官方读写原语和静态构造。官方 JsonSerializerContext 只作独立对照或已有协议的显式选择。默认[转义策略](https://learn.microsoft.com/en-us/dotnet/standard/serialization/system-text-json/character-encoding)可能跨版本变更，升级要按字节复验，禁止把这种输出当作通用规范化或签名格式。
+
+* [ReaderTests](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Utf8JsonReaderTests.cs) 的 TestDepthBeyondLimit、InvalidJsonSplitRemainsInvalid 与 CommentsAreInvalidByDefault → J03、J04。
+* [RequiredKeywordTests](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/System.Text.Json/tests/Common/RequiredKeywordTests.cs) 的 RequiredPropertyOccuringTwiceInThePayloadWorksAsExpected → J02，Kx 更严格地拒绝重复键。[WriterTests](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Utf8JsonWriterTests.cs) 的 EscapingTestWhileWritingSurrogate、InvalidBufferWriter → J04、J05。

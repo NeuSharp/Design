@@ -1,0 +1,24 @@
+# 文档 CI · 影响范围、并行检查和最终判定
+
+Plan 和 Design 的校验各自在文档仓根运行。只需 Python 3.11+ 标准库和 Git。Plan 的 SQL 对照还需 Python 链接 SQLite 3.45+，支持 JSON。默认不联网、不需要同级产品仓、编译器或宿主。显式跨仓核对读取本地 Design Git 对象。托管工作流仅在缺少事件历史时向本仓 origin 补取对象。
+
+## 选择和隔离
+
+1. [事件分界](../../eng/ci/run.py)以 PR 的共同祖先到事件 head、push 的 before 到 after 为准。首次 push 从空树起算，重命名按删加两边计算，NUL 分隔。事件 head 与 checkout 不同、找不到共同祖先、未注册新增路径或未知类型一律失败。不得通过 PR 标题缩小文档检查。
+2. [注册表](../../eng/ci/registry.py)把路径映射到一个或多个类型，取影响闭包并对命令去重。基础设施、全量审计检查现存全部受控路径。纯说明可选零项。框架内未登记的文档不享受纯说明豁免。框架文档删除、改名、索引遗漏或重复列均失败，删除一个未触及的被引用文件也不能通过。
+3. [框架检查](../../eng/ci/framework.py)始终验证 [项目图](packages.tsv) 与 [联合用例](gates.tsv) 的表头、唯一性、层次、引用、无环与覆盖。项目名省略 Kx.，按大小写不敏感检查冲突，引用时严格匹配。横跨多个模块的用例至少有一个明确归属者，首列 ID 稳定。无需展开 31,732 项 SQL 清单来验证普通服务模块。
+4. 单文件改动从该模块拥有的全部项目出发，按拓扑顺序选依赖该项目的消费者。桥接包被选中不自动污染同模块其他包。将命中参与方的 F 用例和用例维护者纳入审查，不能把测试协作关系再递归扩成生产依赖。框架索引、三张表、版本锁、公共工具、生成器、分析器、Testing、WASM 变更做全框架检查。全框架与仓库全量区别在于独立的旧 SQL 重检查按自身注册路径触发。
+5. 同一事件在一个调度入口中由线程并行启动独立 Python 子进程。[端到端路径](flows.tsv) 按 F 编号求交，漏掉任何一个 F 或引用不存在的编号均失败。每条检查只启动一次，互不写共享工作目录。所有结果汇总后再返回，任一失败均失败。框架内容在一个子进程中按选定小集合检查，避免每个文件创建解释器与冷读索引。`--list --json` 返回路径、原因、检查、模块与 F 清单。`--all` 强制执行每个已注册检查。同一变更的多次执行，所选集合必须一致。
+6. [最终判定](../../eng/ci/verification.py)只接受唯一 documents job 成功。失败、取消、跳过、缺结果、额外 job、格式错误均失败。PR 与 push 使用不同状态名。工作流保持只读，重复提交按 ref 取消旧运行。保留事件两端和选择理由，以 head SHA 匹配实际结论。
+
+## 两仓数据契约
+
+Design 维护包边、模块签名、状态与验收语义。Plan 复制三张表，锁定 Design 的完整提交以及 docs/framework 下每个文件的 SHA-256。离线检查锁结构和本地复制表的实际字节。关联复核从锁定提交读取每个对象，不以当前分支目录或远端最新内容替代。锁更新顺序是审查 Design 变更、同步表、回写受影响步骤与负例、重锁、复验所有对象。旧 SQL 图另有自己的基线，不能用新锁覆盖历史证据。
+
+Plan 检查四阶段顺序和联合调度，Design 检查固定证据与本地链接。结构检查只能拦截形式错误。签名、状态机和测试预期是否一致仍须按 F 用例逐项审阅。文档工作流永不把计划标成产品通过。
+
+## 成熟实现和测试依据 · 2026-12-23
+
+* 继承 [Korda-Design 模块化文档 CI](https://github.com/IzuLoom/Korda-Design/tree/07c7798234b10a14c1d8bace16970843af16d057/eng/ci) 和 [Korda-Plan](https://github.com/IzuLoom/Korda-Plan/tree/f46dc25615da8278c73e3d9b2cf6c126688272d8/eng/ci) 的变更路由与最终判定，保留 [MIT 署名](../../eng/ci/LICENSE)。这是已有实现的来源锁。
+* Python 3.15.3 的 [graphlib 文档](https://docs.python.org/3/library/graphlib.html)、开发线 [实现](https://github.com/python/cpython/blob/ebb6414ec0328e48c08f8d6a5226b24a7cfecbb4/Lib/graphlib.py) 和 [测试](https://github.com/python/cpython/blob/ebb6414ec0328e48c08f8d6a5226b24a7cfecbb4/Lib/test/test_graphlib.py) 中 test_cycle、test_invalid_nodes_in_done、test_order_of_insertion_does_not_matter_between_groups 对应环、伪造完成和并行层。只使用 3.11 已有接口。TopologicalSorter 会隐式加入仅作前置的节点，所以必须先验证目标存在。
+* [GitHub Actions 矩阵与并发](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/run-job-variations)用于区分跨 runner 的隔离与单 runner 中并发。两仓选择后者，避免为小文档分发多个 checkout。现有 [并发测试](../../eng/ci/tests/test_parallel.py) 用相互等待的两个子进程排除串行假象，[事件测试](../../eng/ci/tests/test_routes.py) 用真实分叉历史，[边界测试](../../eng/ci/tests/test_framework.py) 注入逆向依赖、未登记引用、重复用例和跨桥传播。

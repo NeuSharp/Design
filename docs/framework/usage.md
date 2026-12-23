@@ -1,0 +1,70 @@
+# Kx.Usage · 基础设施观测、价格版本与账单核对
+
+主包只引用 [Core](core.md)。会丢弃样本的 [Diagnostics](diagnostics.md) 不能成为用量数据源。这里的额度仅作基础设施预算预警，不作扣款、授信或商业配额决策。免费量和供应商规则按账户及有效期配置，不能将网页当前价格编译进包中。
+
+## 公开契约
+
+```csharp
+public enum Source { Estimated, Measured }
+public enum Receipt { Inserted, Duplicate }
+public enum Alert { Below, Reached, Unknown }
+public sealed record Meter(string Provider, string Account, string Sku,
+    string Region, string Dimension, string Unit);
+public sealed record Period(long StartUnixMs, long EndUnixMs);
+public sealed record Observation(Meter Meter, string EventId, long AtUnixMs,
+    long? Quantity, Source Source);
+public sealed record Tier(long? UpperExclusive, long NanoPrice, int Basis);
+public sealed record Tariff(Meter Meter, string Version, Period Effective,
+    string Currency, long FreeUnits, IReadOnlyList<Tier> Tiers);
+public sealed record Slice(string Version, long Units, long Free, long? NanoCost);
+public sealed record Estimate(Meter Meter, Period Window, string Currency, long? NanoCost,
+    IReadOnlyList<Slice> Parts, bool HasEstimates);
+public sealed record InvoiceLine(Meter Meter, Period Window, string Issuer, string InvoiceId,
+    string LineId, string Currency, long SignedNanos, string? CorrectsLineId);
+public sealed record Comparison(long? EstimatedNanos, long? InvoicedNanos, long? DeltaNanos);
+public interface IUsageSink {
+    Task<Receipt> RecordAsync(Observation observation, KxContext context);
+}
+public interface IUsageReader {
+    IAsyncEnumerable<Observation> ReadAsync(Meter meter, Period period, KxContext context);
+}
+public interface IInvoiceReader {
+    IAsyncEnumerable<InvoiceLine> ReadAsync(Meter meter, Period period, KxContext context);
+}
+public interface IPricing {
+    Task<Estimate> QuoteAsync(Meter meter, Period period, IReadOnlyList<Tariff> schedule,
+        IUsageReader reader, KxContext context);
+    Task<Comparison> CompareAsync(Estimate estimate, IInvoiceReader reader, KxContext context);
+    Alert Check(Estimate estimate, string currency, long thresholdNanos);
+}
+```
+
+实现为 `Pricing(IClock clock) : IPricing` 和 `MemoryUsageStore(int capacity) : IUsageSink, IUsageReader`。后者仅作单实例控件，容量 1..65536，满时拒绝新键 `usage.capacity`，不淘汰去重键。生产存储通过上述接口接入应用所选持久存储，须通过同一套一致性测试，内存实现不得被宣传为跨实例去重。单次 Quote 只处理一个准确计费粒度，账户与区域来自受信绑定，宿主应在读写前核验对应权限，禁止采信请求 DTO 的账户值。上层分摊不能重复使用免费额度。
+
+## 数据、重放与边界
+
+* Meter 六维和值对象字符串均非空，比较使用 ordinal，长度按 UTF-8 限 256 字节。无分区用 `global`。时间为 UTC Unix 毫秒，所有窗口左闭右开且非空，月界由供应商导入器给出，禁止按固定天数推算。单个事件仅属于发生时刻。跨价格边界的持续量由采集器按实际子窗口给出增量，只有确定恒定速率才可按时间比例分割，余数归最后一段并标 Estimated。无法拆分返回缺测，禁止把点事件平均分摊。
+* 维度/单位固定为 request/count、cpu/ms、db.read/row、db.write/row、storage/byte_second、message/count、ai.input/token、ai.cached/token、ai.output/token、ai.input_total/token。单位不同拒绝 `usage.unit`，CPU 不由耗时推断。未知 Quantity 为 null，零为已知无消耗。ai.input_total 是缓存拆分未知的替代总量，不与 ai.input 或 ai.cached 相加，不允许套用缓存差价，Quote 返回未知。供应商 SKU、区域与计费单位不吻合时不可强行换算。新增维度需更新枚举表、导入器和向量。
+* Record 在单个事务内以 `(Meter,EventId)` 唯一。已存在且所有字段相同返回 Duplicate，任一不同抛 `usage.conflict`，保持原值。跨重启重放必须携带同一个时间戳。独立计数源不能把同一逻辑事件同时作为推算与实测重复写入。冲突需在导入器形成新快照并保存原证据。Invoice 侧独立按 `(Issuer,InvoiceId,LineId)` 唯一，更正使用独立行和有符号差额，引用同一张发票之前的原行，不覆盖历史。
+* 两种 Reader 均要求稳定快照，按上述唯一键严格升序（Invoice 更正行可先于原行，导入时核对引用）。越界、乱序、重复键和读到其他计量组均拒绝 `usage.snapshot`。同一快照不混入并发写。I/O 逐项消费，每次读取前后检查预算和取消，finally 异步释放，写后中断按同键重读。持久导入以原始行标识和精确十进制文本入库，JS 交互的 long 传十进制字符串，超域报 `usage.overflow`。不要求 BigInteger、反射或线程。
+
+## 定价和核对算法
+
+1. 每份报价传入覆盖恰好一个供应商账期的不可变版本表。1..64 个按生效时间升序、版本唯一、相邻不重叠、共同覆盖账期无缺口的价段，所有价段 Meter、Currency、FreeUnits 一致。Currency 为三位大写 ASCII 代码，免费量非负。缺失、重叠或单位不符拒绝 `usage.tariff`。保存每个价段的原始来源链接、导入时间、配置修订和内容摘要，历史报价按原快照重放。禁止在原版本上原地改价。
+2. 按 AtUnixMs 二分价段，对每段累加非负 Quantity，null 使该段及此后受免费量/累计阶梯影响的段成本未知，整期返回 null。Slice.Units、Free 仅报告已知部分，后续未知段 Free=0 表示未分配，非零已知值与未知成本可并存。HasEstimates 表示存在推算事件。顺序按生效期分配免费量，再把**累计付费量**区间与本价段的阶梯相交，换价不重置累计量。每段 1..32 阶，从 0 开始，UpperExclusive 严格递增，最后必须为 null。内存 O(价段数)，不保存全部原始事件。未配置固定费、承诺折扣、税费或供应商特殊舍入不推算为已覆盖，导入器将对应项目单列到结算差异。
+3. 所有计算用 checked Int64。NanoPrice 是每 Basis 个最小计量单位的 10⁻⁹ 货币单位数，非负，Basis 取 1..1,000,000。同段同阶合并后仅舍入一次，取最近整数，恰半取偶。为免中间溢出，对数量 n 和价格 p 分别按 Basis b 做商余分解。先求 `a=(n/b)*p+(n%b)*(p/b)`，`r=(n%b)*(p%b)`，取 `a+r/b` 再据 `2*(r%b)` 与 b 比较进位，等号仅奇数进位。超出最终域即报 `usage.overflow`。报价与结算分开按币种累加，禁止 float/double、默认汇率或按单事件先舍入。账单小数精度超过 9 且多出位非零，报 `usage.precision`。
+4. Compare 只接收已出具且窗口、计量粒度和币种完全相同的供应商行，货币不同报 `usage.currency`。空集的 InvoicedNanos 为 null，明确零额发票是 0。Delta=已开票−估算，任一未知则 null。核对永远不能修改原报价。Check 要求相同币种及非负阈值，未知返回 Unknown，大于等于阈值返回 Reached，其他 Below，不触发封禁或支付。记录字段按固定顺序序列化，数字回读逐字符验证，禁止对负数溢出取绝对值。
+
+## 持久化字节与重放
+
+`UsageWire` 为主包静态类。对 Observation、Tariff、Estimate、InvoiceLine 分别提供同名重载 `byte[] Encode(T value)` 和 对应的 `DecodeObservation`、`DecodeTariff`、`DecodeEstimate`、`DecodeInvoiceLine`。解码方法均只收一个 `ReadOnlyMemory<byte> bytes`，返回对应非空记录，不使用运行时泛型分派。一条记录使用一个 JSON 数组，首项为数值 1，第二项分别为字符串 observation、tariff、estimate、invoice，其余依 record 形参顺序平铺。嵌套 record 只写有序字段数组，列表再套外层数组。枚举照写名称，所有整数含 Basis 都是十进制字符串，禁止负零、正号、前导零、小数和指数；空值写 null，布尔为 JSON 布尔。UTF-8 无 BOM、无空白或尾行，禁止孤立代理项，只转义引号、反斜线及控制字符（小写四位十六进制）。每条 ≤ 1 MiB，按最小字段数检查后分配，额外项、非规范重编码、版本/类型错配报 usage.format；不自动将缺测默认成零。
+
+导入器按来源快照 ID 分区，先落只读原始数据，再写临时版本。数据库唯一列使用独立字段及二进制排序，不拼接未转义的 ID。逐条校验 Meter、数量和时间，检查价表唯一性、更正引用、整期覆盖与权威账单合计。导入完成后以旧版本为 CAS 条件切换当前指针。读取先固定指针，绝不混读新版本。崩溃前未切换的临时版本对读者不可见，切换后丢确认按同一快照 ID 读回核实。Reader 枚举无事件时仅对完整来源快照报价 0；缺失快照或不完整来源拒绝为 usage.snapshot。
+
+格式迁移只能按原版本解码后写新快照。迁移验收以同组逐键匹配、数量、逐段价格、估算、币种、开票金额和 Delta 全部一致为准，任何精度丢失都不得发布。旧有报价保留原价表和原始记录引用。回滚只切换读取指针，保留原事件、去重键、确认状态和更正链；跨版本重复按领域字段相等判断，不按格式版本重计。无版本旧文件一律拒绝。
+
+## 2026-12-23 参考和取舍
+
+* OpenCost [v1.122.0](https://github.com/opencost/opencost/tree/96c67b0ce4223049ec94b44659123aa7b0f8c1b8) · [develop `3535a89e5aa7`](https://github.com/opencost/opencost/tree/3535a89e5aa7d76f267c4b8bf0187f72f134b383)（Apache-2.0）。[cloudcost.go](https://github.com/opencost/opencost/blob/3535a89e5aa7d76f267c4b8bf0187f72f134b383/core/pkg/opencost/cloudcost.go) 的 CloudCostSetRange.LoadCloudCost 与 [cloudcost_test.go](https://github.com/opencost/opencost/blob/3535a89e5aa7d76f267c4b8bf0187f72f134b383/core/pkg/opencost/cloudcost_test.go) 的 TestCloudCost_LoadCloudCost（Off Grid 窗口）→ US-02。借鉴 [成本与分配规范](https://opencost.io/docs/specification/) 的窗口和供应商成本区分，点事件保留原时刻，避免用浮点比例重分配账单。
+* FinOps Foundation 的 [FOCUS](https://focus.finops.org/docs/specification/v1-5/) [v1.5](https://github.com/FinOps-Open-Cost-and-Usage-Spec/FOCUS_Spec/tree/09d09ab07fbbb098eea09452222154c5d14eb407) · [working_draft `2f0fe5c1e64b`](https://github.com/FinOps-Open-Cost-and-Usage-Spec/FOCUS_Spec/tree/2f0fe5c1e64b8bda2b86ad627c1bc94cabc0df59)。对照 [billedcost.md](https://github.com/FinOps-Open-Cost-and-Usage-Spec/FOCUS_Spec/blob/2f0fe5c1e64b8bda2b86ad627c1bc94cabc0df59/specification/datasets/cost_and_usage/columns/billedcost.md)、[consumedquantity.md](https://github.com/FinOps-Open-Cost-and-Usage-Spec/FOCUS_Spec/blob/2f0fe5c1e64b8bda2b86ad627c1bc94cabc0df59/specification/datasets/cost_and_usage/columns/consumedquantity.md) 设计 US-03/05，开票金额独立于估算，保留币种和更正证据。引用 Joint Development Foundation Projects 及 FOCUS 贡献者的 [CC BY 4.0 资料](https://github.com/FinOps-Open-Cost-and-Usage-Spec/FOCUS_Spec/blob/09d09ab07fbbb098eea09452222154c5d14eb407/license.md)，未声明完整 FOCUS 导出兼容。
+* [Workers 价格文档](https://developers.cloudflare.com/workers/platform/pricing/) → US-04。按账户、月度、请求和 CPU 独立维度建模。此处的数值向量为合成数据，供应商导入器须独立锁定价格生效条件与适用计划。

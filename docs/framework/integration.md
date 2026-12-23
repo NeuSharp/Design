@@ -1,0 +1,95 @@
+# Kx.Integration · 静态路由、拆分与聚合
+
+主包引用 [Core](core.md)、[Messaging](messaging.md)。连接器通过已注册逻辑端点收发固定版本的消息，图中只有有限且可静态验证的节点。`Kx.Integration.Reliable` 额外组合 Integration、Core、Messaging、[Reliability](reliability.md)、[Execution](execution.md)、[Resilience](resilience.md)，负责持久组、Outbox 和过期唤醒。不存在指向宿主、HTTP 或商业连接器目录的强制依赖。
+
+## 公开接口
+
+```csharp
+public sealed record Part(string GroupId, int Index, int Count, Envelope<byte[]> Message);
+public enum Expiry { Reject, EmitPartial }
+public enum GroupState { Open, Released, Expired }
+public sealed record GroupKey(string Route, int Version, string Node, string GroupId);
+public sealed record Group(GroupKey Key, long Revision, long UntilUnixMs, int Count,
+    GroupState State, IReadOnlyList<Part> Parts);
+public interface IGroupStore {
+    Task<Group?> ReadAsync(GroupKey key, KxContext context);
+    Task<bool> SaveAsync(Group next, long expectedRevision, KxContext context);
+}
+public interface IFilter<T> { bool Accept(Envelope<T> message); }
+public interface ITransform<T,U> { U Map(Envelope<T> message); }
+public interface ISplitter<T,U> { IReadOnlyList<U> Split(Envelope<T> message); }
+public interface IAggregate {
+    byte[] Join(IReadOnlyList<Part> ordered, IReadOnlyList<int> missing);
+}
+public interface IConnector {
+    Task<Receipt> SendAsync(string destination, Envelope<byte[]> message, KxContext context);
+}
+public enum RouteState { Filtered, Waiting, Delivered, Staged, Partial, Quarantined }
+public sealed record RouteResult(RouteState State, IReadOnlyList<Receipt> Receipts,
+    string? ErrorCode);
+public interface IRoute {
+    Task<RouteResult> RunAsync(Envelope<byte[]> input, KxContext context);
+    Task<RouteResult> AcceptAsync(string node, Part part, KxContext context);
+    Task<RouteResult> ExpireAsync(GroupKey key, long revision, KxContext context);
+}
+```
+
+主包带 `MemoryGroupStore(IClock clock,int capacity=128)`，仅限当前实例内短生命周期处理。`ReadAsync` 读取快照副本，`SaveAsync` 以版本为 0 新建，其他值做 CAS，每次递增 1。重复与超时语义与持久版相同，但不跨实例保证去重。持久实现必须在同一事务中完成组变更与意图写入，禁止复用独立两次 Save/Send。叶包入口 `ReliableRoute(IRoutePlan plan,IAtomicStore store,IJobScheduler scheduler,IResiliencePipeline policy,IClock clock,IIdSource ids)` 实现 IRoute，主包 `DirectRoute(IRoutePlan plan,IGroupStore groups,IConnector connector,IClock clock)` 实现 IRoute。`IRoutePlan` 为生成或手写静态表，只有 `string Route`、`int Version`、`IReadOnlyList<RouteNode> Nodes` 三个 getter。
+
+### 路由定义与执行
+
+`RouteNode(string Name,NodeKind Kind,string[] Next,string? Target,IRouteOperation? Operation,int TimeoutMs,Expiry Expiry)` 为 sealed record。NodeKind 按顺序为 Filter、Map、Choose、Multicast、Split、Join、Send、Discard。`IRouteOperation` 提供 `IReadOnlyList<Envelope<byte[]>> Apply(Envelope<byte[]> input)`、`int Select(Envelope<byte[]> input)` 及 `IAggregate? Reducer` getter。生成 `RoutePlan` 实现 IRoutePlan，适配器使用已显式声明的 IMessageCodec 和泛型处理器，Select 仅供 Choose，Reducer 仅供 Join，其他节点未使用的方法抛 NotSupportedException。通过 `[RouteGraph(string route,int version)]` 标记 partial 类，`[RouteStage(string name,NodeKind kind,string[] next)]` 标记静态属性，属性提供 IRouteOperation，Send、Discard、Multicast 节点使用返回 null 的属性。具名参数 Target、TimeoutMs、Expiry 静态传入。手工表与生成表都复制并验证。发布新图时保留旧版实例直到最后一个旧组关闭。
+
+| 节点 | 算法 | 明确失败路径 |
+| --- | --- | --- |
+| Filter / Map | 各一条出边。Filter 只返回原消息或空，Map 只返回一个相同链根的新版本消息 | 错误类型、编解码或条数不符时零发送 |
+| Choose | Select 返回从 0 开始的出边序号，-1 选择最后一条显式默认边 | 其他越界值报 `integration.route` |
+| Multicast | 按声明顺序遍历 2..16 条不同边，每个分支使用独立字节快照 | 预演所有纯处理器通过后才准发 |
+| Split | 恰好一条出边，最多 16 个结果，按声明输出顺序编号 1..N；空时 Filtered | 不能动态追加项或改变 N；必须对应唯一 Join |
+| Join | 等齐或显式超时处理，强制后继为一个 Send，避免闭组后再发生无保护的多阶段写 | 重复、越界、缺项见下节 |
+| Send / Discard | 均无出边。Send 的 Target 为已注册逻辑端点；Discard 记录过滤计数 | 禁止从消息拼 URL、凭据或运行期方法名 |
+
+- Route 和节点名都匹配 `[a-z][a-z0-9_.-]{0,15}`，Version 1..65535。唯一入度零的根，最多 32 节点。生成时按 Ordinal 检查重名、未注册引用、不可达节点、环、多入口、出度、类型/codec 和最大路径展开数。禁止嵌套拆分、拆分后分叉与过滤、多个拆分共享 Join。拆分支路只允许 Map 至 Join。保证每次输入最多 16 次终端发送或分片。为避免在直发后出现后续未提交分组，含 Split 的路径与独立 Send 路径之间仅允许 Choose，禁止在 Split 上游使用 Multicast。图非法 `KXINTEGRATION001`，类型非法 `KXINTEGRATION002`，展开超限 `KXINTEGRATION003`。生产路径是静态 switch 或直接委托，无脚本解释、反射、在线图编译或全局单例状态。
+- 外部输入 ID 限 1..48 个 Messaging ID 字符，原始 Body 最多 32768 字节。节点间保留 CorrelationId（空时用根 ID）、CausationId 指向直接父 ID，CreatedUnixMs 保留最初事件时间；派生 ID 依次对 Route、无前导零的版本十进制、根 ID、两位节点序号、两位分支号、两位片号做 Reliability 的长度前缀组合。节点拓扑排序的并列项按 Ordinal 升序；分支序号按 Next 声明顺序深度优先从 1 静态编号，不随重试或已完成分支变化。两位数左补 0，片号 00 表示非分片（含 Join 输出）。最终 ID 不得超过 128 字符，处理器不能覆写追踪和身份。发送上限按完整编码帧计算，持久桥的单个帧最多 32768 字节。
+- DirectRoute 按顺序发送，收到 NotSubmitted 或 SubmittedUnknown 立即停止，返回 Partial、截至失败项的有序回执和 `integration.incomplete`。禁无条件重发成功分支。全部成功为 Delivered，过滤或丢弃为 Filtered。连接器适配器每次调用由装配根验证身份和逻辑目标。外部响应驱动后续处理时，新输入通过订阅进入另一路由。长时补偿与定时任务交给 Execution。
+
+### 分片、持久聚合与过期
+
+1. Split 将原输入 ID 作为 GroupId，Part.Index 从 1 开始。对外只在同一已部署版本、同一 Join 的 `AcceptAsync` 接受经授权的离散分片。固定 GroupId、Count 和 Kind/Version，1≤Index≤Count≤16。每个编码后分片最多 4096 字节。按租户及完整 GroupKey 隔离。第一片确定 `UntilUnixMs=now+TimeoutMs`，超时范围 100..86400000 毫秒，不随新片续期。IClock 显式传入，过期比较使用 now≥until。
+2. 以 Index 为唯一槽，重复且整帧相同只返回 Waiting，不推进 Revision。重复槽不同内容、总数或类型改变均 Quarantined，错误 `integration.part_conflict`，不污染原组。排序只看 Index，不按到达时间。到齐时一次 CAS 由 Open 转 Released 并生成 Join 结果。CAS 失败重读，最多 4 次，之后返回 `integration.contended` 可重试。Reducer 必须无 I/O、确定且无共享状态，竞争下可重复计算。最终只提交一个结果。
+3. 到期优先于最后一片，旧版过期触发只重读最新状态。默认 Reject 转 Expired，保存缺失索引与 `integration.expired`，输出数 0。显式 EmitPartial 将已到片按序和缺号列表传入 Join，使用单独注册的 `integration.partial` Kind 作为输出并标记 Expired。关闭后保留不可再打开的墓碑；任何迟到片都不再改变结果，已关闭重投走重复响应。内存模式容量含墓碑，满时拒绝新组 `integration.capacity`，避免悄然丢去重。
+4. 可靠模式下没有 Join 的主输入以 Scope=`integration.<route>.<version>` 和输入 ID 在同一 Operation 写全套 Effect，返回 Staged，等待分支无即时回执。发送时使用 Output.Id 作为 Effect.Key，已编码的完整帧为 Effect.Payload，Destination 与 Send 的 Target 相同，目标 Sink 登记为原帧转发。有 Join 时按 Index 逐片走相同持久 AcceptAsync，最后一片与聚合意图同事务；中断重投时全部分片 ID 必须保持。每个组以 `integration.group` 区的独立 Cell 保留整个组，ID 为长度前缀组合 GroupKey，Due 等于过期时刻。每个片的去重按组、索引与消息 ID 归属，操作键为 IIdSource 分配的独立技术 ID，CAS 保证同分片不会重复落库；闭组事务同时写墓碑、清 Due、入单个聚合意图。意图发送者按 [Reliability](reliability.md) 核对，只有已配 Inbox 的目标声明可安全重投。Receipt 未知不调用下一个连接器，不回退为直连。
+5. 每租户注册一个每分钟执行的 Execution Schedule，扫描最多 32 组 Due，逐项 ExpireAsync。其余积压按 Due 顺序在后续轮次继续；100ms 是逻辑截止，无低延迟唤醒承诺。Resilience 仅包装单次可中断读取/连接准入，禁自动重发未确认分支。过期并发与最后一片共用同一 CAS。过期发出后重启也不能再次产出。
+
+## 二进制分组与升级
+
+分片的消息始终使用 [Messaging](messaging.md) 的原始封套。可选 Kx.Serialization 只在应用提供的 IMessageCodec 内映射 DTO。聚合存储禁止重编码内层 DTO，原帧做字节比较，避免属性顺序或数字转换改变重复判定。v1 各类记录以版本号 01 和类别各占一个字节开头。`b/h/l` 分别为 u8、u16、i64 大端；`s` 为 u32 大端字节数跟严格 UTF-8，`d` 同长度前缀跟原字节，禁止 BOM、无效字符、溢出和尾随内容。GroupId 与源 ID 一样限 48 个字符。
+
+| 类别 | 完整布局 |
+| --- | --- |
+| 01 / 持久组 | `s Route, h Version, s Node, s GroupId, l Revision, l UntilUnixMs, b Count, b State, h receivedMask, b storedCount`，再按 Index 递增写 storedCount 个 `b Index, d envelope`。receivedMask 的最低位代表第 1 片 |
+| 02 / 独立 Part | `s GroupId, b Index, b Count, d envelope`。外层订阅绑定确定 Route、Version 与 Node，不允许分片指定处理器 |
+| 03 / 聚合操作请求 | `s Route, h Version, s Node, s GroupId, l expectedRevision, b reason`，reason=0 后跟 `d(Part)`，reason=1 为受信过期任务，无其他字段 |
+| 04 / 持久路由回执 | `b state, b hasCode`，仅 hasCode=1 追加 `s code`，错误码最长 64 ASCII 字节。仅存 Filtered=0、Waiting=1、Staged=3、Quarantined=5，不存尚未确认的供应商 Receipt |
+
+组主键由 Route、Version 的无前导零十进制、Node、GroupId 按 Reliability 长度前缀组合。读取时必须核对租户、键和 Cell.Version。State=0 为 Open，此时 Cell.Due 必须等于 UntilUnixMs，storedCount 等于置位数，1 至 Count-1；片号与置位一一对应。首片本身完整时直接写闭组。State=1 为 Released，掩码为 Count 个低位全 1；State=2 为 Expired，掩码仍为原值，缺号取 Count 内的补集。两个终态都清空到期索引、storedCount=0、无内层帧。闭组返回空 Parts，墓碑永不恢复为 Open。终态重投只读原结果，不比较已丢弃的正文。过期部分结果通过已提交的 Outbox 原始帧恢复，禁止重新执行 Reducer。
+
+解码按输入长度与各字段上限先验证，再复制帧；单个组数据上限 66560 字节。类型或版本未知报 `integration.incompatible`，字段矛盾报 `integration.corrupt`，均停止发送并保留原记录。直接模式先保存终态再发；若发送结果丢失，报告 Partial，无法跨实例恢复，业务要求恢复时只允许装配 ReliableRoute。可靠模式的每个预演阶段累加全部输出预算（含操作输入和回复），超出 16 项或 512 KiB 在首笔意图前报 `integration.limit`，不拆成独立事务规避约束。
+
+### 字节对照
+
+下表的帧是 MSG01 的 25 字节消息。Route=r、Version=1、Node=j、GroupId=A。时间为 200 的数字样本省略业务入口时钟，以便独立解码。
+
+| 样本 | 完整十六进制 |
+| --- | --- |
+| 第 2 片，共 3 片，38 字节 | `010200000001410203000000194b584d010141016b00010000000000000000000000000001ff` |
+| v1 组仅第 2 片，Revision=1，70 字节 | `010100000001720001000000016a0000000141000000000000000100000000000000c8030000020102000000194b584d010141016b00010000000000000000000000000001ff` |
+| 另一组的两片完整墓碑，Revision=2，40 字节 | `010100000001720001000000016a0000000141000000000000000200000000000000c80201000300` |
+
+轮换时按旧 GroupKey 固定 Route.Version、Join 语义、超时参数和目标映射。先发布同时识别旧新版本的读取器，按原始 GroupKey 交给原图完成。新流量明确选择新图，过期扫描器按键派发版本。撤掉旧图的前提是旧版没有 Open 或未决意图，墓碑与旧字节读取器长期保留。新二进制格式只在所有桥可双读后启用，不就地重编码旧帧。若重启时缺版本，隔离待处理组，禁止按新超时计算、补发或覆盖旧组。
+
+## 研究对照
+
+2026-12-23 核对 Spring Integration 稳定 [v7.2.1](https://github.com/spring-projects/spring-integration/tree/d19a4d3576dc73b76bcdf7c61d9c1b804ed7de98) 与 main。[RecipientListRouter.java](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/main/java/org/springframework/integration/router/RecipientListRouter.java) 和 [RecipientListRouterTests.java](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/test/java/org/springframework/integration/router/RecipientListRouterTests.java) 的 `sendFailureOnMiddleRecipientTriggersExceptionByDefault`、`routeToDefaultChannelNoSelectorHits` 映射 IN02/03。[AbstractCorrelatingMessageHandler.java](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/main/java/org/springframework/integration/aggregator/AbstractCorrelatingMessageHandler.java)、[SequenceSizeReleaseStrategy.java](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/main/java/org/springframework/integration/aggregator/SequenceSizeReleaseStrategy.java) 与 [AggregatorTests.java](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/test/java/org/springframework/integration/aggregator/AggregatorTests.java) 的 `shouldRejectDuplicatedSequenceNumbers`、`testShouldNotSendPartialResultOnTimeoutByDefault` 映射 IN04/05，[ConcurrentAggregatorTests.java](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/test/java/org/springframework/integration/aggregator/ConcurrentAggregatorTests.java) 的同键并发关闭映射 IN06。抽查上述文件在标签和 main 一致，Kx 的锁边界换成 CAS，禁止持锁等待网络。
+
+Apache Camel 公开标签 [camel-4.24.0](https://github.com/apache/camel/tree/7a4dea081f45adffc997ee6dfac03268da4e3104) 与 main 对照。[AggregateProcessor.java](https://github.com/apache/camel/blob/8c843aac1b076dafe4d44be2105ab4bdb21ed48a/core/camel-core-processor/src/main/java/org/apache/camel/processor/aggregate/AggregateProcessor.java) 的完成、乐观冲突和恢复状态与 [AggregateDiscardOnTimeoutTest.java](https://github.com/apache/camel/blob/8c843aac1b076dafe4d44be2105ab4bdb21ed48a/core/camel-core/src/test/java/org/apache/camel/processor/aggregator/AggregateDiscardOnTimeoutTest.java) 的 `testAggregateDiscardOnTimeout` 对应 IN05/07。main 增加了读取 Exchange 属性以判断完成的路径，Kx 不接收消息内强制闭组标志，闭组只由计数和受信时间触发。仅按行为独立编写规格，未引入 Java 运行时。

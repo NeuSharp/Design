@@ -1,0 +1,69 @@
+# Kx.Streaming · 可取消的事件流
+
+用途是让本地消费者、Execution、模型调用与 Harness 使用一种有界拉取约定。HTTP/SSE、Hub、持久日志和队列在外层。NuGet `Kx.Streaming → Kx.Core`，不传递 JSON、网络、Channel、数据库、DI 生成器。保持普通方法返回 `IAsyncEnumerable<T>` 的能力，仅需可观察事件语义的地方才引入此包。
+
+## 发布面与所有权
+
+以下为签名清单，方法体省略。类型均位于 `Kx.Streaming`。
+
+```csharp
+public readonly record struct StreamEvent<T>(
+    long Sequence, string Kind, T Value, string? Cursor = null);
+
+public interface IRecoverableStream<T>
+{
+    IAsyncEnumerable<StreamEvent<T>> ReadAfter(string? cursor, KxContext context);
+}
+
+public interface IStreamSink<T>
+{
+    Task WriteAsync(StreamEvent<T> item, KxContext context);
+}
+
+public static class StreamPump
+{
+    public static Task<long> CopyAsync<T>(IAsyncEnumerable<StreamEvent<T>> source,
+        IStreamSink<T> sink, IClock clock, KxContext context);
+    public static IAsyncEnumerable<StreamEvent<T>> Guard<T>(
+        IAsyncEnumerable<StreamEvent<T>> source, IClock clock, KxContext context);
+}
+```
+
+* 每次调用 Guard 产生仅可枚举一次的序列，重复 GetAsyncEnumerator 抛 `streaming.consumed`。要再次订阅，重新调用源工厂和 Guard。每次订阅只取一次底层枚举器。不缓存或暗中重新枚举一次性源。空源合法。CopyAsync 在 Guard 之上串行写入，成功返回写入数，异常不返回部分成功数。调用者拥有 sink，Pump 拥有本次枚举器及 link。sink 在任务成功前须消费或复制缓冲引用。
+* Sequence 是**本次**订阅从 1 开始的连续正 Int64，与业务持久序号分离。先校验再传给消费者，出现跳号、倒退、重复或上限后还有值即 `streaming.sequence`。到达上限后仍能正常结束。Kind 按 ASCII `[a-z][a-z0-9_.-]{0,63}` 全串校验，错误为 `streaming.kind`。Value 使用 T 的可空性，调用者选择已知闭合类型。序号跨 JS 使用十进制字符串。
+* 无恢复能力的源全部 Cursor 为 null。支持恢复的源每项携带 `[A-Za-z0-9._~-]{1,512}` 不透明定位符。首项确定模式，混用、非法字符、超长或连续两项同一非空值为 `streaming.cursor`。通用层不比较字典序、不持有历史集合。恢复源须确保同一快照内定位符唯一、稳定。恢复请求经原操作重新鉴权，按已验证 tenant、subject、订阅资源、过滤条件、模式版本校验归属。非法或不属于当前订阅统一 `streaming.cursor`，已过保留期为 `streaming.expired`，不支持恢复却提供游标为 `streaming.unsupported`。不泄露其他订阅是否存在。
+* ReadAfter(null) 从现存最早可读事件开始，ReadAfter(c) 跳过 c 对应项。先在存储边界取得高水位 H 和订阅位置，用持久序号顺读至 H，再从 H 后读取。通知仅唤醒重读，不能作为唯一的新增事件来源。遇保留窗口越过尚未读出的持久位置则失败。外部提交游标必须晚于业务消费成功，断开后允许重复，业务侧按持久事件 ID 去重。无限实时流结束只说明订阅关闭，业务终态应有领域事件。Execution、Reliability 或应用拥有存储与重放实现。
+* 事件序列不编码通用“出错事件”或“完成项”。正常为 MoveNextAsync=false，协作取消为 OperationCanceledException，预算为 `core.deadline_exceeded`，领域错误保留 KxException。外层必须屏蔽其他异常消息。流订阅取消只释放本次读取资源，对独立作业的取消须走作业命令。
+
+## 拉取、取消与故障优先级
+
+| 转换 | 动作 | 验收不变量 |
+| --- | --- | --- |
+| 未开始 → 首次 Move | 先 `context.ThrowIfStopped(clock)`。以 `context.Link(enumeratorToken, null)` 建 lease，复查 lease.Context，再用其 Cancellation 创建源枚举器 | 链接失败未访问数据源。若源工厂已抛，仍释放 lease |
+| 可读 → 等待一项 | 每次读取前后复查预算和取消，每个 ValueTask 只 await 一次。true 后验证元数据，false 进入收尾 | 同一枚举器并发 Move 或读取期间并发 Dispose 由外壳拒绝 `streaming.busy`，不损坏原状态 |
+| 已取项 → 等待 sink | 复查停止，再 await WriteAsync，再复查。写成功才允许请求下一项 | 同时在途至多一项，零预读，不并发写。传输层自己对编码后的字节设限 |
+| 任一活动态 → 收尾 | 退出、break、取消、异常均先 await 枚举器 DisposeAsync，再释放 lease。仅一次，重复已完成的 Dispose 为空操作 | 已关闭 Move 返回 false。Current 仅成功 Move 后到下次 Move 或释放前有效，其余抛 InvalidOperationException |
+| 收尾失败 | 原始异常优先，清理异常只作受控诊断。仅清理失败则传播清理异常 | 禁止覆盖已确认的写失败，禁止再请求一项 |
+
+适配器把断线 token 与父上下文 link 到枚举完成，梳理写端被阻塞时的取消路径。协作取消依赖底层 I/O 实现，禁止通过丢弃未完成任务伪造停止。不可暂停的回调源用单生产者单消费者、至多 16 项且累计至多 65536 字节的有界队列，满时中止上游并以 `streaming.overflow` 结束，释放未交付项，禁止静默丢弃。能控制拉取的源直接串行，不加此队列。WebSocket 宿主接受写入不代表远端已消费。
+
+## 依据与边界
+
+2026-12-23 核读 [Reactive Streams 1.0.4](https://github.com/reactive-streams/reactive-streams-jvm/tree/944163a4b2477a2bebaaada86b0ba910b6302f2f) 与 [主线 PublisherVerification](https://github.com/reactive-streams/reactive-streams-jvm/blob/a625d3aba756e9842ad1291a5b73f5db280b6168/tck/src/main/java/org/reactivestreams/tck/PublisherVerification.java)。吸收需求量、顺序、完成、取消可重复和回收约束。每次 Move 代表最多一项需求，不实现 Java 的 request(n)、Scheduler 或 TCK 二进制兼容。[Spring WebFlux 返回流](https://docs.spring.io/spring-framework/reference/web/webflux/controller/ann-methods/return-types.html) 与 [7.1.1 后主线写入器](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-web/src/main/java/org/springframework/http/codec/ServerSentEventHttpMessageWriter.java) 体现按项刷新与未消费缓冲释放，传输行为见 [HTTP](http.md)。
+
+NetWasm [v0.17.1 枚举契约](https://github.com/zion-sati/NetWasm/blob/v0.17.1/src/NetWasm.CoreLib/Collections/Generic/IAsyncEnumerable.cs)、主线 [MoveNextAsync](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Collections/Generic/IAsyncEnumerator.cs) 与 [取消链接](https://github.com/zion-sati/NetWasm/blob/b968bfbc4e9f754caaa5bdada0c243ce506cbdd2/src/NetWasm.CoreLib/Threading/Cancellation.cs) 具有必要签名。Guard 采用显式枚举器以检查重入。源端 async iterator 如在发布后 lowering 失败，适配层改用同接口的显式状态机重跑；BCL 签名、取消、异步释放任一缺失则该宿主流能力不通过。官方 .NET 12 WASI 独立执行同一探针。CoreCLR 源码检查不能代替这两条结果。
+
+## 跨协议的编码与位置
+
+单一事件 `StreamEvent<string>(1,"item","月","c7")` 在不同介质的投影如下。事件只持有值，不提供默认 JSON 反射入口。通过应用组合根传入的强类型编解码器只处理 Value。若使用独立 Kx.Serialization，先将该值的 Encode 结果校验为单一 UTF-8 JSON 值，再直接嵌入目标对象。不得把已编码的 JSON 再包成另一段字符串。
+
+| 字段 | SSE | Hub 的 item | 持久源 |
+| --- | --- | --- | --- |
+| Sequence | data.sequence 为 "1" | sequence 为 "1" | 重开后从 1 重算，不写成永久事件 ID |
+| Kind | event 为 item | kind 为 item | 稳定的业务类别。跨 SSE 与 Hub 的操作一律保留 kx.end 给 SSE 终态 |
+| Value | data.value 为 `"\u6708"` | value 为 `"\u6708"` | 源自行维护类型版本，禁止用连接协商版本替代 |
+| Cursor | id 为 c7 | cursor 为 "c7" | 仅在业务消费成功时确认 c7，epoch 变化由源重新检查 |
+
+阅读交付点有三种。**源读出**后只在当前订阅内增加候选序号。**写入返回**后增加 CopyAsync 成功写数；它不修改持久位置。**消费确认**由业务订阅方单独提交。源读取成功但编码失败时应先停写再释放，记录失败的候选序号，禁止对剩余源继续 Move。若写出已经确定成功又遇到取消，Cancel 终止后续工作，不把已写数据改判为未发送。重放以最后持久确认的位置为准。
+
+不可暂停源队列的容量单位是回调已经交付的、不可变的有效载荷字节，不按 CLR 对象大小或数组容量推测。回调只能提供未编码对象时，须先由宿主声明并执行有界编码，无法给出字节上界则注册失败 `streaming.unsupported`。同时满足项数和字节数两个上限才可入队，在途写占用仍计入上限，写完成或所有权已归还才扣减。对第一个溢出拒绝入队、停止上游、清空未发项并释放，已交给宿主的写等待真实结算。取消与溢出竞争时，首个已登记的终止原因获胜。所有清理动作都只执行一次。

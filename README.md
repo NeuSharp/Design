@@ -1,30 +1,26 @@
-# NeuSharp Design · SQLite
+# NeuSharp Design · Kx
 
-Design contracts for a SQLite-only C# library with jOOQ-style queries, source generation and AOT execution in SharpFlare. The proposed product name is **Kx.Sqlite**. These documents specify behavior and report research. No package has been built here.
+为 C# WASM AOT 设计的 Spring 式企业框架。Cloudflare 优先，公开模块可独立引用，服务装配、代理、映射与诊断尽量前移至编译期。这里存放可审阅的设计、证据与测试条件。功能实现进度不能由文档数量推断。
 
-[Start with the architecture and examples](docs/sqlite/README.md) · [Current phase](CURRENT-PHASE.md) · [Contract index](docs/sqlite/contracts/index.json) · [Document CI](eng/ci/README.md)
+**[完整设计与阅读顺序](docs/framework/README.md)** · [53 个项目的直接依赖](docs/framework/packages.tsv) · [28 个联合用例](docs/framework/gates.tsv) · [9 条端到端路径](docs/framework/flows.tsv) · [当前阶段](CURRENT-PHASE.md)
 
-The [implementation plan and evidence](https://github.com/NeuSharp/Plan/tree/sqlite/docs/sqlite) live on the `sqlite` branch of NeuSharp/Plan. Start with that branch and use the exact revision of this repository named in [design-inputs.json](https://github.com/NeuSharp/Plan/blob/sqlite/docs/sqlite/design-inputs.json). Fetch both repositories from `sqlite`. No review branch is needed.
+| 目标 | 阅读路径 |
+| --- | --- |
+| 独立实现底层装配 | [Core](docs/framework/core.md) → [Aop](docs/framework/aop.md) → [Generators](docs/framework/generators.md) → [Analyzers](docs/framework/analyzers.md) |
+| 同一 DTO 走不同传输 | [Serialization](docs/framework/serialization.md) → [Rpc](docs/framework/rpc.md) → [Http](docs/framework/http.md) / [SignalR](docs/framework/signalr.md) |
+| 判断一次写入能否安全重试 | [Sqlite 增量](docs/framework/sqlite.md) → [原始 jOOQ 合同](docs/sqlite/README.md) → [Reliability](docs/framework/reliability.md) → [Execution](docs/framework/execution.md) |
+| 复核兼容性和成本 | [WASM 对照与已知阻塞](docs/framework/wasm.md) → [测试原则](docs/framework/testing.md) → [资源计量](docs/framework/usage.md) |
 
-[The project graph](docs/sqlite/contracts/projects.tsv) separates the portable database interfaces from the SharpFlare implementation. The [binding contract](docs/sqlite/runtime/cloudflare.md) limits the current work to D1 and SQLite-backed Durable Objects. WebSocket transport is a future extension point only.
+模块级实施步骤与 TestSpec 归 [NeuSharp/Plan](https://github.com/NeuSharp/Plan)。Plan 按提交锁定本仓内容。文档 PR 目标为 `main`。SQL 历史分支保留供差分审阅。
 
-The [host upgrade procedure](docs/sqlite/runtime/upgrades.md) separates changes to the guest toolchain from changes to selected assemblies, generated code and public behavior. The [ten checks](docs/sqlite/contracts/upgrades.tsv) apply to existing packets. A future .NET 12 host still needs its own qualification.
+## 本地 Python 校验
 
-Follow the [NUKE contract](docs/sqlite/contracts/nuke.md) for Kx. Design uses Python for document verification.
+在仓库根用 Python 3.11+ 和 Git 运行。检查不需要产品仓或宿主。`--impact` 可传任意模块 key。
 
 ```sh
 python3 eng/ci/run.py --all
-python3 eng/ci/run.py --event pull_request --base origin/sqlite --head HEAD --list
+python3 eng/ci/framework.py --impact serialization
+python3 eng/ci/run.py --event pull_request --base origin/main --head HEAD --list --json
 ```
 
-## 中文导读
-
-[本地验收与优化](docs/sqlite/contracts/local-verification.md)将 117 项行为和另外 10 项工程任务逐项配上对照实验。使用[条件判断表](docs/sqlite/contracts/qualifications.tsv)核对 64 个依赖版本、模块或适配器的组合。云端验证留到后续阶段。
-
-[设计索引](docs/sqlite/README.md)按调用方式、SQL 语义和执行环境组织。要核对某个方法，请先查 [jOOQ 重载清单](docs/sqlite/surface/README.md)，再读对应章节和[三端行为矩阵](docs/sqlite/contracts/features.tsv)。矩阵描述目标和验证方法。实际的 JVM、NativeAOT 和 Wrangler 实验记录放在 Plan。
-
-第二轮审查把 [jOOQ 运行时](docs/sqlite/surface/api.tsv)、[元数据与代码生成](docs/sqlite/surface/tooling.tsv)和[手册示例](docs/sqlite/surface/manual.tsv)分开核对。31,732 个审查项都有初始负责的任务。实际支持范围仍须通过消费者编译、独立 SQLite 对照和对应宿主的执行证据来确认。
-
-```sh
-python3 eng/surface/queue_index.py --packet SQ-SELECT
-```
+[选择与最终判定](docs/framework/ci.md) · [维护说明](eng/ci/README.md)

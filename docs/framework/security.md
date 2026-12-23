@@ -1,0 +1,72 @@
+# Kx.Security · 每次调用核验身份与授权
+
+`Kx.Security → Kx.Core`。包内保留身份适配契约、入口策略和拒绝语义。通用技术授权与调用方的用户表、商业角色、租户成员关系和审计保留策略分开。HTTP、Hub、队列、任务和工具均由应用组合根创建 AccessRequest，各模块不引用具体身份库。身份来源只允许受信宿主或经独立资格验证的标准库。
+
+## 公开契约
+
+```csharp
+public sealed class CredentialRef {
+    public CredentialRef();
+    public override string ToString();
+}
+public sealed record AccessRequest(string Operation, string? Resource,
+    string? RequestedTenant, CredentialRef? Credential);
+public sealed record VerifiedIdentity(string SubjectId, string? TenantId, long ExpiresUnixMs);
+public enum Decision { Deny = 0, Permit = 1, Abstain = 2 }
+public enum Match { All = 0, Any = 1 }
+public sealed record AccessRule(string Operation, bool Public, bool TenantRequired,
+    bool ResourceRequired, Match Match, IReadOnlyList<string> Permissions);
+public interface IIdentityVerifier {
+    Task<VerifiedIdentity?> VerifyAsync(CredentialRef credential, KxContext context);
+}
+public interface IPermissionEvaluator {
+    Task<Decision> EvaluateAsync(string permission, string operation, string? resource,
+        KxContext context);
+}
+public interface ISecurityGate {
+    Task<KxContext> EnterAsync(AccessRequest request, KxContext context);
+}
+```
+
+- 公开密封 `SecurityGate(IReadOnlyList<AccessRule> rules, IIdentityVerifier verifier, IPermissionEvaluator evaluator, IClock clock) : ISecurityGate`。按 ordinal 复制静态清单成只读索引。无隐式兜底、角色前缀、动态脚本或字符串通配。查找复杂度均摊 O(1)，每次最多调用一次 verifier 和 16 次 evaluator，串行短路，不缓存调用结果。
+- `CredentialRef` 使用对象引用相等，ToString 恒为 `[redacted]`，不携带原文或身份字段。每次入口由调用方的请求级 verifier 生成新对象，**仅在该 verifier 持有的当前调用映射中**与宿主提供的凭据或受控会话关联。用完在 finally 删除关联并释放宿主资源。新建空引用、跨请求引用及反序列化对象均无法命中。禁止序列化引用、完整 AccessRequest 或 VerifiedIdentity。不得把映射、身份、I/O 句柄、令牌装入 singleton、缓存键、DO 附件或任务状态。
+- 身份生成必须满足 Core 的 SubjectId/TenantId 约束。主体在部署的信任域内唯一，多个发行方的同名主体由 verifier 按受信发行方分区后映射到不同内部 ID。验证结果必须来自当前时刻有效的主体、租户绑定和会话。外部租户、资源或角色字符串都是请求参数，不能作为授权证据。
+
+## 入口声明与静态检查
+
+在可远程访问的接口方法或静态 HTTP 入口方法上标注二选一的 public sealed 特性。`PublicAccessAttribute(string operation)` 仅有只读 Operation。`RequireAccessAttribute(string operation, params string[] permissions)` 有只读 Operation 和 Permissions，另有可命名赋值的 `bool TenantRequired`、`bool ResourceRequired`（均默认 false）与 `Match Match`（默认 All）。操作由编译期分发表确定，资源由该分发表指定的已解码参数提取，租户来自可信路由期望值或显式请求。ResourceRequired 的绑定来自声明方同名的静态资源选择表，逐 Operation 注册一个纯函数，从规范路由、Hub 参数或任务引用中取得唯一 ID。在启动时拒绝缺失的手写绑定。ResourceRequired 场景的 evaluator 必须按**最终实际资源**与已验证租户的关联判定，授权和后续操作共用同一规范资源 ID，不能再用请求体替换。
+
+组合根需要静态策略清单时，以无参的 `Kx.Security.AccessSurfaceAttribute` 标记顶层非泛型接口或静态入口类，标记为 public sealed，不继承、不重复。该类型的所有公开普通方法均为入口。Kx.Generators 的 Security 特性按此显式声明在声明方命名空间生成 `internal static <DeclaringType>AccessRules.Create()` 返回 `IReadOnlyList<AccessRule>`，角色 AccessRules。组合根合并并校验所有已公开入口。没有采用特性时手写索引和入口清单执行相同检查。Operation 是区分大小写的稳定技术 ID，匹配 `[A-Za-z][A-Za-z0-9_.-]{0,127}`，permission 按同一规则，列表内不重复。公开入口要求 Permissions 为空、Match=All 且两个 Required 均为 false。受保护入口要求 1..16 个 permission，Match 指定为 All 或 Any。
+
+| 编译期错误 | 触发 | 手工装配 |
+| --- | --- | --- |
+| KXSECURITY001 | 入口无声明、双重声明或声明与入口表不一致 | 启动前清单比对失败 |
+| KXSECURITY002 | 重复、非法 Operation 或 permission，列表越界 | 构造时 ArgumentException |
+| KXSECURITY003 | 无效 Match、公开入口带保护参数、声明类型形状错误 | 启动前拒绝 |
+| KXSECURITY004 | 身份、上下文或凭据类型暴露为可序列化契约字段 | 静态契约测试失败，禁止打包 |
+
+## 执行状态与失败语义
+
+1. 入口新建匿名上下文，带身份的 context 进入 Gate 直接拒绝 `security.forbidden`。不能只看上次 WithIdentity。先检查停止条件，按 Operation 精确命中，未知即 forbidden。Public 只运行匿名逻辑，忽略未使用的凭据、不调用 verifier，拒绝传入资源或租户。需要身份个性化的路径必须独立声明为受保护入口。
+2. Protected 要求有 Credential，调用 verifier。缺失、返回 null、无效身份、已撤销或 `now >= ExpiresUnixMs` 报 `security.unauthenticated`。RequestedTenant 一旦提供必须与 verified.TenantId 按 ordinal 相等；TenantRequired 时**两者均须提供**。ResourceRequired 时 Resource 必须非空、无首尾空白、无控制字符、长度 ≤ 512 UTF-16 单元。非资源策略要求 Resource 为 null。错误均为 forbidden。
+3. 在匿名上下文上调用一次 `WithIdentity(subjectId,tenantId)`，再 `Child(default, expiresUnixMs)` 将预算收紧。按声明顺序执行 evaluator，逐个传相同身份和资源。All 要求每项明确 Permit，Deny 或 Abstain 立即拒绝。Any 遇首个 Permit 立即通过，全部非 Permit 拒绝。未知枚举、provider 异常或不可用转 `security.unavailable`，不切换备用身份。保留父取消和截止时间，取消优先，每次 await 前后对父上下文检查，身份到期再判 unauthenticated。通过时返回已收紧的上下文。执行中超过已收紧预算由 Core 终止，不能借刷新凭据扩展原预算。
+4. 仅通过后打开处理器的 KxScope，再验证输入、读缓存和启动业务。入口清单与 AOP 的 Security 槽由同一个组合根调用一次，禁止在已绑定上下文上重复 EnterAsync。对可独立授权的嵌套工具，组合根从原 Context 的 traceId、取消和剩余截止时间重建匿名上下文，再核验当前凭据并比较主体与租户，任何变化均拒绝。不得在旧 Context 上赋第二次身份。
+5. WebSocket 握手时校验受支持来源，浏览器受保护入口只允许静态白名单 Origin。每个 Hub 调用、入组、恢复、向受保护流发送下一项及每个持久步骤恢复均重新查受控会话和权限。休眠仅保留非凭据型关联 ID，宿主重建须同时验证连接归属、主体和租户，无法重验则终止并要求重新建立连接。队列和任务只能凭服务身份或当前仍有效的委托恢复，不能信任载荷中的身份。权限撤销后拒绝新的副作用，已提交操作不回滚。资源所属关系可变时在业务写边界再次比对授权条件。
+6. 错误经 KxException 暴露固定码与固定消息，仅 unavailable 标记 Retryable，不自动重试写入。安全事件只保留 TraceId、已登记 Operation、结果类别、公开错误码与耗时。HTTP 受保护 Bearer 入口的无凭据响应为 401 并附 `WWW-Authenticate: Bearer`，无效凭据为 401 和 `error="invalid_token"`，不足权限为 403，身份服务不可用为 503；多重凭据等格式错误在 Gate 前返回 400。Hub 使用已有错误帧，任务由执行器判断暂停或终止。无论哪条路径都不透出内部异常或策略细节。
+
+## 序列化白名单与入口实例
+
+CredentialRef、VerifiedIdentity、AccessRequest、KxContext、令牌、密钥、宿主会话对象和授权决定都不参与请求 DTO、响应 DTO 或恢复载体的生成。KXSECURITY004 检查显式安全入口能到达的线 DTO 图，检查构造器参数和公共实例属性，递归进入数组、可空底层类型及已闭合的泛型实参。以类型符号和所属程序集判等，访问集合防循环，定位到首次引入受禁类型的声明。基础设施方法的末尾 KxContext 是调用参数，绝不进入线 DTO。手写 codec 必须逐项列出输出字段并执行相同的负样本，禁用将整个上下文转成 object 的兜底序列化。安全事件投影只允许固定五个字段 `code`、`operation`、`outcome`、`traceId` 和 `elapsedMs`，其中 outcome 固定为 `permit`、`deny`、`unavailable`、`cancelled` 之一，code 为已登记的错误码或成功时的空串。未知 operation 记录固定值 `unknown`，不回显请求值。耗时使用非负 int 毫秒，超过上限饱和。日志记录与授权来源严格隔离。
+
+示例规则为 `new AccessRule("document.read",false,true,true,Match.All,new[]{"read","owner"})`。路由 `/tenants/A/docs/r` 已在入口解码一次，组合根构造 `new AccessRequest("document.read","r","A",credential)`。credential 的可信映射为 u/A、到期 120。now=100、父截止 105，请求从匿名上下文进入。若 read=Permit、owner=Abstain，抛 security.forbidden，委托计数 2，业务处理器计数 0。固定示例耗时为 2ms，仅允许输出以下事件，字段顺序按 JSON 对象语义比较。
+
+```json
+{"code":"security.forbidden","elapsedMs":2,"operation":"document.read","outcome":"deny","traceId":"11111111111111111111111111111111"}
+```
+
+恢复端只有 SignalR 持久目录的连接关联或任务存储中已登记的委托关联可用于查询当前凭据，引用不得作为授权证明。仅允许上层协议列出的版本、关联、计数和时限等字段。日志或检查点里的 operation、主体别名和历史决定不构成授权输入。旧版本若持久化凭据或可直接恢复权限，拒绝读取，清除旧会话并请求重新认证，任务暂停等待有效的委托关联。
+
+## 宿主适配与上游证据 · 2026-12-23
+
+- 主包不解析 JWT。[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/) 入口由宿主经受信配置和成熟验证组件核验签名、明确允许的方法、发行者、受众、类型、有效期与当前会话状态。只接受配置的密钥来源，验证失败拒绝，轮换期间须通过真实绑定测试。[RFC 8725](https://datatracker.ietf.org/doc/html/rfc8725#section-3) 与 [RFC 6750](https://datatracker.ietf.org/doc/html/rfc6750#section-3.1) 对应 SEC04。未具备验证能力时整个受保护入口禁止上线，不能改为信任转发字段。普通 .NET、NetWasm、官方 WASI 的宿主资格分别验收。
+- Spring Security 7.2.1 [AuthorizationManagers](https://github.com/spring-projects/spring-security/blob/b21fb6d69a1392ed3b0d83ebd8e931bf2670faee/core/src/main/java/org/springframework/security/authorization/AuthorizationManagers.java) 支持组合与弃权。[组合测试](https://github.com/spring-projects/spring-security/blob/b21fb6d69a1392ed3b0d83ebd8e931bf2670faee/core/src/test/java/org/springframework/security/authorization/AuthorizationManagersTests.java) 中 `checkAllOfWhenEmptyThenGrantedDecision`、`checkAnyOfWhenEmptyThenDeniedDecision` 对应 SEC01、SEC02。Kx 明确拒绝空规则，All 中弃权即未满足。[消息测试](https://github.com/spring-projects/spring-security/blob/b21fb6d69a1392ed3b0d83ebd8e931bf2670faee/messaging/src/test/java/org/springframework/security/messaging/access/intercept/AuthorizationChannelInterceptorTests.java) 的 `preSendWhenDenyThenException` 对应 SEC05，按 [OWASP 消息级授权](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html#message-level-authorization) 复核长连接。研究时主线 [c09e55a](https://github.com/spring-projects/spring-security/commit/c09e55a6924e876aafd0c8802a9503da303f0fcb) 的 AuthorizationManagers 相比该标签仅文件头不同。测试映射均为待验收目标。

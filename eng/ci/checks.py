@@ -31,10 +31,12 @@ def distinct(values, where):
     return set(values)
 
 
-def check_links():
+def check_links(paths=None):
     root = Path.cwd()
-    for path in [Path("README.md"), Path("CURRENT-PHASE.md"), Path("eng/ci/README.md"), *Path("docs/sqlite").rglob("*.md"),
-                 *Path("ledger").rglob("*.md")]:
+    if paths is None:
+        paths = [Path("README.md"), Path("CURRENT-PHASE.md"), Path("eng/ci/README.md"),
+                 *Path("docs/sqlite").rglob("*.md"), *Path("ledger").rglob("*.md")]
+    for path in paths:
         text = path.read_text(encoding="utf-8")
         require(text.startswith("# "), f"{path} needs a title")
         prose = re.sub(r"^```.*?^```.*?$", "", text, flags=re.M | re.S)

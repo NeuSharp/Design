@@ -1,0 +1,63 @@
+# Kx.Messaging · 发送、投递与逐条确认
+
+`Kx.Messaging` 仅引用 [Core](core.md)。`Kx.Messaging.Cloudflare` 直接引用 Core、Messaging、Kx.Cloudflare.Runtime，绑定队列名称、宿主提交状态和逐条确认。订阅在部署时声明。发布者不需要数据库、路由图或常驻消费者。持久去重和投递恢复见 [Reliability](reliability.md)。
+
+## 公开契约
+
+```csharp
+public sealed record Envelope<T>(string Id, string Kind, int Version, string? CorrelationId,
+    string? CausationId, long CreatedUnixMs, T Body);
+public sealed record Delivery<T>(Envelope<T> Message, string Source, string ReceiptId, int Attempt);
+public enum SubmissionState { NotSubmitted, SubmittedUnknown, Accepted }
+public sealed record Receipt(string Id, SubmissionState State);
+public enum Decision { Retry, Ack, Quarantine }
+public readonly record struct Settlement(Decision Decision, int DelaySeconds, string? Reason);
+public interface IMessageHandler<T> {
+    Task<Settlement> HandleAsync(Delivery<T> delivery, KxContext context);
+}
+public interface IMessageCodec<T> {
+    byte[] Encode(T body);
+    T Decode(ReadOnlyMemory<byte> bytes);
+}
+public interface IMessageBus {
+    Task<Receipt> SendAsync<T>(string destination, Envelope<T> message, KxContext context);
+    Task<IReadOnlyList<Receipt>> SendBatchAsync<T>(string destination,
+        IReadOnlyList<Envelope<T>> messages, KxContext context);
+}
+public interface IQuarantine {
+    Task<SubmissionState> StoreAsync(string source, string receiptId,
+        ReadOnlyMemory<byte> original, string reason, KxContext context);
+}
+public interface IMessageDispatch {
+    Task<Settlement> DispatchAsync(string source, string receiptId, int attempt,
+        ReadOnlyMemory<byte> original, KxContext context);
+}
+```
+
+1. 源与目标是已注册的逻辑名，`[a-z][a-z0-9_.-]{0,63}`。应用在装配时提供目标到 provider 的只读映射。消费端按 `(source, Kind, Version)` 选择唯一处理器和 codec，发布端按 `(destination, Kind, Version, T)` 选 codec。`[MessageBinding(string source,string kind,int version,Type codec)]` 标在实现单个 `IMessageHandler<T>` 的具体类，允许多条。`[MessageOutput(string destination,string kind,int version)]` 标在实现单个 `IMessageCodec<T>` 的具体类。生成普通分发表与显式实例注入，禁按消息字符串加载类。手写实现走相同端口。重复三元组报 `KXMESSAGING001`，开放泛型、版本非法、codec 类型不符报 `KXMESSAGING002`。版本必须精确匹配，升版先部署双读，再换发送版本，过期窗口清空后才删旧读者。
+2. `Id` 为生产者分配的逻辑消息 ID，重投保持不变。新事件取新 ID，父 ID 进 CausationId，链根放 CorrelationId。三个 ID 有值时均为 1..128 个 `[A-Za-z0-9_.~-]` 字符。Kind 同目标正则，Version 在 1..65535，时间 0..253402300799999。来源、宿主 ReceiptId、Attempt（首投 1）属于本次投递。接收时每条建立单独已验证上下文；绑定租户由宿主入口验证且必须与路由授权一致。载荷内的身份声明无权设置 SubjectId/TenantId。共享队列无可信租户映射时不得派发租户处理器。
+3. 队列二进制封套按顺序写入固定魔术字 `4b 58 4d 01`、Id、Kind、u16 版本、CorrelationId、CausationId、i64 Unix 毫秒、u32 负载字节数和原始 payload。整数均大端；字符串用 u8 字节长度加 ASCII 内容，0 仅用于两个 nullable 字段。精确消费，禁止尾字节。DTO 由版本化 codec 编解码，内置 `IMessageCodec<byte[]>` 直接复制，不传 CLR 类型名。先冻结与校验整个批次，再做首次异步操作，拒绝重复 ID、未注册输出和越界长度。零条直接返回空列表。接收端检查长度和版本后再分配，非法帧交隔离端口，禁止将原文写入日志。
+4. 默认产品限制每帧 120000 字节，每批 100 条，总计 240000 字节，绑定限制更低时取最小值。超限报 `messaging.limit`，非法输入 `messaging.invalid`，绑定缺失 `messaging.unbound`，均零发送。每次 API 最多一次 provider 提交，不自动拆批或重发。返回按输入顺序逐条 Receipt，缺失或无法归属的提交回执为 SubmittedUnknown。Cloudflare 单个批次把一个 `Submission` 逐项映射。Accepted 只说明供应方接收。派发前取消按 Core 抛出，派发后即使取消也先保留已知结果，否则返回 SubmittedUnknown。由持久调用方决定再投。
+
+## 消费循环与宿主
+
+`Kx.Messaging.Cloudflare.QueueConsumer.RunAsync(ICfDelivery delivery, KxContext context)` 返回 `Task`。以 `ICfDelivery.Queue` 为 Source，按 Items 顺序单条处理，ReceiptId 为 QueueItem.Id，先检查本批宿主 ID 唯一。每条结束释放作用域。Ack 要求零延迟、Reason 为空；Retry 延迟 0..86400 秒并受已验证宿主上限约束，0 表示立即允许；Quarantine 要求零延迟和固定错误码。无效决定视作处理错误。Quarantine 及解码失败调用 `IQuarantine.StoreAsync`，按来源和宿主 ID 去重，只有 Accepted 才能 Ack。应用启动若缺隔离端口直接失败。未知版本用 `messaging.unsupported_version`，损坏帧用 `messaging.malformed`。
+
+每条记录从 Open 转为 Ack 或 Retry 一次。普通处理异常、隔离未确认、无效决定都转 Retry(5)，不影响后续条目。外层取消、宿主 Ack/Retry 抛错或 ID 重复时立即让批处理失败，保留之前已经确认的条目，不发第二个互斥决定。禁默认依赖成功返回自动确认、后台异步投递和批量 Ack。部署绑定必须配独立死信队列，测试配置重试上限 3，禁止死信指回本队列。真实投递可重复、乱序或超过保留期，消费有副作用时先做 Inbox 原子写。
+
+## 编码选择、读写兼容与恢复
+
+`MessageDispatch` 从源声明静态绑定 `IMessageCodec<T>`。内层格式由 `(source,kind,version)` 唯一决定，禁止自动猜测正文。应用若选择 Kx.Serialization，将静态 DTO 编解码器包在自己的 IMessageCodec 内，只替换 Body；通用包不引用 JSON 实现。独立 codec 负责拒绝不支持的 DTO 版本、字段与坏输入，原始字节 codec 允许空数组和非文本。向队列发出的是一个完整二进制帧，批次保持各帧物理边界，不额外拼接、不经 JS 字符串或 JSON 数组转换。
+
+| 对象 | 完整帧十六进制 |
+| --- | --- |
+| A/k/v1，时间 0，空关联与父 ID，单字节 ff | `4b584d010141016b00010000000000000000000000000001ff` |
+| B/k/v2，关联 A、父 A，时间 1，空正文 | `4b584d010142016b000201410141000000000000000100000000` |
+
+投递端按最小头、字段边界、Kind/Version、总长、正文解码、已验证上下文、处理器顺序检验。外层封套版本未知走 `messaging.unsupported_version`，完整帧与逻辑 ID 保留在隔离库。DTO 增删必需字段、数值表示变化或序列化器切换均注册新 Version，旧版双读路径保留至活跃队列、死信、Outbox 与重放窗口同时清空。回滚保留双读器，禁止用新模型重编码旧持久帧后复用原 ID。恢复隔离帧先复核来源、权限和消费者版本，按原帧投递；明确要转换正文时作为新事件，另分配 ID，CausationId 使用旧 ID。
+
+## 研究对照与限制
+
+2026-12-23 获取，链接锁定源码提交。Spring Framework 稳定 [v7.1.1](https://github.com/spring-projects/spring-framework/tree/e800fef560027f0508e7c82af2115d7efa446e13)，main 的 [MessageHeaders.java](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-messaging/src/main/java/org/springframework/messaging/MessageHeaders.java) 与 [MessageBuilderTests.java](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-messaging/src/test/java/org/springframework/messaging/support/MessageBuilderTests.java) 在抽查文件与标签相同。`idHeaderValueReadOnly`、`createIdRegenerated` 对应 MSG01/02。转用固定字段隔离业务与传输身份，重发时保留生产者 ID。
+
+workerd 稳定 [v1.20261221.1](https://github.com/cloudflare/workerd/tree/d5599301371e2e0bc7232da1371eacdffb5c7d5f) 与 main 同提交。[queue.c++](https://github.com/cloudflare/workerd/blob/d5599301371e2e0bc7232da1371eacdffb5c7d5f/src/workerd/api/queue.c%2B%2B) 中 ack/retry 冲突按已有决定处理，[queue-error-codes-test.js](https://github.com/cloudflare/workerd/blob/d5599301371e2e0bc7232da1371eacdffb5c7d5f/src/workerd/api/tests/queue-error-codes-test.js) 覆盖带/不带错误头的单条与批次 503，[queue-metadata-test.js](https://github.com/cloudflare/workerd/blob/d5599301371e2e0bc7232da1371eacdffb5c7d5f/src/workerd/api/tests/queue-metadata-test.js) 验证缺省指标，映射 MSG04/05/08。参考 [至少一次投递](https://developers.cloudflare.com/queues/reference/delivery-guarantees/)、[批次与部分确认](https://developers.cloudflare.com/queues/configuration/batching-retries/) 和 [队列限制](https://developers.cloudflare.com/queues/platform/limits/)。产品上限留出封装余量，不能据此断言任意配置通过。发布必须复验实际绑定。
