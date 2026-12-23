@@ -9,6 +9,57 @@
 * 固定 [ID1Database、IDurableSqlStorage、能力位和失败证据](../sqlite/runtime/cloudflare.md#binding-contracts)。`CloudflareContexts.D1(ID1Database database)` 与 `CloudflareContexts.DurableObject(IDurableSqlStorage storage)` 均返回 `DslContext`。执行器继续是 `IExecutor`。保留 [事务签名与状态表](../sqlite/runtime/transactions.md) 的 `TransactionResult<T>(Func<DslContext,T> body)`、`Batch(params IQuery[] statements)` 等。能力分开判定，禁止额外的平行 SQL DSL。DO 同步回调不得返回 awaitable。入口同时静态诊断 async void、Task 伪装为 object 及捕获的未等待外部 I/O，运行时检查无活跃子租约；不能静态证明的第三方委托不得套用自动事务切面。
 * D1 只准单语句或预先定长的同一数据库原子 batch。DO 默认使用同步事务；异步事务仅限显式 API、同对象存储和经过探针确认的嵌套组合。跨 handler 的 `await`、消息、文件、远程调用和不同 DO 不能共享事务。D1 Session 与书签只提供独立的顺序读写语义。默认重试次数为零。
 
+## S7 · 从迁移到第一条订单查询
+
+下列命令是候选包的消费合同。当前 Kx 的 Hello 样例不提供这两套工具。在已按 [Boot](boot.md) 安装本地工具的工作区创建 data 模板。模板根的工具清单固定 Kx.Boot.Tool 与 Kx.Sqlite.Tool 的各自版本。前者的命令名是 `dotnet-kx`，后者沿用 `kx-sqlite`。模板自带 [订单表与索引](repositories.md) 的 `migrations/001.sql`、已审快照及仓库声明。改表时新增有序迁移，在开发目录显式刷新快照并审查差异。干净的 CI 从已提交文件直接执行检查，跳过写快照那一行。
+
+```sh
+dotnet kx new Shop --starter data
+cd Shop
+dotnet tool restore
+dotnet kx-sqlite snapshot --migrations migrations --out schema/orders.kxsqlite.json
+dotnet kx-sqlite snapshot --migrations migrations --out schema/orders.kxsqlite.json --check
+dotnet kx build
+dotnet kx test-slice data
+```
+
+文件名决定逻辑库 `orders`。只有 `src/Shop.Schema/Shop.Schema.csproj` 引入以下项。只用仓库时选项写 `{"namespace":"Shop.Schema"}`。同时试用 DAO 时把 `schema/orders.kxsqlite.options.json` 改为 `{"namespace":"Shop.Schema","dtos":true,"daos":true}` 再构建。选项影响生成物，单独锁定其字节，不能靠快照摘要检测改名。
+
+```xml
+<ItemGroup>
+  <PackageReference Include="Kx.Sqlite" />
+  <AdditionalFiles Include="../../schema/orders.kxsqlite.json" />
+  <AdditionalFiles Include="../../schema/orders.kxsqlite.options.json" />
+</ItemGroup>
+```
+
+`src/Shop/Shop.csproj` 通过 `<ProjectReference Include="../Shop.Schema/Shop.Schema.csproj" />` 先构建 Schema，再对其引用程序集运行仓库生成。应用装运行包和编译私有的 Kx.Generators，不再传入两份 JSON。只用底层时可在独立本地工具清单执行 `dotnet tool install --local Kx.Sqlite.Tool --version "$SQLITE_TOOL_VERSION"`，版本取锁定值。沿用上面两条快照命令，从根执行 `dotnet build src/Shop.Schema/Shop.Schema.csproj`，独立 net11.0 消费者引用 Schema、Sqlite、Sqlite.Local 和本地驱动即可。工具的私有回放库不保留数据。以下两个消费者在 DAO 联合验收中依次打开同一个临时文件，先由切片夹具执行已审核迁移，再由应用写入，最后由独立程序重开核对。
+
+在应用切片的异步方法中，`scope` 已绑定租户 A 和逻辑库 orders。`data` 是交给该作用域的请求门面，`verified` 是同一已验证上下文。导入 Shop、Shop.Schema、Kx.Sqlite、Kx.Generated。仓库负责租户限制、初始版本与创建时间。需要手写查询时显式带齐租户和业务键，沿用 [Data](data.md) 的取消与预算。
+
+```csharp
+var orders = App.OrderRepository(scope);
+var session = data.Open("orders", verified);
+await orders.InsertAsync(new Order("o1", "u1", "new", 0, 0));
+var order = await orders.FindByIdAsync("o1") ?? throw new InvalidOperationException();
+var t = Tables.Orders;
+var row = await session.ReadAsync((sql, ct) =>
+    sql.FetchSingleAsync(t, t.TenantId.Eq(session.Tenant), t.Id.Eq(order.Id), ct));
+if (row.BuyerId != "u1" || row.Version != 1 || row.Status != order.Status)
+    throw new InvalidOperationException();
+```
+
+独立程序使用 [Local](../sqlite/runtime/local.md) 已打开的专属连接 `connection`，启用上述 DAO 选项。完整键按主键顺序生成。这里 A 是受信夹具常量，真实程序须取已验证租户。DAO 不提供仓库的自动授权、版本策略或软删过滤。
+
+```csharp
+var sql = SqliteContexts.Local(connection);
+var dto = new OrdersDao(sql).FindById(new OrdersKey("A", "o1"));
+if (dto is null || dto.BuyerId != "u1" || dto.Status != "new" || dto.Version != 1)
+    throw new InvalidOperationException();
+```
+
+再加入租户 B 的同号订单，按 Id 单列查询应检出两行，不能生成单列唯一查找。只改 001 注释时 `--check` 退出 2 且不写文件。新迁移改名 buyer_id 后重新出快照，旧查询和映射须编译失败。只保留选项缺快照报 KXSG002，单开 DAO 报 KXSG005。同一次编译中让仓库发现生成表须报 KXREPOSITORIES002。所有构建、解释和业务请求对部署库的 DDL 次数均为零。
+
 ## 框架调用闭环
 
 1. 调用方先检查 `context.ThrowIfStopped(clock)`，验证主体与租户，从宿主预配置的租户到资源映射中按 ordinal 找到唯一绑定并创建本次调用的 DslContext。缺失、多命中、映射版本变化或跨租户复用均在 I/O 前拒绝。共享表的租户条件和联合唯一键由应用 schema 与请求处理器明确提供。SQL 不改写任意用户语句来自动注入租户过滤。迁移按资源和 schema 指纹登记，禁止请求路径隐式跑迁移。
@@ -18,7 +69,7 @@
 
 ## 旧合同、安装产物和资源迁移
 
-本轮保留历史合同的原始字节与重放语义。当前产品按下述框架覆盖条款实施，未列出的规则继续沿用。历史锁仍验证原 Design 提交的合同、包图和行为摘要。框架锁另行验证当前 Design 提交。合并时先按原路径逐字节核对旧锁定输入，再核对框架新增的 S1–S6 和上层消费。两个提交号可以不同。若历史签名、依赖边、能力位或故障含义需要改动，先升级对应合同修订号、消费向量与受影响 SQ 节点的输入锁，再重新验收该节点及所有后继。未完成时保留已通过的旧候选和新旧差异，禁止只改锁或把旧证据转签。
+本轮保留历史合同的原始字节与重放语义。当前产品按下述框架覆盖条款实施，未列出的规则继续沿用。历史锁仍验证原 Design 提交的合同、包图和行为摘要。框架锁另行验证当前 Design 提交。合并时先按原路径逐字节核对旧锁定输入，再核对框架新增的 S1–S8 和上层消费。两个提交号可以不同。若历史签名、依赖边、能力位或故障含义需要改动，先升级对应合同修订号、消费向量与受影响 SQ 节点的输入锁，再重新验收该节点及所有后继。未完成时保留已通过的旧候选和新旧差异，禁止只改锁或把旧证据转签。
 
 ### 当前候选的合同覆盖
 
@@ -35,6 +86,20 @@
 重启先隔离旧部署进程的发送权限，再按原资源、绑定版本、序号和两摘要接管原 attemptId，原子递增 ownerEpoch，旧代不得更新日志。接管只能核对，不能凭锁到期、进程退出、旧前缀或超时再发。新权威读确认完整新前缀与结构后条件更新为 Applied，保留原调用的 Unknown 观察。确认同一尝试已回滚且旧前缀与旧结构均未改变才记 RolledBack，允许另申请新 attemptId。未决遇旧前缀、读取失败、身份变化或矛盾证据继续隔离，包括写完 Pending 但不能证明是否发出的窗口。不得改用新绑定规避未决记录。
 
 每个新增文件与其末尾的参数化 `INSERT INTO kx_schema_history(n,file_hash,snapshot_hash) VALUES(?,?,?)` 在同一资源的同一原子边界执行。Local 和 DO 使用同步事务，提交前消费外键检查全部行，非空即抛错。D1 仅接受已逐项验证支持的、预先拆好的同一[原子批次](https://developers.cloudflare.com/d1/worker-api/d1-database/)，不放事务控制语句，不按分号切割，文件超限或需要看中间结果才能决定后续语句时派发前拒绝。提交后用新的权威读取核对历史与已锁定的列投影、约束正反例。DO 用新事件，D1 用新 first-primary session。回执丢失先核对，未决时禁止重发。确认原子失败且仍为旧前缀才能重新申请该步。结构验证失败继续隔离，不删除历史行。回退只允许经旧消费者复测兼容的新结构，或恢复已验证的旧副本并复核数据水位。禁止直接倒跑 DDL。
+
+## S8 · 部署核验与时间点恢复
+
+独立部署器可以直接遵循上述日志协议。[Data](data.md) 把同一协议封装到 Boot.Tool 的 `dotnet kx db`。仅前述 SQL 工具生成离线快照。以下为已登记驱动与受审资源清单的候选调用，`PLAN_SHA256` 由独立审核记录提供。最后一行是单独的恢复演练，只生成清单，不触发平台恢复。
+
+```sh
+dotnet kx db inspect --manifest deploy/orders.json
+dotnet kx db plan --manifest deploy/orders.json --out plan.json
+dotnet kx db apply --manifest deploy/orders.json --plan plan.json --digest "$PLAN_SHA256"
+dotnet kx db verify --manifest deploy/orders.json
+dotnet kx db restore-plan --manifest deploy/orders.json --point 2026-12-23T01:00:00Z --out restore.json
+```
+
+时间点恢复前先隔离旧代写者、部署器和 Relay，在目标库之外封存资源代际、迁移尝试、原操作键与请求摘要、入站确认、外部副作用回执和最新授权水位。恢复后递增代际，旧租约、缓存和书签作废。先核对历史前缀和结构，再逐键比较恢复点与外部记录。已确认发送但库内缺回执的事件仅凭独立终局证明修复去重状态，禁止再发。已确认入站但缺业务行的操作单独核对业务结果，不能靠补回执冒充业务完成。未知、摘要冲突、证明缺失或授权不可核实均隔离待核。数据库结构验证通过不能独自恢复派发资格。按 [Data 恢复顺序](data.md) 分别放开读、写、Relay。
 
 ## 逐项复核与新增判据
 

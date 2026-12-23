@@ -89,7 +89,39 @@ internal sealed class SubmitValidator(IOrdersCallValidator calls) : IValidator<P
 
 以上 HTTP 样本按字段值和错误数组顺序比对，不约束对象成员顺序。对应调用 ID 为 7 的 Hub 错误为 `{"type":3,"invocationId":"7","error":"validation.invalid"}` 后随一个 0x1e。无 invocationId 的通知不回帧。内部观测仅记录错误数量和 Truncated。若独立应用需要编码可重放的测试结果，将根声明为 `[KxJson("kx.validation.sample", 1)] public sealed partial record class ValidationSample(ViolationSample[] errors, bool truncated);`，子记录为 `public sealed record ViolationSample(string code,string path);`，使用应用注册的 IJsonCodec。版本由测试清单指定，改动线名、码或截断语义需提升版本并分开回放，未知版本不读取。反序列化后重新执行 ValidationResult 构造检查，不信任外部提供的有效性结论。
 
+## VAL09 业务方法只声明一次校验
+
+在 [Boot](boot.md) 的业务项目引用 Core、Boot、Aop、Validation 和编译期 Generators。以下接口与实现位于同一程序集，根在 Kx.Generated，标准 Starter 提供 IClock。示例中的 Submitter 实现 ISubmit。业务方无需编写 SubmitValidator、ValidationChain 工厂或异常投影。
+
+```csharp
+[ValidateObject]
+public sealed record SubmitInput([property: IntRange(1, 99)] int Id);
+
+[KxProxy("shop")]
+public interface ISubmit {
+    [ValidateCall]
+    Task<int> Send([Required, Nested] SubmitInput q, KxContext context);
+}
+
+[Kx.Boot.KxApplication, KxComposition("default")]
+[Kx.Boot.UseStarter(typeof(Kx.Boot.StandardStarter))]
+[Kx.Boot.UseService(typeof(ISubmit), typeof(Submitter))]
+[KxExport("Submit", typeof(ISubmit))]
+internal static partial class App { }
+```
+
+`await App.Submit(scope).Send(new SubmitInput(0), scope.Context)` 报 validation.invalid，调用级错误为 `("/q/Id","range")`。同一接口去掉 ValidateCall 和参数规则，仅保留 DTO 标记，错误为 `("/Id","range")`。二者不会同时报告。以下约定只在选中 Boot 入口或 UseService 后生效，独立 ValidateCall 仍只生成静态调用验证器。
+
+1. 从方法原始符号确定唯一模式。ValidateCall 优先，严格按参数标记执行；否则唯一业务 DTO 带 ValidateObject 时自动使用对象模式；两者皆无时在清单登记跳过。禁止未声明 ValidateCall 却给参数加规则、显式调用模式遗漏已标记 DTO 的 Nested，或声明后没有任何有效规则却声称已校验，报 KXBOOT005。独立手写入口的多参验证能力不变。代理快捷方式首版为单 DTO 的 Task 或 Task<R>，其他需校验的形状用原有手工步骤，不静默跳过。
+2. 组合根按 Operation 形成一条 Scoped `ValidationChain<SubmitInput>`。默认 local 分别直连 `ISubmitCallValidator.ValidateSend` 的强类型包装或 `SubmitInputValidator.Validate`，通过 Requires 核对当前声明的 Validation 单元。可用 Key 为 `shop.Send` 的唯一 `IValidator<SubmitInput>` 显式替换 local，替换方承担相同路径和预算。外部规则通过同 Key 的 `IReadOnlyList<IAsyncValidator<SubmitInput>>` 注入，按注册 id 的 Ordinal 升序，缺省为空。例如在根追加 `[KxBind("check.10.stock", typeof(IAsyncValidator<SubmitInput>), typeof(StockCheck), KxLife.Scoped, Key="shop.Send")]`。歧义 local 报 KXDI002，检查实例的重复和数量按链构造规则。
+3. 无传输所有者时由 Aop 的 Proxy 单元生成内部嵌套 `Validate_Send(ValidationChain<SubmitInput> chain)`，实现 `IKxAsyncAdvice<SubmitInput,int>`，阶段 Validate、Order=0。验证成功才调用 next；失败抛上文固定 KxException，调试字段通过直接运行同键链取得，不存全局状态。授权先于此步骤，缓存与重试在其后。合成类按生成后的完整元数据名与其他策略一起排序，App.SubmitSlot 指向代理。直接 new 或 this 调用不经过代理。
+4. HTTP、Hub 或 RPC 已有入口时由该入口在授权后且解析目标前独占校验。控制器请求体走对象模式，RPC 传入现有 validate 回调，按已知 Operation 转型、调用链并按上文投影。HTTP/Hub 仅该操作的已标记请求体采用对象模式，路由、查询与其他形参遵从传输自身的绑定校验。HTTP 和 Hub 的验证重载使用 `Func<T,KxScope,KxContext,Task>`，RPC 两种 server 使用 `Func<string,object,KxScope,KxContext,Task>`。scope 由生成入口打开并持有至清理完成，回调借用同一引用并显式接收 scope.Context。禁止自行关域、另开 scope、按 trace 查找 scope 或从启动闭包捕获请求状态。入口独占时不合成 Validate 步骤，也不把同一代理当作另一个未校验的公开入口。与同操作显式 KxUse(Validate,…) 冲突报 KXBOOT005。手工路径保留原验证器、链和协议出口，不依赖 Boot 或 Aop。
+
+5. Boot 只为已选且需验证的入口建链。每个 (Operation, DTO) 只有一个可按 Operation 键导出的 Scoped `ValidationChain<T>`，包括同一 RPC 方法的两种绑定。按 Operation、DTO 完整元数据名 Ordinal 排序，绑定 id 为 `validation.N`，N 从 0 开始，占名报 KXDI006。有同键显式 local、外部检查或链导出时，该入口所属的 Create 或 server 只保留带 scope 的验证重载。此约束从组合计划投影到相应传输单元，不从委托体推断。应用按 [HTTP 示例](http.md) 导出该链并在回调中调用一次。跨程序集不可见的默认 local 用声明方公开门面实现的同键 IValidator 替代。未选 Boot 的手写入口可直接传同形状委托。只有默认对象验证时，传输仍可直接调用已生成的 Validator。
+
 ## 研究依据 · 2026-12-23
 
 - Spring Framework v7.1.1 的 [Validator](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/main/java/org/springframework/validation/Validator.java) 使用类型适用性与独立错误收集。[ValidationUtilsTests](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/test/java/org/springframework/validation/ValidationUtilsTests.java) 的 `validationUtilsNull`、`validationUtilsSunnyDay`、`validationUtilsEmptyOrWhitespace` 映射 VAL01，空白集合按 Kx 规则特化。主线 [6774ccd](https://github.com/spring-projects/spring-framework/commit/6774ccd8e29d35898ef2fa47073e86ade0fc0501) 所查文件一致。动态 DataBinder 的字段注入不适用，绑定由传输层生成。
 - dotnet/runtime v11.0.1 [Options Parser](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/Microsoft.Extensions.Options/gen/Parser.cs) 分开解析同步、异步规则和重复实现。[EmitterTests.TestEmitter](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/Microsoft.Extensions.Options/tests/SourceGenerationTests/EmitterTests.cs) 的生成文件基线映射 VAL02。主线 [9ab2f02 Emitter](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/Microsoft.Extensions.Options/gen/Emitter.cs) 对自定义范围错误文本有不同处理，故 VAL03 比较语言无关的代码和路径。以上为参考和待验证义务。
+
+- [Spring 方法校验](https://docs.spring.io/spring-framework/reference/core/validation/beanvalidation.html) 的业务入口参照 [MethodValidationAdapter.validateArguments](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/main/java/org/springframework/validation/beanvalidation/MethodValidationAdapter.java#L214-L227) 与 [MethodValidationAdapterTests.validateArguments](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/test/java/org/springframework/validation/beanvalidation/MethodValidationAdapterTests.java#L75-L109)。Boot 只选一个验证器，保留参数路径并剔除拒绝值。VAL09 验收时，调用模式只报 /q/Id，DTO 模式只报 /Id，失败不进目标。

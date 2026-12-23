@@ -4,6 +4,53 @@
 
 ## 公开协议
 
+### HA-15 · 让购物助手回答第二个问题
+
+沿用 [AI 模板](ai.md) 的 Cart、Quote、Sales 和 ToolCatalog。在 Shop 增加以下定义。在静态工厂中取生成目录的声明不执行工具，演示策略同时用于运行期授权。
+
+```csharp
+internal static class ShopAgents {
+    [KxAgent("cart", 1)]
+    internal static Definition CartAgent() => new("cart", 1, "金额单位为分",
+        Sales.Demo, new Kx.AI.Generated.ToolCatalog(new SalesPolicy())
+            .Definitions.Where(t => t.Name == "subtotal").ToArray(), [], 128);
+}
+namespace Kx.Generated {
+    [KxExport("CartAssistant", typeof(Assistant))]
+    internal static partial class App {
+        [KxProvide("sales.agent", KxLife.Scoped)]
+        internal static Assistant BuildAssistant(IModelRouter models, IToolPolicy policy,
+            ISessionStore store, IContextPolicy counting, [KxFrom("run")] IIdSource ids,
+            IClock clock, KxContext verified)
+            => new("cart", 1, Kx.Harness.Generated.AgentTable.Create(), models,
+                   new Kx.AI.Generated.ToolCatalog(policy), store, counting, ids, clock, verified);
+    }
+}
+```
+
+模板中的 SalesPolicy 只批准当前已验证演示主体的 subtotal，目录构造不读取任何身份。业务入口从当前作用域借用助手，调用 `await App.CartAssistant(scope).AskAsync("s7", 0, "两件各三分", new Budget(2, 1, 0, 2048, until), scope.Context)`。只有 Completed 才展示 Text 并用返回的 Revision 提交下一问。下一问可来自新的请求和 scope，同一存储按原会话分区加载。
+
+* 主包提供 `Assistant(string agent, int version, IReadOnlyList<Definition> definitions, IModelRouter models, IToolCatalog tools, ISessionStore store, IContextPolicy counting, IIdSource ids, IClock clock, KxContext verified, IMemory? memory = null, IReadOnlyList<IAgentHook>? hooks = null)`。默认 EmptyMemory 和空钩子。模板 ai 切片配隔离会话存储、脚本模型专用上界和 run 键 ID 源。生产必须提供模型适用的可信上界、账户级唯一 ID 和授权存储。显式替换仅作用于相应端口，工具策略不可省略。禁止复用模型 SDK 的自动历史、审批或工具循环。
+* `Task<Turn> AskAsync(string sessionId, long expectedRevision, string question, Budget budget, KxContext context)` 返回 `sealed record Turn(string RunId, Phase Phase, long Revision, string? Text, string? Code)`。入口拒绝空白、身份错配、无效预算或未部署版本，校验工具定义与冻结目录一致。由 ids 分配 RunId，构造 User Text 和 Start，交同一 AgentMachine、AgentDriver 与单次 LocalAgent。仅 Completed 映射到修订加一和最终文本。其他终态及 Suspended 保持传入修订、Text=null、Code 取事件码。冲突由用户重新读取历史决定是否另发新问，取消透传。需跨请求恢复、审批或写外部资源的路径选择下节持久模式，模板本地助手限 Pure 工具，拒绝有副作用的定义。
+* 核读 [HarnessAgent 组合入口](https://github.com/microsoft/agent-framework/blob/05e5fe82a560672d6a04d688e294f5d1732daefc/dotnet/src/Microsoft.Agents.AI.Harness/HarnessAgent.cs#L167-L232) 与 [管道测试](https://github.com/microsoft/agent-framework/blob/05e5fe82a560672d6a04d688e294f5d1732daefc/dotnet/tests/Microsoft.Agents.AI.Harness.UnitTests/HarnessAgentTests.cs#L345-L379)，把组装集中在 Assistant。HA-15 的首问必须观察到模型两次、工具一次和追加一次，追加失败不能交付模型的最终文本。
+
+### HA-16 · 提交后离开页面，再取本轮结果
+
+持久项目增加 Kx.Harness.Execution。模板扩展示例只改应用装配，将导出改为 Scoped 的 `DurableAssistant`。该桥提供以下方法，部署时由宿主绑定一份助手名及版本，不让前端提供作业 ID、版本、审批内容或租户。
+
+```csharp
+var runs = App.CartRuns(scope);
+var job = await runs.SubmitAsync("q17", "s7", 1, "再加一件", budget, scope.Context);
+// 下次请求重新验证、开 scope，以 job.JobId 定位
+var answer = await App.CartRuns(nextScope).ReadAsync(job.JobId, nextScope.Context);
+```
+
+1. 桥内 `DurableAssistant(string agent, int version, IRunRegistry registry, IJobScheduler scheduler, IJobStore jobs, ISessionStore sessions, ISnapshotObjects objects, IRunBinding binding)`。公开 `Task<JobView> SubmitAsync(string requestKey, string sessionId, long expectedRevision, string question, Budget budget, KxContext context)` 和 `Task<Turn> ReadAsync(string runId, KxContext context)`。requestKey 为单次提交的业务幂等键，使用 SessionId 文法。宿主提供 `IRunRegistry` 的 `Task<Registration> ReserveAsync(string requestKey, SessionKey session, int version, long expectedRevision, string question, Budget budget, KxContext context)` 与 `Task<Registration> FindAsync(string runId, KxContext context)`。Registration 为 `sealed record Registration(Start Start, long CreatedUnixMs)`。
+2. Reserve 在已核验主体、租户和会话下，按 requestKey 唯一保存原请求规范字节、由宿主生成的 RunId、创建时间、压入授权上限后的 Start 与下文 RunGrant，原子查重。相同输入取原登记，异载荷报 harness.conflict。找回登记仍须重验当前权限。ValidateAsync 后用 AgentWire.Encode(Start) 和既定 start 封装构造 `JobRequest(runId,"harness.run",1,payload,created,0)`，仅经 scheduler.StartAsync 提交。登记后崩溃可同键补交，提交失联先按原 JobId 查证，再按原请求幂等恢复。成功只表示已登记作业。推进、审批、未知回执的恢复走下文 E05。
+3. ReadAsync 先 Find、核对当前身份与登记并 Validate，再读作业。无终态只给状态摘要，Waiting 等进行态通过已授权的 IJobStore.GetAsync 或 IAgentFeed 查询，ReadAsync 对尚未完成者报 harness.pending，对 NeedsReview 返回 Suspended。失败与取消无正文。Completed 只用 ReadCommittedAsync(原会话,runId,context) 取对应修订及末条 Assistant，缺失或错配报 harness.snapshot。将该次读取结果交给主包的 `public static Turn Assistant.CommittedTurn(string runId, long expectedRevision, History? committed)`。expectedRevision 取登记中 Start.ExpectedRevision。主包验证历史修订恰为 checked(expectedRevision+1)，本轮从 User 开始、调用与结果配对、末条为只有一个非空 Text 的 Assistant，返回 Turn(runId,Phase.Completed,committed.Revision,末条文本,null)。缺失、溢出或不匹配统一报 harness.snapshot。桥只处理 History 和 Turn，不读取属于 AI 的 Messages、Part 或 Start.Input，保持关闭传递项目引用时也能编译。禁止从最新一轮猜答复。订阅断开不取消作业。HA-16 在下一轮也已提交后重读旧 RunId，仍应返回旧答复。
+
+### 基础类型与规则
+
 以下位于 Kx.Harness。Message、Part、Tool、Model、Tokens、Reply 和 Request 使用 Kx.AI 定义。状态机由唯一逻辑执行者推进，订阅者只有读取权。
 
 ```csharp

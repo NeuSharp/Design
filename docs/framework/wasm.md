@@ -2,6 +2,33 @@
 
 2026-12-23。WASM 是每个模块的兼容性维度，无 `Kx.Wasm` 运行时包。默认研究基线为 SharpFlare 0.2.1 配 NetWasm 0.16.1。NetWasm 0.17.1 和 .NET 12 NativeAOT WASI 分列考察。桌面 NativeAOT、浏览器 WASM、WASI 核心模块和 Cloudflare Worker 的成功不能互相代替。
 
+## 一份 Worker 业务源码和可替换的宿主 · W7
+
+从 [Boot](boot.md) 的 `worker` 模板开始，先在 net11.0 运行 app 与 worker 切片。业务入口为 [CF16](cloudflare.md) 的 WorkerEntry.SizeAsync，输入是已验证的订单号、上下文和本次事件的资源，输出是可空的字节长度。用户更换编译器不改入口、服务、权限声明、对象键或测试预期。桌面测试不加载 SharpFlare。不同目标按以下边界消费。
+
+| 模板内容 | 编译与替换边界 |
+| --- | --- |
+| `src/Shop/Business/` | 只放业务、RequestResources、WorkerEntry 和 Kx.Generated.App 的用户声明。静态组装、启动与作用域规则和线上一致。按显式相对路径把相同源文件链接进两个消费项目，在各自编译中生成装配，不引用桌面 exe 或复制其生成树 |
+| `src/Shop/Shop.csproj` | Boot 主工程，Program.cs 是托管入口。无绑定的生产构建只能做本地装配检查，不伪造工作成功。tests/worker/Slice.csproj 按 KxSlice=worker 使用同一工程，只有测试分支能注入替身 |
+| `src/Shop.Worker/Shop.Worker.csproj` | N 的独立入口，SharpFlare.Sdk/0.2.1、net10.0-netwasm，显式引用随目标匹配的运行库和适配器，生成器为 PrivateAssets=all。Worker.cs 为普通用户源，直接声明 SharpFlare 识别的 FetchAsync，调用 CF16 的启动、句柄登记、准入、开域及释放。不让另一个生成器去发现刚生成的入口 |
+| `src/Shop.Worker/wrangler.jsonc` | main 指向 `build/worker/shim.mjs`，固定 compatibility_date=2026-12-01，本例仅一个名为 OBJECTS 的 R2 槽。工具版本写入宿主独立锁文件。示例本地桶名 orders-local。生产资源映射由部署系统提供，禁止从开发环境自动继承 |
+
+**本地路径。** 进入模板根，先做 `dotnet kx test-slice worker`。再在宿主目录用锁定的 SDK 和本地 CLI。首次独立还原生成并审核锁文件，复验用以下命令。无云凭据时只允许本地模拟。
+
+```sh
+cd src/Shop.Worker
+dotnet restore Shop.Worker.csproj --locked-mode
+dotnet build Shop.Worker.csproj -c Release --no-restore
+npm ci
+./node_modules/.bin/wrangler dev --local --no-latest --persist-to ./local-state
+```
+
+固定 [SDK.props](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.props#L7-L25) 和 [构建目标](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare.Sdk/Sdk/Sdk.targets#L143-L155) 决定 N 的默认输出位置。启动 dev 前执行下文资产和 ABI 预检，输入必须是本次构建，检查失败不启动。只允许宿主测试夹具在隔离目录预置 A/orders/o1 三字节数据。受保护的查询入口由测试适配器提供真实可验证的本地凭据，A 查 o1 得 3，B 查同键缺失，取消不会导致下一次调用取旧句柄。
+
+**目标覆盖。** N+ 在独立副本和锁中对还原、构建都传 `-p:SharpFlareNetWasmSdkVersion=0.17.1`。W 在独立 SDK 目录替换宿主项目的目标和 RID，保留相同业务源，按下文公开资产门槛判断。三列不能同时指向同一个 build/worker、obj、bin 或状态目录。编译失败不得自动改目标框架。未配置实际部署时报告到已完成阶段为止。
+
+**部署。** 在发布系统先固化不含凭据的槽、权限、入口、兼容日期、flags 和完整候选标识，验证没有本地替身、测试常量或隐式重建命令。锁定相同 CLI 在专用隔离部署核对实际上传文件与本地测试文件的字节和导入签名，打包改写后须用最终包重验。仅允许有本地合格证据的候选进入对应远端资格试验，远端通过后才放行业务流量。更换 bucket、权限、入口或 ABI 重新判定。在途写入结算后才回退已验证的整套资产与绑定版本，不能把未决写投给旧实例。
+
 ## 上游、可复现边界与本地反例
 
 | 输入 | 事实和采用规则 |

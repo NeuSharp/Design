@@ -2,6 +2,29 @@
 
 同一个应用 DTO 经 RPC、消息正文和缓存来回使用时，需要一致的线名、空值和数值规则。独立 `Kx.Serialization` 的主包仅用 BCL，目标 net10.0 和 net11.0，支持显式手写 codec。类型标记和 codec 与使用者协同编译，Roslyn 不入运行时。Core、Rpc、Cache、Messaging、AI 均不增加对本包的传递引用。应用选择接入哪个领域。协议外层和历史持久格式继续由各自模块维护。
 
+## 业务只维护一份订单声明 · J-Orders
+
+Shop 的 Web 项目可先用没有特性的 `public sealed record OrderDraft(decimal Amount,long Id,string Note);`。HTTP、Hub、RPC 只需本身的生成器分支，按同一份编译期字段规则产生私有读写代码。领域外也需要直接读写时，给项目显式引用本包、保留 Kx.Generators 的 PrivateAssets=all，加 partial 和一个 KxJson 标记即可。下例还选装了 [Validation](validation.md)。不做业务校验的消费项目可以去掉 ValidateObject 与 NotBlank。
+
+```csharp
+[KxJson("orders.draft", 1), ValidateObject]
+public sealed partial record OrderDraft(decimal Amount, long Id,
+    [property: NotBlank] string Note);
+```
+
+```csharp
+var draft = new OrderDraft(1.2300m, 9007199254740993L, "月+");
+byte[] body = OrderDraft.JsonCodec.Encode(draft);
+OrderDraft copy = OrderDraft.JsonCodec.Decode(body);
+```
+
+输出为 `{"Amount":"1.23","Id":"9007199254740993","Note":"\u6708\u002B"}`。客户端可以发送相同值的未转义文本。传入 `"Note":" "` 能解码，入口验证才产生 /Note、blank。数字型 Id 在验证之前失败。业务方法直接收、返 OrderDraft。原始字节协议另行保留，不得重新编码后拿来验证原请求。
+
+1. 从显式参数、返回值、流元素及上传元素取闭合 T。编译期共享同一字段列表与数字策略，不依赖运行时全局 mapper。遇 KxJson 且本轮源声明时为实际调用它的 Http、SignalR、Rpc 单元添加直接 Requires，引用程序集则验证公开静态 JsonCodec 的类型与生成协议。声明非法绝不降级。入口预检对每个显式版本读取一次静态实例，核实引用和二元组。并发请求只共享无状态 codec，验证结果逐次产生。
+2. Body 是本例的完整 JSON。Hub 选择 arguments 数组的一个范围或 StreamItem.value，SSE 选择 data.value，RPC GET 走规范查询转换，四者均不把外层对象交给 DTO 解码。外层负责媒体、帧上限、未授权时的受限字段提取和停止检查。DTO 构造只能发生在获准后的业务读取。过滤未知键仍需检查内部重复名，拒绝 Jackson 视图、按媒体改变同一 T 的命名策略和运行时 converter。需公开不同字段时声明不同响应记录并显式投影，避免意外返回只供写入的字段。
+3. 消费端用同一字段模型构造 schema。属性按最终线名排序且全部进入 required，nullable 使用 JSON Schema 允许 null 的联合类型。long 与 decimal 均为 string，附 `x-kx-number` 值 int64 或 decimal，int 为 integer/int32，double 为 number/double，数组保留元素可空性和 maxItems=1024。DTO 允许受限未知字段，协议外壳另定。标记根附 `x-kx-type` 和 `x-kx-version`，不向正文写这两个键。JsonPropertyName 覆盖原名，入口启用验证且改名时须有相同 FieldName。AOT 发布核查实际静态调用，不向 BCL 反射串行器兜底。
+4. 应用显式接第三方 JSON 时可在原始 handler 中注入独立手写 IJsonCodec，选定版本后冻结绑定。不可用它替换已标记根的静态成员。破坏兼容的变更另建 OrderDraftV2，先双读再切写。测试切片须从用户声明经真实生成到外部字节，单测 JsonCodec 不能证明协议接线正确。
+
 ## 公共 API 与所有权
 
 ```csharp

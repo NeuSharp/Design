@@ -13,7 +13,7 @@ ROOT = Path("docs/framework")
 MODULES = set("""
 core aop generators analyzers configuration validation security cache sqlite cloudflare
 providers http rpc signalr streaming messaging resilience reliability execution integration
-diagnostics usage ai harness testing wasm ci serialization
+diagnostics usage ai harness testing wasm ci serialization boot data repositories
 """.split())
 ROLES = {"portable", "compiler", "bridge", "host", "tool", "testing", "service"}
 
@@ -32,7 +32,7 @@ def catalog(packages, gates):
     require({p["module"] for p in packages} == MODULES - {"ci", "wasm"}, "Module coverage")
     by_name = {p["package"]: p for p in packages}
     roles = {name: p["role"] for name, p in by_name.items()}
-    require(len(names) == 53 and set(roles.values()) == ROLES, "Package coverage or roles")
+    require(len(names) == 59 and set(roles.values()) == ROLES, "Package coverage or roles")
     refs = {}
     for name, p in by_name.items():
         require(re.fullmatch(r"[A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)*", name), name)
@@ -63,7 +63,20 @@ def catalog(packages, gates):
                 for name in by_name if by_name[name]["module"] == "sqlite"
                 for target in refs[name]), "SQL slice must not import upper modules")
     require(all(by_name[name]["module"] == "sqlite" or "Sqlite" not in edges
-                or name == "Reliability.Sqlite" for name, edges in refs.items()), "SQL adapter leakage")
+                or name in {"Reliability.Sqlite", "Data", "Data.Cloudflare", "Data.Reliable", "Repositories"}
+                for name, edges in refs.items()), "SQL adapter leakage")
+    for name, owner, role, deps in [
+        ("Boot", "boot", "portable", {"Core"}),
+        ("Boot.Tool", "boot", "tool", set()),
+        ("Data", "data", "portable", {"Core", "Sqlite"}),
+        ("Data.Cloudflare", "data", "bridge", {"Core", "Data", "Sqlite", "Sqlite.Cloudflare", "Cloudflare.Abstractions"}),
+        ("Data.Reliable", "data", "bridge", {"Core", "Data", "Sqlite", "Reliability", "Reliability.Sqlite"}),
+        ("Repositories", "repositories", "portable", {"Core", "Data", "Sqlite"}),
+    ]:
+        require(roles.get(name) == role and by_name[name]["module"] == owner and refs[name] == deps,
+                "Application boundary " + name)
+    require(all(not (edges & {"Boot", "Data", "Repositories"}) for name, edges in refs.items()
+                if name not in {"Data.Cloudflare", "Data.Reliable", "Repositories"}), "Starter leakage")
     tuple(TopologicalSorter(refs).static_order())
     require(distinct([g["owner"] for g in gates], "gate owners") == MODULES, "Gate coverage")
     require(distinct([g["id"] for g in gates], "gate IDs") ==
@@ -85,7 +98,7 @@ def impact(changed, data):
     require(changed <= MODULES, f"Unknown modules {changed - MODULES}")
     # Propagate through the actual changed projects. A bridge does not taint its siblings.
     touched = set(changed)
-    if touched & {"ci", "wasm", "testing", "generators", "analyzers"}:
+    if touched & {"ci", "wasm", "testing", "generators", "analyzers", "boot"}:
         touched = MODULES.copy()
     affected = {name for name, p in packages.items() if p["module"] in touched}
     for name in TopologicalSorter(refs).static_order():
@@ -98,7 +111,7 @@ def impact(changed, data):
 
 def flows(gates):
     rows = table("flows.tsv", "id gates name fixture cut assertion recovery")
-    require(distinct([r["id"] for r in rows], "flows") == {f"E{i:02}" for i in range(1, 10)},
+    require(distinct([r["id"] for r in rows], "flows") == {f"E{i:02}" for i in range(1, 14)},
             "Scenario roster")
     covered = set()
     for row in rows:
@@ -109,6 +122,14 @@ def flows(gates):
     by_flow = {row["id"]: set(row["gates"].split(",")) for row in rows}
     require({"F02", "F09", "F10", "F17"} <= by_flow["E02"], "Missing rollback prerequisite")
     require({"F11", "F19", "F23", "F24"} <= by_flow["E05"], "Missing recovery prerequisite")
+    for flow, required in {
+        "E10": "29 01 02 03 04 12 13 21 25 28",
+        "E11": "31 29 30 06 09 10 16 17",
+        "E12": "30 09 10 17 19 24 31",
+        "E13": "29 16 17 19 20 21 22 23 24 25 26",
+    }.items():
+        require(["F" + step for step in required.split()] ==
+                next(r["gates"].split(",") for r in rows if r["id"] == flow), "Missing application path " + flow)
     require(by_flow["E09"] == {"F27"} and all("F27" not in group for key, group in by_flow.items()
                                             if key != "E09"), "Document work is independent")
 

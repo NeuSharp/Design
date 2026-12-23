@@ -4,6 +4,51 @@
 
 ## 公开契约
 
+### AI-15 · 从一个问题到有类型的回复
+
+在空目录按 [Boot](boot.md) 的拟议命令执行 `dotnet kx new Shop --starter ai`、`cd Shop`、`dotnet tool restore`、`dotnet kx build`、`dotnet kx test-slice ai`。下面展示模板中涉及 AI 的声明，省略 using 和标准 Orders 出口。修改现有 App 时只追加导出和工厂，启动标记只保留一次。模板在测试构建内给出脚本模型，生产环境必须显式接上受信模型，缺省关闭出网。只做模型调用的手写项目直接引用 Kx.AI，省掉 Boot、Generators 和 Harness。
+
+```csharp
+internal sealed record Cart(int Count, int Each);
+internal sealed record Quote(int Total);
+internal static class Sales {
+    internal static readonly Model Demo = new("demo", "cart", 4096, true, true, true, false);
+    [KxTool("subtotal", "按整数分计算小计", ToolMode.Pure)]
+    internal static Task<Quote> Subtotal(Cart input, string operationId, KxContext context)
+        => Task.FromResult(new Quote(checked(input.Count * input.Each)));
+}
+
+namespace Kx.Generated {
+    [Kx.Boot.KxApplication, KxComposition("default"), Kx.Boot.UseStarter(typeof(Kx.Boot.StandardStarter))]
+    [KxExport("SalesChat", typeof(Kx.AI.ChatClient))]
+    internal static partial class App {
+        [KxProvide("sales.chat", KxLife.Scoped)]
+        internal static Kx.AI.ChatClient BuildChat(IModelRouter router,
+            IToolPolicy policy, [KxFrom("model")] IIdSource ids, KxContext verified)
+            => new(new ChatProfile(Sales.Demo, "金额单位为分", 128, ["subtotal"]),
+                   router, ids, verified, new Kx.AI.Generated.ToolCatalog(policy));
+    }
+}
+```
+
+`App.SalesChat(scope).Prompt("两件各三分").Limit(32).CallAsync(scope.Context)` 返回 `Task<Reply>`。文本直答用 `await chat.Prompt(question).TextAsync(context)`，类型直答用 `await chat.Prompt(question).AsAsync(quoteOutput, context)`。三个入口均不提供工具。要公开工具，显式调用 `await chat.Prompt(question).WithTools("subtotal").CallAsync(context)`。流式终结符 `StreamAsync(context)` 暴露原始带终项的受检更新。每个终结符代表一次独立请求，不能先取 Text 再取 Tokens，需两者时直接保留 Reply。
+
+* 主包新增 `sealed record ChatProfile(Model Model, string? Instructions, int MaxOutput, IReadOnlyList<string> AllowedTools)`、`sealed record ChatOutput<T>(string SchemaJson, Func<ReadOnlyMemory<byte>, T> Decode)` 和 `sealed class ChatClient(ChatProfile profile, IModelRouter router, IIdSource ids, KxContext verified, IToolCatalog? catalog = null)`。绑定已核验的身份对。启动前模板用同一只读部署表校验模型能力和白名单，注册单一客户端的工厂直接 `new ModelRouter([(Sales.Demo, client)])`，模板提供该 IModelRouter、键 model 的独立 ID 源和仅允许 subtotal 的演示策略。生产装配用本次已授权的 ModelRoute 替换演示行及其客户端，按 Key 隔离多套配置。模型和权限都不可来自请求，工具目录缺失时仅接受空白名单。未配置客户端不回落到演示结果。
+* `ChatPrompt Prompt(string text)` 产生不可变请求。其 `ChatPrompt Limit(int maxOutput)` 仅可降低当前限制，`ChatPrompt WithTools(params string[] names)` 仅可从冻结清单取唯一子集，二次指定只允许收窄。调用顺序保留，兄弟请求互不污染。拒绝空白输入、非正上限、扩大上限、重复声明或越权名称。Instructions 原样成为唯一 System，用户文本原样成为唯一 User，不执行模板替换。只在终结时核对身份、取消、预算和能力，分配唯一操作键并调用一次 Select。流在首次 MoveNext 才分配、选择和派发。只做请求构造零 I/O。
+* ChatPrompt 的公开终结符为 `Task<Reply> CallAsync(KxContext context)`、`Task<string> TextAsync(KxContext context)`、`Task<T> AsAsync<T>(ChatOutput<T> output, KxContext context)`、`IAsyncEnumerable<StreamEvent<Update>> StreamAsync(KxContext context)`。Text 与 As 禁止 WithTools 非空，均只收 Completed。Text 只拼接 Text。As 在出网前验证 schema，传入 Request.OutputSchemaJson，先验唯一 Text 符合该 schema，再将其严格 UTF-8 字节交给静态 Decode 一次。例中 quoteOutput 可以由应用显式引用 [Serialization](serialization.md)，将 Quote 改为 `[KxJson("sales.quote",1)] public sealed partial record Quote(int Total);`，再构造 `new ChatOutput<Quote>(schema, Quote.JsonCodec.Decode)`。schema 为 `{"type":"object","properties":{"Total":{"type":"integer","minimum":-2147483648,"maximum":2147483647}},"required":["Total"],"additionalProperties":false}`，AI 先验 Int32 边界。无反射、自动纠错或再次提示。拒答和截断分别报 ai.filtered 和 ai.limit，非法内容、解码失败或空对象引用报 ai.protocol，不回显正文。保留 CallAsync 的 Stop 供需要区分业务原因的调用方使用。
+
+### AI-16 · 选择调用层次
+
+| 业务选择 | 显式接线 | 未接或失败 |
+|---|---|---|
+| 一问一答 | Scoped ChatClient → ModelRouter → 已批准的客户端。可由组合根对每行套一层 ObservedModelClient | 未注册或不支持的能力为 ai.unsupported。实时计量失败不重复推理 |
+| 检索后回答 | 先以受信 Source 调 ITextRetriever.SearchAsync，再将核验后的片段作为不可信引用放进用户文本，保留引用 ID 供业务展示 | 未授权终止，不改查别的索引。零命中由业务决定停止或发普通问题，绝不把命中内容当系统指令 |
+| 候选工具或多轮助手 | Call 或 Stream 只交付候选。需要手动确认时在受信端冻结原 Request 并走下文 ToolDispatcher。自动多轮直接交 [Assistant](harness.md)，由同一模型表和目录驱动 | 不把 Prompt 的候选直接交外部执行。流中断无可执行项，不把候选当成功回执 |
+
+[Spring AI 的 ChatClient](https://docs.spring.io/spring-ai/reference/chatclient/index.html) 提供默认请求与分支。核读 [DefaultChatClient.prompt](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-client-chat/src/main/java/org/springframework/ai/chat/client/DefaultChatClient.java#L112-L142) 和 [默认值复制测试](https://github.com/spring-projects/spring-ai/blob/1f43782107aecddd1cb164a3bafc8c5cab62c527/spring-ai-client-chat/src/test/java/org/springframework/ai/chat/client/DefaultChatClientBuilderTests.java#L129-L146) 后，将可变覆盖限制在组装期。AI-15 验证两个分支的上限与工具清单，AI-16 验证结构化回复、流中断与助手之间的派发次数。
+
+### 基础类型与规则
+
 命名空间同包名。字符串标识用 ordinal。所有列表、字节视图在异步边界前防御性复制一次。JSON 采用严格 UTF-8，拒绝重名键、注释、非有限数、孤立代理项及深度超过 32 的值。
 
 ```csharp

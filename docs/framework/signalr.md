@@ -1,5 +1,33 @@
 # Kx.SignalR · JSON Hub 协议与可休眠连接
 
+## 订单 Hub 从业务方法开始 · H17
+
+在 Shop 的实时入口复用 [OrderDraft](serialization.md)。同一应用选择 REST 与 Hub 时，在 [HTTP](http.md) 示例的 public IOrders 上补 `IAsyncEnumerable<OrderDraft> Follow(KxContext context);`，同一 Scoped 实现供两个控制器注入。方法来自不同入口时使用各自 operation。要把一个接口同时作为两种传输提供，请直接选择 [RPC](rpc.md)，同一 target 只注册一次。
+
+```csharp
+[HubController("orders"), AccessSurface]
+public sealed class OrdersHub(IOrders orders)
+{
+    [HubEndpoint("submit", "orders.hub.submit")]
+    [RequireAccess("orders.hub.submit", "orders.write")]
+    public Task Submit(OrderDraft input, KxContext context)
+        => orders.SubmitAsync(input, context);
+
+    [HubEndpoint("follow", "orders.hub.follow")]
+    [RequireAccess("orders.hub.follow", "orders.read")]
+    public IAsyncEnumerable<OrderDraft> Follow(KxContext context)
+        => orders.Follow(context);
+}
+```
+
+用户在 App 绑定 Scoped 的 OrdersHub 并以 `[KxExport("OrderHub",typeof(OrdersHub))]` 导出，宿主启动时调用 `HubMethods.Create(host.Root,host.Clock,App.OrderHubSlot)`。合并 OrdersHubAccessRules.Create()，按 operation 核对权限与资源，再创建 HubSession。已连接的 JS 官方客户端通过 `await connection.invoke("orders.submit",{Amount:"1.23",Id:"9007199254740993",Note:"月+"})` 调用，订阅用 `const sub = connection.stream("orders.follow").subscribe(observer)`，离开组件执行 `sub.dispose()`。observer 收到的 item 由 sequence、kind、value 和 cursor 构成。订阅关闭不会自动取消业务作业。
+
+* Kx.SignalR 增加 public sealed、单次、不继承的类标记 `HubControllerAttribute(string prefix)`，Prefix 只读，非空且用 target 字符集，不得以点开头或结尾。继续按 HubEndpoint 选择方法。仅标记的顶层非泛型 sealed 类的 public 非泛型、非重载、非静态普通方法允许实例分支。展开为 prefix + 点 + 局部 target，检查整个名称和忽略大小写的冲突。静态 handler 的 target 保持原样。一个 HubMethods 角色与 @assembly 所有者，合并成同一份 HubMethod[]。无实例时保留 Create()，混合时只发 `Create(KxRoot root,IClock clock,KxSlot<C1> slot1,…)`，按完整类型名 Ordinal 排列，每个槽须 Scoped。
+* 方法接零或一个必需记录，其后可有 0..4 个 `IAsyncEnumerable<T>` 上传，末尾可选一个 KxContext 或 CancellationToken。禁止 ref、可选或可变参数。arguments 只含普通记录，数目精确。编译期推导 uploadCount 和 streams，显式指定须吻合。按序关联 streamIds 到 `exchange.Upload(id,context)`，以当前取消 token 逐项解码和验证，禁止预取和重复枚举。上传坏项锁存为本次失败，即使业务捕获也不能返回成功。结束时未读完的流走只丢弃路由。参数形状或值错误为 signalr.arguments，验证失败只给 validation.invalid。上传失败不能承诺撤销已提交的业务写。
+* Task、ValueTask 映射无 result，Task&lt;T&gt;、ValueTask&lt;T&gt; 返回非空记录或标量，直接嵌入一次编码值。返回 IAsyncEnumerable&lt;T&gt; 先走 [StreamPump.Events](streaming.md)，已是 StreamEvent 不包第二次。两者都只用一次 Guard 和逐项 YieldAsync，最终返回 null 引用。仅该流分支需要消费端显式引用 Streaming。命名、签名错误沿用 KXSIGNALR001/002。数量、结果形状与显式声明冲突报 KXSIGNALR003，DTO 图或验证线名不符报 KXSIGNALR004，AccessSurface 的资源声明错误归 KXSECURITY001，缺少依赖签名报 KXGEN002。生成类另给 `static string ContractJson()`，按 target Ordinal 输出强类型操作、参数 schema、各上传元素、结果形状和流元素，省略上下文和身份，采用 [公共字段模型](serialization.md)。
+* 有 ResourceRequired 时，`HubMethods.Resource(string operation,HubCall call) → string?` 核对 target 后从唯一记录抽取 ResourceMember 指定的顶层非空 string、int、long 线字段，数字规范化，拒绝重复或错形状。无资源返回 null，未知操作拒绝。不得用上传项替代资源。实际业务读取复核同一 ID。静态 codec 与 ValidateObject 规则同 [HTTP](http.md)，Requires 由 SignalR 声明。只为需验证的记录及上传元素按操作名、再按形参顺序在 Create 重载末尾追加委托。原 `Func<T,KxContext,Task>` 限无请求依赖，另一重载统一接收 `Func<T,KxScope,KxContext,Task>`，按 [VAL09](validation.md) 有请求级检查时只发后者。传入绑定值、当前调用 scope 和 scope.Context。普通参数在解析 Hub 前检查，上传元素在同一调用 scope 内逐项检查后才交付业务。跨程序集 internal 验证器由应用显式转接，缺少可见验证器时不发省略委托的重载。无验证参数时不重复发射。局部形状错不调用业务，构造、输出和未知故障为 signalr.internal，通知没有错误回帧。
+* 增加 `ReceiveAsync(ReadOnlyMemory<byte> textUtf8,IHubOutput eventOutput,KxContext context,Func<KxContext,KxScope> openScope)`。只有完成一条记录的事件能提供这次调用的工厂，残帧只留字节。准入、目录、重验和队列中的 HubCall 均不带工厂。领取 lease 后交给 handler 的副本提供只读 `Func<KxContext,KxScope>? OpenScope`。控制器和 RPC 使用 `call.OpenScope is { } open ? open(context) : root.OpenScope(context)`，校验 Context，验证成功后才 Get 槽。事件宿主传 `ctx => host.OpenScope(ctx,App.RequestSlot,resources)`，每个调用独立开域。旧重载走 root。工厂异常、返回 null 或上下文不一致直接失败，禁止跨事件缓存或写入附件。先清理源和 scope，再由 Session 处理 lease 和 Completion。活动调用不得休眠，断线等待协作收尾。
+
 ## 兼容范围与证据
 
 `Kx.SignalR → Kx.Core`。支持标准 [Hub Protocol](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/docs/specs/HubProtocol.md) 的 JSON v1，WebSocket Text，服务端和客户端均可调用、返回单值或错误，支持服务端流、客户端上传流、通知、组播、取消和普通重连。Kx.Http 的 SSE 是独立端点。明确拒绝 MessagePack、Hub 的 SSE/Long Polling 降级、stateful reconnect、Ack/Sequence 和连接内刷新认证扩展。这些能力没有被隐式协商。独立部署可只开放 WebSockets 直连。默认也提供 [negotiate v1](https://github.com/dotnet/aspnetcore/blob/eaa350d1b3433cb72cdc1c80529274914e73374e/src/SignalR/docs/specs/TransportProtocols.md)。
@@ -12,7 +40,10 @@
 
 ```csharp
 public sealed record HubCall(string ConnectionId, string Target, string? InvocationId,
-    string ArgumentsJson, IReadOnlyList<string> StreamIds);
+    string ArgumentsJson, IReadOnlyList<string> StreamIds)
+{
+    public Func<KxContext,KxScope>? OpenScope { get; internal init; }
+}
 public interface IHubOutput
 {
     Task SendAsync(string record, KxContext context);
@@ -70,7 +101,7 @@ public sealed class HubSession : IAsyncDisposable
 
 目录禁止跨租户查询。组键为已验证租户、Hub 路径、逻辑组名的长度前缀组合。每次加入、组播均重新授权，幂等移除；最多 32 组/连接、256 成员/组，超限拒绝 `signalr.capacity`。枚举复制排序快照，逐连接校验仍在组且仍有权限后串行 NotifyGroupMemberAsync，单连接失败独立记录，不能据此重发整组。通知只保证宿主接受写操作。
 
-显式 HubMethod[] 是运行时注册面。可选源生成用 `HubEndpointAttribute(string target, string operation, bool streams = false, int uploadCount = 0)` 标记静态 HubHandler 同签名方法。特性为 public sealed，只标一次，构造参数对应同名 PascalCase 只读属性。以角色 HubMethods、所有者 @assembly 生成 `Kx.Generated.HubMethods.Create() → HubMethod[]`。重复 target 忽略 ASCII 大小写报 KXSIGNALR001，签名、命名和上传数错误报 KXSIGNALR002。target 为 1..128 个 ASCII 字母、数字、点、下划线和连字符。执行按原名 ordinal 匹配。RPC 直接生成 HubMethod，无需再次扫描生成文件。
+显式 HubMethod[] 是运行时注册面。可选源生成用 `HubEndpointAttribute(string target, string operation, bool streams = false, int uploadCount = 0)` 标记静态 HubHandler 同签名方法。特性为 public sealed，只标一次，构造参数对应同名 PascalCase 只读属性。纯静态场景以角色 HubMethods、所有者 @assembly 生成 `Kx.Generated.HubMethods.Create() → HubMethod[]`。重复 target 忽略 ASCII 大小写报 KXSIGNALR001，签名、命名和上传数错误报 KXSIGNALR002。target 为 1..128 个 ASCII 字母、数字、点、下划线和连字符。执行按原名 ordinal 匹配。RPC 直接生成 HubMethod，无需再次扫描生成文件。
 
 ## 连接与调用状态机
 

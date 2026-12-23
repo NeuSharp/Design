@@ -4,6 +4,65 @@
 
 ## 公开面
 
+### DG-08 · 给业务入口加一层观测
+
+应用增加 Kx.Diagnostics，将下面两个声明放在已标记的 App 上。模板默认用 DisabledObservation.Instance，只有显式提供 IExporter 和独立 span ID 源的配置才发信号。导出器只借用当前请求允许使用的传输。替换 exporter 不改业务调用。
+
+```csharp
+[KxExport("Telemetry", typeof(IObservation))]
+internal static partial class App {
+    [KxProvide("telemetry", KxLife.Scoped)]
+    internal static IObservation BuildTelemetry(IClock clock,
+        [KxFrom("span")] IIdSource? ids = null, IExporter? exporter = null)
+        => exporter is null ? DisabledObservation.Instance :
+            new Observation(clock, ids ?? throw new KxException(
+                new KxError("diagnostics.missing_ids", "Span ID source required.")),
+                exporter, ["cart.ask", "model.call"],
+                ["cart.accepted"], ["ai.rate_limited"], 100);
+}
+```
+
+两项可选依赖均按 [静态装配](generators.md) 的缺省 null 规则处理。未绑定 IExporter 时即使提供 ID 源也禁用，不调用 NewId。显式启用导出却没有键为 span 的独立 ID 源时，在解析 Telemetry 时拒绝并抛出不可重试的 diagnostics.missing_ids，禁止借用业务 ID 源。
+
+应用在外层入口调用一次，内部调用借同一会话并显式传递 parent。以下 finally 位于最后一次读取响应体之后、scope 释放之前。清理预算由宿主给出，必须匹配原身份和 TraceId。
+
+```csharp
+var telemetry = App.Telemetry(scope);
+try {
+    return await Observe.RunAsync(telemetry, "cart.ask", parent, scope.Context,
+        span => service.AskAsync(question, span.Current, scope.Context));
+} finally {
+    var report = await telemetry.FlushAsync(cleanup);
+}
+```
+
+主包静态 `Observe.RunAsync<T>(IObservation observation, string operation, Parent? parent, KxContext context, Func<ISpan,Task<T>> action)` 返回 Task<T>。Start 一次，每次只执行一次 action。正常返回结束为 Ok。原上下文取消且抛取消异常记 Cancelled，core.deadline_exceeded 记 Expired，其他异常记 Failed。仅提取已登记的 KxError.Code。先 End 再 Dispose，保持原结果或异常，Flush 只在最外层。使用装饰器时只在一个边界登记操作，避免双计。流的整个 await foreach 和释放放在 action 内，禁止只包创建枚举器。未采样时两项指标仍产生，禁用则不消耗 ID。核读 [Micrometer 的生命周期](https://github.com/micrometer-metrics/micrometer/blob/7febb8c35d04f729f22a222a84af172e6aa3bf0d/micrometer-observation/src/main/java/io/micrometer/observation/SimpleObservation.java#L149-L189) 与 [无处理器和谓词测试](https://github.com/micrometer-metrics/micrometer/blob/7febb8c35d04f729f22a222a84af172e6aa3bf0d/micrometer-observation/src/test/java/io/micrometer/observation/ObservationTests.java#L54-L84)，DG-08 验证嵌套顺序、禁用、采样和失败隔离。
+
+### DG-09 · 存活、就绪和内部探针
+
+[Actuator 的探针组](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-health/src/main/java/org/springframework/boot/health/autoconfigure/actuate/endpoint/AvailabilityProbesHealthEndpointGroups.java#L59-L89) 及[默认成员测试](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/module/spring-boot-health/src/test/java/org/springframework/boot/health/autoconfigure/actuate/endpoint/AvailabilityProbesHealthEndpointGroupsTests.java#L76-L111) 将存活与就绪分开。Kx.Diagnostics 只增加下面的便携面，宿主组合根负责转译 [Boot](boot.md) 生命周期和 HTTP 输出。
+
+```csharp
+public enum Health { Up, Unknown, Down }
+public sealed record Availability(bool Live, bool Ready);
+public interface IReadinessCheck {
+    string Name { get; }
+    Task<Health> CheckAsync(KxContext context);
+}
+public sealed class Probes {
+    public Probes(Func<Availability> state, IClock clock,
+        IReadOnlyList<IReadinessCheck> checks, int budgetMs = 100);
+    public Health Live();
+    public Task<Health> ReadyAsync(KxContext context);
+}
+```
+
+* `new Probes(ReadState, clock, [schemaCheck])`。ReadState 每次原子读取一次 host.State，Starting 和 Draining 映射 (true,false)，Ready 映射 (true,true)，Failed 和 Stopped 均为 (false,false)。未发布 host 时仅宿主可报告 Starting 或启动失败。Live 只投影本地状态，无 scope、锁库、模型或远端请求。无检查项时 Ready 只取 Ready 且 Live。无 Boot 时应用可直接提供相同状态函数。
+* 仅显式加入最多 16 个只读就绪检查，名称沿用操作文法，重复构造失败。先检查状态，再按名称 ordinal 串行，在共同的 `context.Child(default, deadline)` 下调用，deadline 取父截止与当前加 budgetMs 的较早值，溢出饱和，预算 1..1000。Down 立即结束，未知枚举、异常和子预算超时记 Unknown，未超时可继续检查，优先级 Down 高于 Unknown 高于 Up。每项前后检查停止，外层取消透传，返回前状态变为非就绪时强制 Down。无定时能力的宿主仅可装配本地有界检查，禁止遗留未等待任务、重试或探测付费服务。
+* 默认不映射任何路由。经内网入口和探针权限验证后才显式映射 GET /health/live 和 /health/ready，检查前拒绝未授权请求。仅 Up 返回 200，其余 503。正文仅 `{"status":"up"}`、down 或 unknown 对应的同形 JSON，禁止缓存、输出异常、版本、依赖名或配置。排空中不新开业务 scope。DG-09 在检查暂停时触发 Draining，仍须存活、拒绝新流量。
+
+### 基础类型与规则
+
 ```csharp
 public enum Outcome { Ok, Failed, Cancelled, Expired }
 public enum Severity { Info, Warn, Error }

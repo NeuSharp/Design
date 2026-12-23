@@ -2,6 +2,41 @@
 
 `Kx.Providers → Kx.Core`。首个公共资源是对象存储，按租户及用途显式绑定。消息、缓存、模型和任务继续使用各自的领域接口，不能为统一提供者而引入中间通用请求体。对象存储只用 BCL 的 Memory 和取消令牌，HTTP、Streaming 和文件系统均非必需。`Kx.Providers.Cloudflare → Providers + Core + Cloudflare.Runtime` 负责转换，具体 SDK 只在[运行时适配包](cloudflare.md)。没有额外 Storage 包。
 
+## 订单回执的对象客户端 · P9
+
+[Worker 模板](cloudflare.md) 把已绑定的对象客户端作为构造参数提供。常见的 S3 风格操作只暴露逻辑 key。桶、租户分区、原生请求与资格检查由底层提供。Kx.Providers 增加以下 public sealed 门面，无新包依赖。它只借用一个已经选定的 store 和时钟。
+
+```csharp
+public sealed class ObjectClient
+{
+    public ObjectClient(IObjectStore store, IClock clock);
+    public StoreFeatures Features { get; }
+    public Task<ObjectInfo?> HeadAsync(string key, KxContext context);
+    public Task<byte[]?> GetBytesAsync(string key, KxContext context, int maxBytes = 65536);
+    public Task<ObjectWrite> CreateBytesAsync(string key, ReadOnlyMemory<byte> data,
+        KxContext context);
+    public Task<ObjectWrite> ReplaceBytesAsync(string key, ReadOnlyMemory<byte> data,
+        string ifMatch, KxContext context);
+    public IAsyncEnumerable<ObjectPage> Pages(string prefix, KxContext context, int limit = 100);
+}
+```
+
+```csharp
+var saved = await objects.CreateBytesAsync("orders/o1", new byte[] { 0, 1, 2 }, context);
+if (saved.Status == WriteStatus.Committed)
+{
+    byte[]? receipt = await objects.GetBytesAsync("orders/o1", context);
+    // 只有确定内容相同，才可在独立业务步骤发布引用。
+}
+```
+
+* 此扩展示例显式申请 r2.put、r2.create_only、r2.abort_before_commit、r2.get 和 r2.strong_read_after_write。立即回读一致性是该业务流程的前置条件，单次创建不推导该能力。Create 仅在 store 实现 ICreateOnlyObjectStore 且资格齐全时调用 CreateAsync。Replace 要求非空合法 ETag 与 ConditionalWrite，调用 PutAsync 并按原样传 ifMatch。两者都要求 AbortBeforeCommit。单个小对象最多 65536 字节，超限报 providers.limit，不拆件。每次先复查停止，核对能力与参数，通过后才复制有效切片到独占的只读源。以 data.Length 声明长度，零长度也提供 EOF。包装层始终在 finally 释放自己的 source，不释放 store，不直接调用 Complete 或 Abort。
+* Committed 才有成功元数据。PreconditionFailed 表示确证创建冲突或版本不符，业务可读旧值核对，禁止自动覆盖。Unknown 交还调用者按原业务键核对，不重发、不删除、不因随后取消改写已知结论。已有内容相同也不把一次拒绝记作一次新提交。对象成功与数据库引用提交分别记录。没有跨资源事务。
+* Head 直接调用一次 HeadAsync。GetBytes 只调一次 `GetAsync(key,null,null,null,context)`。maxBytes 可设 0..65536，越界 ArgumentOutOfRangeException。Missing 为 null，Found 的零字节为独立空数组。先按 Info.Size 判限，过大也要释放 Body，零正文读取即报 providers.limit。合法时按确切长度分配，逐次等待短读，读满再以一字节确认 EOF。每次读取前后复查取消和截止，提前结束或超长均报 providers.length，失败不返回部分结果。无条件读取不接受条件拒绝，矛盾结果为 providers.malformed。所有路径只关闭收到的 Body 一次，保留首错。
+* Pages 直接委托 ObjectListings.Pages，继续使用原游标边界。大对象、范围、删除、无条件覆盖仍显式走 IObjectStore。门面没有上传无限流或自动补齐缺失能力的隐含模式。更换供方只需在事件入口替换 `(tenant,"receipts")` 对应实现，仍须通过同等能力和隔离测试。切片替身刻意去掉 CreateOnly 时应在调用前拒绝，不能向别名或默认租户再试一次。
+
+[workerd 条件解析](https://github.com/cloudflare/workerd/blob/d5599301371e2e0bc7232da1371eacdffb5c7d5f/src/workerd/api/r2-bucket.c++#L1545-L1569) 分开处理 Headers 和对象参数，[条件测试](https://github.com/cloudflare/workerd/blob/d5599301371e2e0bc7232da1371eacdffb5c7d5f/src/workerd/api/tests/r2-test.js#L483-L497) 检查通配符编码。2026-12-23 两种原生写法各 20 组本地竞争，均只有一项成功且回读相符。仅证明当次本地直接调用。P9 仍需编译后的 Kx 薄桥执行 Headers 形式，复验尾片、清理、提前拒绝、准确计数和跨事件行为，真实云端另列。
+
 ## 公共签名
 
 ```csharp

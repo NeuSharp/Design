@@ -2,6 +2,71 @@
 
 运行时只接收当前调用可使用的绑定。管理端单独处理有权限的只读 REST 和固定 GraphQL 查询。两者互不回退。不存在必须加载所有宿主资源的 Kx.Cloudflare 总包。
 
+## 用 Worker 模板接入订单回执 · CF16
+
+以下为待交付模板。执行 `dotnet kx new Shop --starter worker`，进入 Shop 后依次运行 `dotnet tool restore`、`dotnet kx build`、`dotnet kx test-slice worker`、`dotnet kx explain --format json`。第一条业务路径按已验证租户查回执长度。业务作者只写 `OrderReceipts`，不持有 Env、Bucket、JS 句柄或服务容器。更换存储只改组合根。使用 [Boot](boot.md) 标准时钟和原有 KxProvide、KxExport，模板直接引用 Runtime、Abstractions 和本例所需的 Providers；[宿主工程](wasm.md) 才引用实际适配器。
+
+```csharp
+namespace Kx.Generated;
+
+internal sealed record RequestResources(IProviderMap<IObjectStore> Stores);
+
+internal sealed class OrderReceipts(ObjectClient objects, KxContext context)
+{
+    public async Task<long?> SizeAsync(string orderId)
+    {
+        var info = await objects.HeadAsync("orders/" + orderId, context);
+        return info?.Size;
+    }
+}
+
+[KxApplication, KxComposition("default"), UseStarter(typeof(StandardStarter))]
+[KxBind("receipts", typeof(OrderReceipts), typeof(OrderReceipts), KxLife.Scoped)]
+[KxExport("Receipts", typeof(OrderReceipts))]
+[KxExport("Request", typeof(RequestResources))]
+internal static partial class App
+{
+    [KxProvide("request", KxLife.Scoped)]
+    internal static RequestResources Missing() =>
+        throw new KxException(new KxError("core.input_missing", "Request resources required."));
+
+    [KxProvide("objects", KxLife.Scoped)]
+    internal static ObjectClient Objects(RequestResources request, IClock clock, KxContext context) =>
+        new(request.Stores.Require("receipts", context), clock);
+}
+```
+
+代码省略 using。模板提供 `internal static class WorkerEntry`，其 `static Task<long?> SizeAsync(KxApplicationHost host,RequestResources resources,string orderId,KxContext verified)` 在已认证且允许读该订单后执行以下调用。订单号只收 ASCII 字母、数字、下划线、连字符共 1..64 字符，入口校验一次并把同一值交给准入和调用。返回 null 表示该租户未找到对象，零表示找到了空对象。选用 [HTTP 控制器](http.md) 时直接注入 OrderReceipts，将相同的开域委托交给 DispatchAsync，不能再调用会新开作用域的 WorkerEntry.SizeAsync。
+
+```csharp
+await using var scope = host.OpenScope(verified, App.RequestSlot, resources);
+return await App.Receipts(scope).SizeAsync(orderId);
+```
+
+### 从绑定名到业务对象
+
+1. 消费者静态写明 `OBJECTS → receipts → r2.head`。左列为 Wrangler 的 R2 binding，第二列为应用内唯一槽名和 IProviderMap 别名，最后一列只授予所需操作。部署目录按已验证租户给出互斥前缀，例如 A 对应 A/、B 对应 B/。不得用用户输入生成 bucket 名或拼租户前缀。启用 [对象读写](providers.md) 时才增加 get、put 等资格。模板工具只写可编辑 C#、Worker 工程和本地 Wrangler 配置，部署前逐项将配置里的名称与类型、实际导出、目标资格及权限对齐。应用的 explain 显示 request → objects → receipts 的依赖关系，宿主能力表另列操作、来源及拒绝原因。
+2. 每个可复用的宿主实例只发布一个已 Ready 的 host。用匿名启动上下文调用 App.StartAsync，禁止借用首个 fetch 的取消令牌或凭据。若目标每次事件重新实例化，按新实例重建，不能假定根跨实例存活。每次 fetch 从 [CfEnv.GetBucket](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/CfEnv.cs#L136-L154) 取一次 `env.GetBucket("OBJECTS")`。登记同一对象引用和固定槽，例中为 `new RuntimeBindings(invocationId, [], [], [], [], [(bucket,"receipts")])`。登记是借用，缺失或类型错误不得构造虚拟 bucket。按启动清单预检后才接收对应业务事件，每个事件仍核对实际绑定、版本和调用代。
+3. 事件持有人调用 `bindings.R2(bucket)`。按部署目录为每个批准的租户建立 `new R2Store(port,tenantId,prefix,clock)`，作为 `(tenantId,"receipts")` 对应值交给 `ProviderMap<IObjectStore>`。创建 RequestResources 不触发远程 I/O。认证失败不建业务 scope。授权成功后，以 verified 打开唯一 scope 并按身份解析。测试事件只在专用切片里注入内存端口。若还选用 [Data](data.md)，把 DataRequest 和配置快照作为同一不可释放记录的额外成员，物理数据库句柄仍由事件持有人管理。相同对象的跨事件复用在第一次访问前拒绝。
+4. 普通调用退出先关业务 scope。流式调用持续到枚举器、流、写出及待定任务全部结算。依次清理未移交的预开资源、RuntimeBindings 和事件自有 SDK 对象。宿主借入的 env 与 storage 不销毁。主错优先，清理失败单列。不同事件不可共享工厂闭包、请求体、分页游标或活动写入。队列消费按批次借用 Delivery，每项独立准入和开域，逐项 Ack 或 Retry。alarm 与 socket 事件分别重建资源，不从内存延续权限。
+5. 默认模板只启用 fetch 对应的查询。所选能力不齐拒绝发布，运行时丢失绑定按 cloudflare.unsupported / NotSubmitted 处理，旧代访问报 cloudflare.expired。跨槽或未授权操作报 cloudflare.denied。不因宿主不可达而启用测试替身。需要其他实现时在新部署显式替换资源映射和操作表，保留原业务构造器和切片断言。
+
+### 可替换的实现
+
+要复现过期和取消，在测试编译的 App 分部上覆盖时钟。模板在 `#if KX_SLICE_WORKER` 内增加 `[KxBind("eventClock",typeof(IClock),typeof(EventClock),KxLife.Singleton)]`，EventClock 是切片自有、无参且转发到当前 SliceCase.Clock 的适配器，先绑定测试端口再 StartAsync，退出后解除。无键时钟只解析一次，StandardStarter 的 clock 在 explain 中应为 overridden。生产编译没有这个分支。替换对象存储时保持相同别名，由事件入口显式传入应用实现，例如以下测试接线。两个参数 storeA 和 storeB 已分别绑定租户，clock 为同一受控时钟。
+
+```csharp
+var stores = new ProviderMap<IObjectStore>(
+    new Dictionary<(string TenantId, string Name), IObjectStore>
+    {
+        [("A", "receipts")] = storeA,
+        [("B", "receipts")] = storeB
+    }, clock);
+var size = await WorkerEntry.SizeAsync(host, new RequestResources(stores), "o1", verified);
+```
+
+独立替身只验选择和业务反应。CF16 的集成路径仍须用两个真实 R2Store 配合事件级 ICfR2 替身，再把同一输入交给正式适配器。已命中映射的工厂失败不得尝试其他租户或降级成默认对象。
+
 ## 包与入口
 
 * `Kx.Cloudflare.Abstractions` 和 `Kx.Cloudflare.SharpFlare` 的数据库部分归 [SQ-PORTS、SQ-BRIDGE](../sqlite/runtime/cloudflare.md#package-boundary)，本模块只消费通过验收的契约。已有 D1 和 DO SQLite 执行器不依赖新增 Runtime。

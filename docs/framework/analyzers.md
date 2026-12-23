@@ -10,8 +10,21 @@ C# 入口为 `[DiagnosticAnalyzer(LanguageNames.CSharp)] public sealed class KxA
 | --- | --- |
 | [Generators](generators.md) | DI 图、生成的接口代理、路由、字段、Schema 和声明结构。KXDI、KXAOP、KXGEN 及各领域声明码。即使未安装 Analyzers，结构错误也必须阻止生成 |
 | Analyzers 基础规则 | 用户代码中的错误存储、直接绕过、任务或 continuation 逃逸，使用 KXANA 编号 |
-| Analyzers 领域特性 | 在领域同名目录下注册 `IOperation` 检查，如 Reliability 的异步事务写者和逃逸、Resilience 的嵌套重试。保留各领域自有错误码，注册表跨插件查重。未加载领域符号时不触发该规则 |
+| Analyzers 领域特性 | 在领域同名目录下注册 `IOperation` 检查，如 Data、Reliability 的异步事务写者和逃逸、Resilience 的嵌套重试。保留各领域自有错误码，注册表跨插件查重。未加载领域符号时不触发该规则 |
 | 运行时与测试 | 跨方法别名、实际副作用、策略真假、租户权限、真实宿主或 trim 行为。静态无诊断不能证明安全 |
+
+## 应用安装、定位和修复
+
+N13 在业务 csproj 的 ItemGroup 直接加 `<PackageReference Include="Kx.Analyzers" PrivateAssets="all" />`，用中央版本表固定版本。默认的 `dotnet build` 即应执行。需要将绕过警告作为合并门槛时在 PropertyGroup 加 `<WarningsAsErrors>$(WarningsAsErrors);KXANA002;KXANA003</WarningsAsErrors>`。应用与契约项目分别申请，测试消费方不能依赖插件传递。仅安装本包不会生成 App 或代理。
+
+```csharp
+static void Wrong(KxScope scope) { _ = scope.DisposeAsync(); }
+static ValueTask CloseAsync(KxScope scope) => scope.DisposeAsync();
+```
+
+第一行定位 DisposeAsync，KXANA006，消息 `DisposeAsync. Await disposal.`。修复为第二行后由调用者 `await CloseAsync(scope)`，或由入口统一 await using。不得在关闭前把同一请求的工作留在后台。另将具体类型直调改成通过组合根注入的代理接口，修复 KXANA002；若是 this 调用则拆分依赖，修复 KXANA003。KXBOOT001–006、KXREPOSITORIES001–008 归生成器。宿主 StopAsync 和其他自定义同名成员不在 006 的签名表中。空诊断不代表资源已经释放。
+
+SDK 11.0.101、Roslyn 5.12.0.0 本地语义探针在两个方法分别写 `_ = Get();` 和 `object _; _ = Get();`，ISimpleAssignmentOperation.Target.Kind 实测为 Discard 和 LocalReference，必须按绑定目标区分。[AnalyzerDriver](https://github.com/dotnet/roslyn/blob/41e834187be12e62d01cfc2255765abbf8ab36b7/src/Compilers/Core/Portable/DiagnosticAnalyzer/AnalyzerDriver.cs#L960) 与 [TestReportingNotConfigurableDiagnostic](https://github.com/dotnet/roslyn/blob/41e834187be12e62d01cfc2255765abbf8ab36b7/src/Compilers/CSharp/Test/Emit3/Diagnostics/DiagnosticAnalyzerTests.cs#L1130) 固定不可配置 Error 的有效严重度。
 
 ## 分析边界
 
@@ -23,7 +36,7 @@ C# 入口为 `[DiagnosticAnalyzer(LanguageNames.CSharp)] public sealed class KxA
 
 ### v1 符号表与独立输入
 
-独立材料须含 [Core](core.md) 的公开签名、[Aop](aop.md) 的稳定签名及编译期声明、[Reliability](reliability.md) 的公开 API（含 Sqlite 叶包）、[Resilience](resilience.md) 的公开 API 及带 evidence 构造器、[Generators](generators.md) 的 v1 诊断清单。每个运行库用自有程序集简单名，唯一的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Generation","1")]` 指定协议。缺失、重复、值非 1 时停用该程序集对应项。某个类型或成员缺失、歧义、签名不符只停用依赖它的分支，不能按短名兜底。插件不引用这些程序集。
+独立材料须含 [Core](core.md) 的公开签名、[Aop](aop.md) 的稳定签名及编译期声明、[Reliability](reliability.md) 的公开 API（含 Sqlite 叶包）、[Resilience](resilience.md) 的公开 API 及带 evidence 构造器、[Data](data.md) 的提交和事务声明、[Repositories](repositories.md) 的 CRUD 和 Stage 声明、[Generators](generators.md) 的 v1 诊断清单。每个运行库用自有程序集简单名，唯一的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Generation","1")]` 指定协议。缺失、重复、值非 1 时停用该程序集对应项。某个类型或成员缺失、歧义、签名不符只停用依赖它的分支，不能按短名兜底。插件不引用这些程序集。
 
 下表首列同时是程序集简单名和类型命名空间。将其与第二列的类型用点连接即完整元数据名。泛型后缀是反引号和元数，如 ``Kx.Aop.KxNextAsync`1``。成员须为 public，未注明 static 即实例，参数按值、按所列顺序和类型，方法类型参数按位置匹配。BCL 类型按标准命名空间解析。接口方法含具体实现映射。只在对应分支用到跨库类型时要求其绑定成功。
 
@@ -34,6 +47,8 @@ C# 入口为 `[DiagnosticAnalyzer(LanguageNames.CSharp)] public sealed class KxA
 | Kx.Aop | `KxProxyAttribute(string operationPrefix)`、`KxUseAttribute(KxPhase phase, Type advice, int order = 0)` | KXANA002、003 |
 | Kx.Aop | ``KxNext`1``、``KxNextAsync`1`` 的 `Invoke(CancellationToken additional = default, long? deadlineUnixMs = null)`，返回 R、Task<R> | 两者各自的 KXANA004，后者的 005 |
 | Kx.Aop | KxPipeline 的 `static Task<R> InvokeAsync<T,R>(string operation,T input,IClock clock,IReadOnlyList<KxStep<IKxAsyncAdvice<T,R>>> steps,Func<T,KxContext,Task<R>> target,bool replaySafe,KxContext context)`。KxStep、IKxAsyncAdvice 元数分别为 1、2，IClock、KxContext 来自 Kx.Core | KXANA005 管道调用 |
+| Kx.Data | IDataWork 的 `Task<DataCommit> CommitAsync(DataOperation operation,Action<IWriteSet> stage,ReadOnlyMemory<byte> response)`、`T Transaction<T>(Func<IDataSession,T> body)` 及首参追加 DataPropagation 的重载 | KXDATA001–003 按使用的入口 |
+| Kx.Repositories | `ICrudRepository<T,K>` 的 StageInsert、StageUpdate、StageDelete，首参是 Kx.Data.IWriteSet，其余参数按仓库声明 | N10 合法写者用法。缺该包仍独立分析 IDataWork |
 | Kx.Reliability | IAtomicStore 的 `Task<CommitResult> CommitAsync(Operation operation,Action<IAtomicWriter> stage,byte[] response,KxContext context)` | KXRELIABILITY001–003 基础入口 |
 | Kx.Reliability.Sqlite | ISqliteAtomicStore 的 `Task<CommitResult> CommitSqliteAsync(Operation operation,Action<ISqliteAtomicWriter> stage,byte[] response,KxContext context)`。Operation、CommitResult 属主包，两个入口的 KxContext 属 Core | KXRELIABILITY001–003 叶入口 |
 | Kx.Resilience | IResiliencePipeline 的 `Task<Attempt<T>> RunAsync<T>(CallSpec spec,Func<int,KxContext,Task<Attempt<T>>> invoke,KxContext context)`，Attempt 元数 1，KxContext 属 Core | 两条 KXRESILIENCE 共同入口 |
@@ -62,15 +77,26 @@ C# 入口为 `[DiagnosticAnalyzer(LanguageNames.CSharp)] public sealed class KxA
 
 ### 领域规则的可判定输入
 
-同样按版本 1、Error、不可配置登记。将方法组还原为已绑定的方法符号，参数按 IArgumentOperation.Parameter 匹配，允许具名实参重排。只检查当前用户方法及其直接可见的委托体。局部别名仅接受当前操作块中唯一初始化、此后无赋值、ref/out 或地址逃逸的变量。间接传入的未知策略用运行时证据核验。
+同样按版本 1、Error、不可配置登记。将方法组还原为已绑定的方法符号，参数按 IArgumentOperation.Parameter 匹配，允许具名实参重排。只检查当前用户方法及其直接可见的委托体。KXDATA001 对回调来源使用下文的直接传入规则。其他检查的局部别名仅接受当前操作块中唯一初始化、此后无赋值、ref/out 或地址逃逸的变量。间接传入的未知策略用运行时证据核验。
 
 | 规则 | 操作和定位 |
 | --- | --- |
+| KXDATA001 | IDataWork.CommitAsync 的 stage 及两种 Transaction 的 body 只接受直接同步 lambda 或本次编译可核验的同步方法组。异步、不透明、动态绑定及延迟结果按下列规则拒绝，每个调用至多一条 001 |
+| KXDATA002 | CommitAsync 的 IWriteSet 参数按 KXRELIABILITY002 同样边界检测直接或捕获逃逸，定位首次逃逸引用。同步调用 ExpectOne、Publish、StageInsert、StageUpdate、StageDelete 均合法 |
+| KXDATA003 | CommitAsync 的同步 stage 中直接再次调用 IDataWork.CommitAsync 或 Transaction，定位内层成员名。Transaction 的 body 内允许同步传播调用 |
 | KXRELIABILITY001 | IAtomicStore.CommitAsync 或 ISqliteAtomicStore.CommitSqliteAsync 的 stage 为 async lambda、async 匿名方法或已解析 async void 方法组。标出 async 关键字，方法组标出引用名 |
 | KXRELIABILITY002 | stage 的 writer 参数直接赋给字段、属性，赋给回调外部变量，或在被保存到字段、属性或外部变量的委托中被捕获。定位首次逃逸的 writer 引用。对合法的 Put、Enqueue、ExpectOne 调用无诊断 |
 | KXRELIABILITY003 | 在上述同步 stage 中对同一个 store 参数、局部或 this 上同一字段直接再次调用提交方法。定位内部调用成员，另一个 store 不按相同身份推断 |
 | KXRESILIENCE001 | IResiliencePipeline.RunAsync 的直接回调内再次调用 RunAsync。两层均能从直接构造或单赋值局部的 Options 证明 MaxAttempts 大于 1（含默认 3）时定位内层方法名。任一层为 1 不报告 |
 | KXRESILIENCE002 | 直接构造 CallSpec(Never, null) 的回调中，局部结果来自一次直接调用或 await。仅当下述路径分析证明结果仍为 Unknown 时，以同一接收者、方法符号和相同参数符号或常量直接再次调用，定位第二个调用。不同接收者、查询核对方法或未知别名不推断重发 |
+
+**KXDATA001 的静态边界。** 仅对上表 IDataWork 三个入口按以下次序判定。该规则使用实参原始操作，先判来源，再查回调体。首个失败结束本次 001 判定，002、003 仍各自独立。
+
+1. 普通调用按目标方法和接口映射匹配，以参数符号取出回调。对参数重命名的实现按接口序号定位。只剥括号并接受编译器隐式创建的 IDelegateCreationOperation。Target 是 IAnonymousFunctionOperation 时，语法须为简单或带括号参数的 lambda，允许 static，Symbol.IsAsync 必须为 false。异步匿名函数定位 async。其余匿名方法、显式强转、new 委托、变量（包括单赋值局部）、转发参数、字段、属性、工厂返回、条件选择、组合委托、用户转换、object 或 dynamic 转回委托均定位完整实参表达式，不含具名参数前缀。不追溯初值。
+2. Target 是 IMethodReferenceOperation 时只接受 Ordinary 或 LocalFunction。以已绑定的具体方法找到当前 Compilation 内唯一的用户源码方法体或表达式体，partial 取实现端。要求非 async、非迭代器、非抽象、非 extern，且无可改派的虚调用。拒绝接口分派、DelegateInvoke、仅元数据可见的外来方法组及无法取得用户实现体的符号。直接方法组不合格定位引用处的方法名。仅检查方法名或元数据中的 IsAsync=false 不能建立同步前提。
+3. 检查当前回调体的直接操作，不进入嵌套函数体。拒绝直接调用已解析的 async 方法、动态调用和以回调参数为实参直接转发到委托 Invoke（含 `w => saved(w)`）。检查 Transaction 绑定后的结果类型和每个直接返回表达式，包括引用转换或装箱前的操作。Task、ValueTask（含泛型）、`IAsyncEnumerable<T>` 及实现这些异步流接口的类型、dynamic 均拒绝。匿名函数定位按源序第一个命中的调用或返回表达式，只有结果类型命中时定位整个 lambda。方法组始终定位调用处的方法名。同步 `next()` 没有转交回调参数，不因是委托调用而拒绝。
+4. 实参 dynamic 可能将调用整体变为 IDynamicInvocationOperation。对动态成员调用的目标表达式使用 SemanticModel.GetMemberGroup，组非空且所有候选均按上述签名归属同一 IDataWork 入口名时，直接定位调用成员名并拒绝，包括条件访问。不通过字符串或位置猜测重载。接收者本身是 dynamic、成员组为空或混入无关重载时不归因。显式转回委托后静态绑定的调用仍按第 1 步拒绝。
+5. 仅保证实际启用该版本分析器且命中签名的 C# 用户调用点。分析器未安装或未执行、协议不符、生成代码、预编译的调用方、反射、先把入口自身存成委托再间接调用等不在此保证内。NotConfigurable 阻止通过 pragma、NoWarn 或规则级别设置压低该 Error，不能强制构建执行插件。以 N08、N10 真实违规命中作证。回调内部辅助函数的传递行为、外部副作用、任意别名、定制 awaitable 和运行时对象真实类型不作全程序证明。调用方仍须遵守同步契约。
 
 KXRESILIENCE002 在当前回调的控制流图上跟踪“该局部的该次定义且 Observation 为 Unknown”。初始无事实。对与绑定枚举成员 Unknown 的直接 ==、!= 比较，分别只在相等的真边、不等的假边建立事实，另一边清除。合流取全部可达前驱的交集，return/throw 不流入后继，循环迭代至稳定后再报告。仅接受同一初次调用支配的唯一定义，结果、接收者或实参被覆盖、按引用逸出或无法证明身份即放弃。按绑定后的参数位置比对，常量比较类型和值。只在第二次调用入口仍有事实时报告，不能只看源码先后。
 
@@ -80,6 +106,9 @@ KXRESILIENCE002 在当前回调的控制流图上跟踪“该局部的该次定�
 
 | ID | 英文标题 | 参数 0 | 参数 1 |
 | --- | --- | --- | --- |
+| KXDATA001 | Unverified data callback | 直接方法组用绑定方法名，异步匿名函数用 `async`，其余用入口名 `CommitAsync` 或 `Transaction` | `Pass a synchronous lambda or a verifiable source method group directly.` |
+| KXDATA002 | Escaped write set | 首次逃逸的写者参数名 | `Keep the write set within the stage.` |
+| KXDATA003 | Nested data operation | 内层成员名 | `Move the operation outside the stage.` |
 | KXRELIABILITY001 | Async transaction stage | 方法组的绑定方法名，匿名函数固定 `async` | `Use a synchronous stage.` |
 | KXRELIABILITY002 | Escaped transaction writer | 首次逃逸的 writer 参数名 | `Keep the writer within the stage.` |
 | KXRELIABILITY003 | Nested store commit | 内层绑定提交方法名 | `Commit after the current operation completes.` |

@@ -52,3 +52,9 @@ harness	Harness	portable	Core,AI,Streaming
 harness	Harness.Execution	bridge	Harness,Execution,Reliability,Core,Streaming,Messaging
 testing	Testing	testing	Core
 serialization	Serialization	portable	-
+boot	Boot	portable	Core
+boot	Boot.Tool	tool	-
+data	Data	portable	Core,Sqlite
+data	Data.Cloudflare	bridge	Core,Data,Sqlite,Sqlite.Cloudflare,Cloudflare.Abstractions
+data	Data.Reliable	bridge	Core,Data,Sqlite,Reliability,Reliability.Sqlite
+repositories	Repositories	portable	Core,Data,Sqlite

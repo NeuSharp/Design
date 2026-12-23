@@ -137,7 +137,41 @@ internal sealed class PortCheck(IValidator<PortSettings> validator) : IConfigChe
 
 先查层数与资源限制，再依 Defaults、Profile、Environment 层序检查键语法、重复及索引连续性。每层先完成自己的连续性验证，即使会被高层替换。数字索引仅可出现于末段，按数值排序，禁止把 10 排在 2 前面。连续性错误为 index，越过 255 也归 index，前导零为 key。合并后先拒绝未知键、标量与列表混用，再按根构造参数声明顺序深度优先转换。参数仅允许一个 SettingKey 或一个 SecretName，路径段不可带点，SecretRef 不消费 JSON 成员，禁止通过同名设置覆盖。缺失列表与仅有空串元素分别构造 [] 与 [""]。配置文件初版没有删除低层整张列表的特殊字符串。需要清空时发布不包含该列表的新基线。布尔及数值不隐式接受空白，整数文本允许 -0 并转换为零，枚举仅接受声明名称。
 
+## CFG10 从一个配置类型启动应用
+
+以下是可选的 [Boot](boot.md) 与[静态装配](generators.md) 增量契约。业务项目引用 Core、Boot、Configuration，以分析器引用 Generators。标准 Starter 提供 IClock。仅注入时可删去 KxExport。业务构造器收 `ConfigSnapshot<Shop>` 即可。
+
+```csharp
+namespace Kx.Generated;
+
+[ConfigRoot("shop")]
+public sealed record Shop([SettingKey("limit")] int Limit = 2);
+
+[Kx.Boot.KxApplication, KxComposition("default")]
+[Kx.Boot.UseStarter(typeof(Kx.Boot.StandardStarter))]
+[UseSettings(typeof(Shop))]
+[KxExport("Settings", typeof(ConfigSnapshot<Shop>))]
+internal static partial class App {
+    [KxProvide("inputs", KxLife.Singleton, Key = "shop")]
+    internal static ConfigProfiles Inputs() => new(7, [new("shop.limit", "2")],
+        [new("prod", [new("shop.limit", "3")])], []);
+}
+```
+
+```csharp
+await using var host = await App.StartAsync(start);
+await using var scope = host.OpenScope(request);
+int limit = App.Settings(scope).Value.Limit;
+```
+
+- Configuration 提供根类上可重复的 `public sealed UseSettingsAttribute(Type root)`，只读 Root。另有 `public sealed record ConfigProfile(string Name, IReadOnlyList<Setting> Values)` 与 `public sealed class ConfigProfiles`，公开构造器 `ConfigProfiles(long revision, IReadOnlyList<Setting> defaults, IReadOnlyList<ConfigProfile> profiles, IReadOnlyList<Setting> environment)` 和 `IConfigSource Select(string profile)`。复制、校验所有清单，名称采用 KxComposition 的语法和比较方式，重复、非法名抛 ArgumentException。Select 只取精确的一组，未列出的 default 代表空覆盖，其他未列名为 configuration.input。以 Defaults、选中组、Environment 构造 FixedConfigSource。显式 prod 不叠加 default 组。只在选中组检查键和转换，所有可部署组分别做预发布试绑。
+- 根只选同编译中的 ConfigRoot。按前缀 Name 作为 Key，用户显式的单例 IConfigSource 优先，其次是同键单例 ConfigProfiles.Select(编译根 profile)。两者皆无时，仅 default 可合成 Revision=1 的空三层输入，必需参数照常报 missing。非 default 缺输入报 KXDI001，同级歧义报 KXDI002。不同配置类型各用自己的输入，禁止过滤共享文件来吞掉 unknown。环境层是部署提供的白名单键值，如 `KX__SHOP__LIMIT=5`。不得在请求中改变 profile、猜测本机环境或把值写进生成物。换环境在独立构建中更改 KxComposition 的 profile 并重新发布，每程序集仍只有一个 App，跨部署版本仍须前进。
+- 启用后由组合根根据原始符号直连 Binder、IClock 和 ConfigStore，要求其 Configuration 生成单元有效。若根同时标有 ValidateObject，再要求 Validation 单元，按 F03 生成同步检查；显式无键 `IConfigCheck<Shop>` 作为后置附加检查，先失败就停止。拒绝重复前缀、跨程序集类型、占用自动快照槽及缺少 ConfigRoot，定位 UseSettings 报 KXBOOT006。生成单例 `IConfigStore<Shop>` 和无键 Scoped `ConfigSnapshot<Shop>`，按精确类型注入。首次解析由同一个 scope 的 Context 调 Capture 一次，入口在按配置分支前先解析，后续请求内共享引用。若需要手工 Binder，撤下对应 UseSettings，按上文注册整条链。
+- 生成的单例 IKxLifecycle 在匿名启动期 await RefreshAsync，通过后才开放业务；同步 DI 工厂不等待 I/O。启动失败清理候选 host，刷新失败保留已发布引用。控制面可显式导出 Store，使用新的匿名上下文刷新，不能从业务入口接受刷新指令。Worker 的借用绑定只走上文 WorkerSources.Create，在每次入口匿名预备并捕获，将快照放入 Boot 的 RequestResources，授权后通过 `host.OpenScope(verified, App.RequestSlot, resources)` 注入，禁止把该 source 交给单例预热。配置包只依赖 Core，Boot 接线代码编进消费者。
+
 ## 上游与测试映射 · 2026-12-23
 
 - [Spring Boot v4.2.1 Binder.findProperty](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/main/java/org/springframework/boot/context/properties/bind/Binder.java) 按既有优先顺序首次命中。[BinderTests](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/test/java/org/springframework/boot/context/properties/bind/BinderTests.java) 的 `bindToValueWhenMultipleCandidatesShouldReturnFirst` 对应 CFG01。Kx 低到高合并，测试最终值一致。[ValidationBindHandlerTests](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/test/java/org/springframework/boot/context/properties/bind/validation/ValidationBindHandlerTests.java) 的 `bindShouldValidateNestedProperties` 对应 CFG04。主线 [4f153f0](https://github.com/spring-projects/spring-boot/commit/4f153f065644f55e201867b43911c63b482cc8ea) 所查文件相同。刻意排除宽松别名和错误中的原值。
 - [.NET 11.0.1 增量生成器](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/Microsoft.Extensions.Configuration.Binder/gen/ConfigurationBindingGenerator.cs) 分离模型与诊断。[增量测试](https://github.com/dotnet/runtime/blob/ee358105ac01d75539f3b08a5afd8230664af4ff/src/libraries/Microsoft.Extensions.Configuration.Binder/tests/SourceGenerationTests/GeneratorTests.Incremental.cs) 的 `RunWithNoDiags_Then_ChangeInputOrder` 对应 CFG02。主线 [9ab2f02 新增嵌套集合回归](https://github.com/dotnet/runtime/blob/9ab2f025191d4acbd4be4b390ee2054933a535a0/src/libraries/Microsoft.Extensions.Configuration.Binder/tests/SourceGenerationTests/GeneratorTests.cs) 的 `NestedSoleReadOnlyCollectionConstructorParameterIsBindable` 对应 CFG03，必须执行生成代码断言值。Kx 不依赖 .NET 调用点拦截器。以上都是待实现的规格。
+
+- [Spring Boot 环境选择](https://docs.spring.io/spring-boot/reference/features/profiles.html) 的业务入口参照 [Profiles.getAccepted](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/main/java/org/springframework/boot/context/config/Profiles.java#L191-L193) 与 [ProfilesTests.iteratorIteratesAllDefaultProfilesWhenNoActive](https://github.com/spring-projects/spring-boot/blob/7d86639408f0a37eeb3fddb484b2dc393626a5c9/core/spring-boot/src/test/java/org/springframework/boot/context/config/ProfilesTests.java#L258-L265)。ConfigProfiles.Select 按根选择一组覆盖，默认与显式组不叠加。CFG10 验收时，default、prod、环境覆盖分别得 2、3、5，未知组不启动。

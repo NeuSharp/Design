@@ -11,7 +11,7 @@
 3. 在语义回调内将符号压缩为值模型。记录程序集简单名、类型完整 metadata name、嵌套与泛型实参、可空性、成员顺序、参数修饰符、常量、有效选项和实际引用签名。类型别名在此归一。构造时按有序内容逐项比较数组，不以 ImmutableArray 默认相等代替。离开语义阶段后不保留 ISymbol、Compilation、SemanticModel、SyntaxNode。位置和诊断走单独支路，诊断定位使用当前树，不在发射结果中存路径或行号。所有扫描、递归图和输出循环响应 Roslyn 提供的取消令牌。
 4. 每个声明或显式聚合根单独构图。模块内需要全局唯一时才 Collect 最小键集，排序后检查重复，重新拆回单个声明和冲突布尔值，再以值比较截断无关变化。禁止把整个 Compilation 与每个生成结果 Combine。命名追踪点 `Kx.<Module>.Read`、`.Bind`、`.Emit`。不要求语义分析在任何编辑后都跳过，要求独立未变化结果不重发。
 5. 输出 `Kx.<Module>.<Role>.<id>.g.cs`。Module 取目录名，Role 为领域定义的 PascalCase 角色。id 取下列四个字段按 LF 拼接后的 UTF-8 字节的 SHA-256 小写十六进制前 24 位：程序集简单名、模块、角色、所有者的完整 metadata name。顶层类用 namespace.Type，嵌套以 + 分隔，泛型保留 metadata arity。一个所有者每个角色只发一个文件，方法按完整签名归并。程序集级唯一汇总的所有者固定 `@assembly`。DI 标记在 PostInit 尚无程序集名，四段固定为 @postinit、Core、Markers、@assembly。Roslyn 帮助方法自行添加的 EmbeddedAttribute 基础定义沿用其内置 hint 名。重复 hint name 拒绝，绝不覆盖。源码使用全限定 global::、转义标识符和字符串、InvariantCulture、UTF-8 无 BOM、LF、末尾一个换行、auto-generated 标记和 nullable enable。禁绝对路径、时间、随机或未排序字典迭代。
-6. 只有源码进入 AddSource。OpenAPI、TS、图报告和配套示例的磁盘写入由独立消费工具读取同一显式契约输入完成，编译器插件不能偷偷向项目目录写文件。未知输入 schema、缺失的必需运行时成员、输出名冲突、非法或重复 AdditionalFiles 逻辑 ID 分别报 KXGEN001/002/003/004。按声明阻止发射，互不相关的根仍可生成。用户错误不得以 CS8785 或空成功替代，编译被取消时不产生用户诊断。
+6. 只有源码进入 AddSource。OpenAPI、TS、配套示例的磁盘写入由独立消费工具读取同一显式契约输入完成。Boot 报告由工具解析本次 SDK 导出的生成源码注释，编译器插件不能偷偷向项目目录写文件。未知输入 schema、缺失的必需运行时成员、输出名冲突、非法或重复 AdditionalFiles 逻辑 ID 分别报 KXGEN001/002/003/004。按声明阻止发射，互不相关的根仍可生成。用户错误不得以 CS8785 或空成功替代，编译被取消时不产生用户诊断。
 
 ### 从常量标记到跨特性的唯一输出
 
@@ -30,18 +30,20 @@
 | Module | 声明选择器 | Role 和所有者 |
 | --- | --- | --- |
 | Core | Kx.Generated.KxComposition | Composition，根类。只处理该根的 KxBind、KxProvide、KxDecorate、KxExport、KxFrom |
-| Aop | KxProxy | Proxy，接口 |
+| Aop | KxProxy | Proxy，接口。KxUse 和 UseService 选中的策略只生成到该代理。读取 Kx.Cache.Cacheable、Kx.Cache.CacheEvict、Kx.Resilience.Resilient 及验证标记，不另立根 |
+| Boot | KxApplication，根内 UseStarter、UseService 和 Kx.Configuration.UseSettings，按显式引用读取 KxStarter、StarterDefault | Application，Kx.Generated.App，须同标 KxComposition |
+| Repositories | Repository，方法上的 RepositoryQuery 仅随接口读取 | Implementation，仓库接口。完整选择器 Kx.Repositories.RepositoryAttribute、Kx.Repositories.RepositoryQueryAttribute |
 | Configuration | ConfigRoot | Binder，配置类型 |
 | Validation | ValidateObject、ValidateCall | Validator，DTO。CallValidator，方法所属接口 |
 | Security | AccessSurface | AccessRules，声明入口的类型 |
 | Cache | CacheId | CacheId，键类型 |
 | Serialization | KxJson | JsonCodec，partial DTO。详见 [Serialization](serialization.md) |
-| Http | HttpEndpoint | Routes，@assembly |
-| SignalR | HubEndpoint | HubMethods，@assembly |
+| Http | HttpEndpoint、HttpController | Routes，@assembly |
+| SignalR | HubEndpoint、HubController | HubMethods，@assembly |
 | Rpc | 程序集上的 RpcGenerate | Contract、Codec 及选中的 HttpClient、HttpServer、SignalRClient、SignalRServer，所有者均取契约接口 |
-| Messaging | MessageBinding、MessageOutput | MessageDispatch，@assembly |
-| Integration | RouteGraph | RoutePlan，声明图的类型，RouteStage 只在所属根内查找 |
-| Execution | JobStep、CompensationStep | JobTable，@assembly |
+| Messaging | MessageBinding、MessageOutput、MessageContract、MessageListener、EventListener、Kx.Reliability.InboxListener、Kx.Reliability.AfterCommit、Kx.Reliability.AfterCommitTo、Kx.Reliability.Sqlite.SqliteInboxListener | MessageDispatch，@assembly |
+| Integration | RouteGraph、IntegrationFlow | RoutePlan，声明图的类型，RouteStage 只在所属根内查找。IntegrationFlow 唯一例外是读取直接标记类 Build 的表达式体 IOperation 静态调用链，禁止执行或追入其他方法 |
+| Execution | JobStep、CompensationStep、Job、Scheduled、Step、Chunk | JobTable，@assembly |
 | AI | KxTool | ToolInvoker，静态声明类。ToolCatalog，@assembly |
 | Harness | KxAgent | AgentTable，@assembly |
 
@@ -56,7 +58,7 @@
 
 以下是与 Analyzers 独立比对的生成器保留 ID。每项由 KX、所列前缀和从 001 到上限的连续三位十进制后缀拼成。驱动维护这份清单，领域新增先更新清单和金标，再登记实现。部分集成时仍保留完整号段，实际发出的描述符只对已登记项查全。
 
-`GEN 004, DI 006, AOP 007, CONFIGURATION 003, VALIDATION 005, SECURITY 004, CACHE 002, SERIALIZATION 005, HTTP 003, SIGNALR 002, RPC 006, MESSAGING 002, INTEGRATION 003, EXECUTION 003, AI 003, HARNESS 002`。另保留独立 SQLite 前缀 SG 001–009，不并入上述驱动。
+`GEN 004, DI 006, BOOT 006, REPOSITORIES 008, AOP 007, CONFIGURATION 003, VALIDATION 005, SECURITY 004, CACHE 002, SERIALIZATION 005, HTTP 003, SIGNALR 002, RPC 006, MESSAGING 002, INTEGRATION 003, EXECUTION 003, AI 003, HARNESS 002`。另保留独立 SQLite 前缀 SG 001–009，不并入上述驱动。
 
 ### 运行库版本
 
@@ -68,7 +70,20 @@
 4. 每个特性先预留输出的 hint 与具体 C# 名称，再写文件。与用户类型、用户已有成员或另一特性输出冲突时报告 KXGEN003 并抑制双方冲突输出。声明另有专属冲突诊断时只发专属码，例如 Aop 代理占名为 KXAOP006。对一个 partial DTO 的 JsonCodec 允许新增成员，禁止覆盖同名用户成员。传入无效声明不生成半成品绑定表，不吞异常，不留任意一个先到达的项。
 5. 只在每个读取器边界捕获可预期的数据错误并转对应声明诊断。取消原样向 Roslyn 传播。内部异常直接使生成失败，保留编译器异常诊断供开发者复现。诊断不得携带输入数据值。用户构造器、策略、校验器、handler 和 codec 仅在运行时调用，内部异常按各模块的错误协议处理。
 
-以上 15 个特性中 Core/Composition 由生成器独立交付，Core 无需安装生成器。其余 14 个特性的集成按各领域模块分别验收。SQLite、Reliability、Resilience 不在表内，分别属于独立生成器和静态误用规则。
+以上 17 个特性中 Core/Composition 由生成器独立交付，Core 无需安装生成器。其余 16 个特性的集成按各领域模块分别验收。SQLite 的 schema 仍由专用插件生成。Reliability 的消息标记归 Messaging，Resilience 的策略标记由 Aop 随接口读取。两者的调用误用仍归 Analyzers。
+
+## 应用作者的构建路径
+
+G14 首先用独立消费者的 Core 签名夹具，直接引用 `<PackageReference Include="Kx.Generators" PrivateAssets="all" />`，版本由中央文件固定。将下文 App 放在用户源文件，执行 `dotnet build -p:EmitCompilerGeneratedFiles=true`，查看 obj 的 Composition 及诊断。应用调用者只需 `App.Read(scope)`。加入 [Boot](boot.md) 时把应用根放到 Kx.Generated，增加 KxApplication 和 Starter，原 KxExport 不改。普通根的槽、方法和构造顺序不变。引用 [Repositories](repositories.md) 时先建 Schema 项目，在仓库声明程序集的 KxProvide 方法体中调用 IOrdersImpl，签名只用用户声明及已编译类型。
+
+驱动提供一次性的内部管线连接，供新特性与 Core 交换值，不向消费者提供新插件 SPI。
+
+1. 在 KxOutputs 增加 `void AddCompositionInputs(IncrementalValuesProvider<CompositionInput> inputs)` 和 `void OnCompositions(Action<IncrementalValuesProvider<CompositionPlan>> bind)`。Seal 先按根合并输入，一次构建 CompositionPlan，再接上已有 AddUnits、Add、OnBound 的注册，最后封存键集合。只有在 Initialize 期间、Seal 之前可调用两项新接口。OnCompositions 的委托在 Seal 内部合并计划后、封存键集合前执行一次，允许此时登记 AddUnits、Add 和 OnBound。不能在生成回调追加输入。未启用 Boot 时 Core 独立完成合并。
+2. CompositionInput 含程序集、根元数据名、profile、显式绑定、默认候选、装饰器、导出、内部请求、所需单元键和局部合法位。每个绑定保留来源、服务和键、寿命、构造参数与已规范化的构造方式。组合根扫描只认源中 KxComposition。Boot 按同一根读取导入，复用原始声明计算策略形状，Kx.Configuration.UseSettings 与代理上的验证、缓存、弹性信息也只读显式标记。共享投影函数，不建立首轮生成类型的 ISymbol。合成目标和策略由已知构造形状表示。
+3. CompositionPlan 在原有 DI 检查后输出选中项、退让记录、边、稳定槽编号、可达声明、错误归属及额外 Requires。Core/Composition 独占槽和导出，Boot/Application 独占启动方法和注释。两个 UnitKey 同 owner、模块不同。Boot 依赖 Core，原始 Boot 输入无效时合并计划本地失败，双方无输出。Core 直接生成代理构造、验证器调用或配置读取时 Requires 增加对应 Aop、Validation、Configuration 等提供者。按 [VAL09](validation.md) 将需要请求 scope 的操作及 DTO 键投影给各传输单元，以定出 Create 或服务器构造器重载。仅投影签名不产生反向 Requires。只有绑定调用方建立依赖，用户方法体内 new IOrdersImpl 不建立虚假 Requires。声明错误只由原模块报告，最终用户方法体另由 C# 编译器检查。生成器不通过文件相互驱动。
+4. 引用库中同名 Starter 仅凭直接 typeof 的已绑定符号读取。构造无效项时不得切换候选求可编译。已发布引用缺公开工厂时用 KXGEN002 处理生成调用，用户自己引用 internal 类型仍由 C# 诊断。单元失效不得保留上次报告。
+
+2026-12-23 在 SDK 11.0.101 的 Roslyn 5.12.0.0 上，两个自建增量生成器分别发 Early（PostInit）、Later（普通输出）及记录语义读取结果。交换注册顺序，两次读取均为 Early=true、Later=false，用户方法体 new Later() 最终编译错误数均为 0。此探针只验证驱动可见性。[BeanRegistrationsAotProcessor.processAheadOfTime](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-beans/src/main/java/org/springframework/beans/factory/aot/BeanRegistrationsAotProcessor.java#L30) 与 [注册与别名测试](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-beans/src/test/java/org/springframework/beans/factory/aot/BeanRegistrationsAotProcessorTests.java#L34-L58) 说明注册和别名可共享一次构图。G14 用同一导出对应同一槽验证。
 
 ## 同一 DTO 在多个模块使用
 
@@ -143,10 +158,10 @@ DI 只消费 Build 的**签名**，不能借助方法体解析尚未生成的代
 ## 解析、诊断、代码体积
 
 1. 按声明根剔除 Profile 不匹配项，剩下的 id 唯一。注册所有 service、实现、工厂和装饰器须为已闭合可访问引用类型。实现具体、可赋值、恰有一个可访问实例构造器。工厂无泛型、无 Task/ValueTask、无 ref/out/params 或服务定位器参数。接口工厂通过显式参数构建代理，方法体不参与图推断。允许用户明确列出 `IRepo<Order>` 与 `IRepo<Item>` 两个不同闭合节点，不自动关闭未绑定泛型。
-2. 按精确类型和 Key 解析。null Key 只取无键注册。标量必须唯一；可空引用且声明默认值为 null 的参数在缺失时传 null，存在时正常建边，多候选仍失败。`IReadOnlyList<T>` 取同 Key 的全部注册，按 id 的 Ordinal 升序，零项用空数组。列表是保留的依赖参数形状，不能直接注册、装饰或导出。即使指定 Key 或成员数为零，直接导出列表也在声明格式阶段定位 KxExport 报 KXDI006。需要集合出口时注册并导出显式的 ReaderGroup，由其构造参数接收列表，不合成集合槽。KxContext 为唯一内建依赖，依赖当前 resolver.Context，不可注册、装饰或从根导出。
+2. 按精确类型和 Key 解析。null Key 只取无键注册。标量必须唯一；可空引用且声明默认值为 null 的参数在缺失时传 null，存在时正常建边，多候选仍失败。`IReadOnlyList<T>` 取同 Key 的全部注册，按 id 的 Ordinal 升序，零项用空数组。列表是保留的依赖参数形状，不能直接注册、装饰或导出。即使指定 Key 或成员数为零，直接导出列表也在声明格式阶段定位 KxExport 报 KXDI006。需要集合出口时注册并导出显式的 ReaderGroup，由其构造参数接收列表，不合成集合槽。构造器、装饰器和 KxProvide 的按值 Kx.Core.KxContext 形参是唯一内建依赖。先按符号识别，工厂体直接传 `resolver.Context`，即本次 scope.Context 的同一引用。不得按服务键查找、生成槽或回落到可选默认值。KxFrom 修饰该参数、注册、装饰或导出 KxContext 均报 KXDI006。寿命分析保留指向 Context 的终点，报告中不生成虚构的绑定 id。
 3. 逐个注册应用同 Key 装饰器，order 小的在外，反序建立包装节点。每层继承被包装者生命周期，首参指向上一个内层节点。其他参数正常建边，禁止装饰器通过其他参数或集合再次获得自己。服务先成功创建，包装对象再登记，释放顺序相反。集合、可选实际命中、工厂显式参数和装饰器均加入完整图。
 4. 对全部有效注册做三色 DFS，按 id 和参数顺序稳定遍历，回边输出完整环路。随后按依赖优先拓扑序缓存每节点第一条到 Scoped/Context 的路径。任何 Singleton 能到达这种节点即失败，即使绕经瞬态或列表。工厂黑箱内部错误由 [Core](core.md) 保底。检查复杂度 O(V+E) 加稳定排序和错误路径输出，禁止枚举所有路径。
-5. 只从导出方法反向可达的节点发射 internal static readonly KxSlot<T>，每个注册与包装层唯一，用 static 工厂和 `resolver.Get(...)` 直连，无运行时 Type 查找、反射构造或全局容器。依赖优先初始化，工厂函数内才访问其他槽。未用根不应根化未用实现。槽放在生成的嵌套 private static class `__KxSlots`，与用户 partial 静态字段初始化顺序隔离。嵌套容器为 private，字段为 internal，确保外层根可访问字段且其他类不可直接命名容器。占名报 KXDI006。按依赖优先序编号 S0、S1…，同级以原 id 和装饰层从内向外排序。允许在导出方法内访问嵌套槽，禁止在用户静态初始化器中触发业务解析。手装、生成和组合装配对同一 Core 用例给出相同结果。
+5. 只从导出方法及显式 Boot 内部入口反向可达的节点发射 internal static readonly KxSlot<T>，每个注册与包装层唯一，用 static 工厂和 `resolver.Get(...)` 直连，无运行时 Type 查找、反射构造或全局容器。依赖优先初始化，工厂函数内才访问其他槽。未用根不应根化未用实现。槽放在生成的嵌套 private static class `__KxSlots`，与用户 partial 静态字段初始化顺序隔离。嵌套容器为 private，字段为 internal，确保外层根可访问字段且其他类不可直接命名容器。占名报 KXDI006。按依赖优先序编号 S0、S1…，同级以原 id 和装饰层从内向外排序。允许在导出方法内访问嵌套槽，禁止在用户静态初始化器中触发业务解析。手装、生成和组合装配对同一 Core 用例给出相同结果。
 
 | 错误 | 位置和触发条件 |
 | --- | --- |

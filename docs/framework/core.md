@@ -20,7 +20,7 @@ Kx.Core 仅以 BCL 的 `[assembly: System.Reflection.AssemblyMetadata("Kx.Genera
 | `delegate T KxFactory<T>(KxResolver resolver) where T : class` | 必须同步返回非空服务。异步预热归宿主 |
 | `class KxSlot<T> where T : class` | `KxSlot(string id, KxLifetime lifetime, KxFactory<T> factory)`，`string Id`，`KxLifetime Lifetime`。不可变，factory 不公开 |
 | `readonly ref struct KxResolver` | `KxContext Context`，`T Get<T>(KxSlot<T> slot) where T : class`。仅在同步工厂栈帧有效，默认值访问抛 InvalidOperationException |
-| `class KxRoot : IAsyncDisposable` | `KxRoot()`，`KxScope OpenScope(KxContext context)`，`ValueTask DisposeAsync()`。根不开放直接解析 |
+| `class KxRoot : IAsyncDisposable` | `KxRoot()`，`KxScope OpenScope(KxContext context)`，`KxScope OpenScope<T>(KxContext context, KxSlot<T> input, T value) where T : class`，`ValueTask DrainAsync()`，`ValueTask DisposeAsync()`。根不开放直接解析 |
 | `class KxScope : IAsyncDisposable` | `KxContext Context`，`T Get<T>(KxSlot<T> slot) where T : class`，`ValueTask DisposeAsync()` |
 
 公共非空引用参数传空抛 ArgumentNullException。非法 ID、未定义枚举抛 ArgumentException。KxSlot.Id 适用下文非空主体标识规则，拒绝未配对的 UTF-16 代理项，原样保存，不要求同根唯一。KxError 作为值对象不验证外部协议格式，序列化边界拒绝未登记的码。Core 自有 `core.*` 错误都抛带同码静态消息、Retryable=false 的 KxException。工厂用户异常照原样传播。释放后访问 scope 或 lease 的 Context、解析或开子作用域抛 ObjectDisposedException。
@@ -60,7 +60,7 @@ if (errors.Count > 1) throw new AggregateException(errors);
 - 每个 root 只有一个私有对象门闩。开关作用域、完整同步构造链、缓存发布与释放快照在该门闩内串行。只允许 resolver 嵌套解析，门闩可重入，根上构造深度非零时外部 OpenScope、Get 和 DisposeAsync 拒绝 `core.reentrant`。禁止等待其他线程、执行 I/O 或同步等待 Task。释放动作在门闩外串行 await。WASM 单事件循环仍检查重入和状态，不能把锁当作跨 await 的保护。
 - 每个调用 OpenScope 一次，不支持隐式子作用域。Singleton 的缓存和释放栈归 root，Scoped 归 scope。Transient 每次构造，归当前构造方所有者。进入 Singleton 后连同其瞬态依赖改用 root 所有者，此时解析 Scoped 或读取 Context 抛 `core.captive_scope`，即便另一个请求已缓存该 Scoped 也不得返回。Singleton 不得持有当前身份或宿主请求句柄。可复用验证器、策略和 Handler 均须明确并发语义。
 - 单次解析先查所有者约束，再查缓存；未命中时把槽压入当前构造路径。路径内重复槽抛 `core.cycle`，含工厂和瞬态边。成功后先按引用登记 IDisposable 或 IAsyncDisposable，再发布完成的实例。空结果报 `core.null_service`。无论结果如何 finally 弹栈，失败不缓存；已成功的依赖仍存活至所有者释放。接收外部实例时只能由宿主包一层不拥有该实例的门面，禁止从不同所有者共享同一可释放实例。活跃图内用 root 的引用身份表检查重复登记，同一所有者保留第一次位置，跨所有者拒绝 `core.owner_conflict`。释放结束清除表项。构造函数抛错前自己获得的未返回资源由构造函数清理。
-- Open → Closing → Closed。root 在有未关闭 scope 时关闭失败 `core.scopes_active`，保持 Open。进入 Closing 后拒绝新解析，同时第二次 DisposeAsync 抛 `core.closing`。只按成功登记的逆序释放，双接口只调异步版本，异步失败仍处理后续项。单错保留原异常，多错按发生顺序 AggregateException。finally 清缓存、注销所有权、关闭并将活动数减一次。Closed 再次释放为空操作。宿主保留首个调用结果，独立 DI 容器示例中操作和释放同时失败时以操作异常在前聚合。流或宿主协议有明确主错优先规则时，边界保持原主错，清理错误交受控诊断。
+- Open → Closing → Closed。root 在有未关闭 scope 时关闭失败 `core.scopes_active`，保持此前的 Open 或 Draining。进入 Closing 后拒绝新解析，同时第二次 DisposeAsync 抛 `core.closing`。只按成功登记的逆序释放，双接口只调异步版本，异步失败仍处理后续项。单错保留原异常，多错按发生顺序 AggregateException。finally 清缓存、注销所有权、关闭并将活动数减一次。Closed 再次释放为空操作。宿主保留首个调用结果，独立 DI 容器示例中操作和释放同时失败时以操作异常在前聚合。流或宿主协议有明确主错优先规则时，边界保持原主错，清理错误交受控诊断。
 - 费用按根缓存槽、当前活跃 scope、活跃释放记录和当前构造深度计。只对可释放项维护所有权表，普通 transient 不进入长期集合。图记录和字符串服务索引不随请求复制，不创建进程级容器。无生成器时仍执行上述运行时防线。
 
 | 宿主 | root 生存期 | scope 生存期和失败边界 |
@@ -91,6 +91,27 @@ if (errors.Count > 1) throw new AggregateException(errors);
 关闭与解析以取得根门闩为先后界。关闭先进入 Closing，随后 Get 即使缓存命中也抛 ObjectDisposedException。Get 先进入，完成登记才允许关闭取快照。返回实例不附加引用计数，**入口必须先汇合使用该实例的工作，再关闭 scope**。关闭中的异步释放器可以启动另一个独立请求，但不能重新打开原 scope。直至最后一项释放结束该 scope 仍计为活跃，同一可释放对象在此窗口被另一所有者登记仍报 core.owner_conflict。不得对冲突对象进行第二次释放。
 
 传输和任务的字段长度、ASCII 限制归各自协议。Core 的标识符比较完全按 UTF-16 码元，WithIdentity 对不成对的代理项抛 ArgumentException，入口在使用 UTF-8 作为存储键之前同样拒绝这种输入，不能用替换字符使两名主体映射到同一键。Core 不据 TraceId 建立请求唯一性或共享 scope。配置快照和观测端通过普通槽显式注入，裸上下文路径不初始化它们。
+
+## 手写业务入口的请求资源和停机
+
+C13 仅消费 Core。无宿主资源时继续用单参 OpenScope。下例的 RequestResources 是宿主在本次事件内持有的只读门面。业务对象只取依赖，不持有 scope，也不替宿主关闭连接。两个静态槽在应用装配时各建一次。
+
+```csharp
+static readonly KxSlot<RequestResources> Request = new("request", KxLifetime.Scoped,
+    static _ => throw new KxException(new KxError("core.input_missing", "Request resources required.")));
+static readonly KxSlot<Orders> Handler = new("orders", KxLifetime.Scoped,
+    static r => new Orders(r.Get(Request), r.Context));
+
+static async Task<string> ReadAsync(KxRoot root, KxContext verified, RequestResources resources)
+{
+    await using var scope = root.OpenScope(verified, Request, resources);
+    return await scope.Get(Handler).FindAsync(42);
+}
+```
+
+- 三参 OpenScope 只对本次新 scope 的一个 Scoped 槽设置初值。多个资源放入同一只读门面。不在 Root 或 Context 存放该值。传空按通用规则拒绝。其他寿命、值实际实现 IDisposable 或 IAsyncDisposable 时抛 core.invalid_input。门闩内先验证，再建立新缓存并按引用 TryAdd，重复键报 core.invalid_input，成功后才增加活动数。没有事后追加、替换和多次注入 API。不同 scope 可用同一静态槽；相同 Id 的新槽不能命中。单参路径调用原工厂，core.input_missing 由上述缺省工厂给出。所有者检查仍在缓存命中前。门面不登记释放，scope 结束清空引用。
+- DrainAsync 是可选的单向停止接单操作。门闩内 Open → Draining，拒绝两种新 OpenScope，抛 ObjectDisposedException。原有 scope 继续 Get。首次调用在活动数为零时立即完成，否则保存一次完成信号。重复调用等待同一信号，禁止同步阻塞。最后一个关闭者在 finally 减数，锁外完成信号，释放错误仍交给原关闭者。关闭中或已关闭的根无需再排空，返回已完成值。构造中调用报 core.reentrant。DrainAsync 不释放根，调用者不得在自己尚持有的 scope 内等待排空。直接 DisposeAsync 的既有规则保持。禁止在业务 A、B 共享的根上按请求调用 DrainAsync。
+- 示例展示正常路径。SDK 11.0.101 独立实验用两个 Task.Yield 后抛异常的释放器包围失败业务，内外依次清理，最终只有外层异常且无 InnerException。需要保留主错的入口采用前文显式汇合。[DefaultSingletonBeanRegistry](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-beans/src/main/java/org/springframework/beans/factory/support/DefaultSingletonBeanRegistry.java#L727) 和 [disposableBean](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-beans/src/test/java/org/springframework/beans/factory/support/DefaultSingletonBeanRegistryTests.java#L57) 约束已登记对象的销毁，Kx 另用 C13 断言借用值永远不被销毁。
 
 ## 上游核对与反向约束 · 2026-12-23
 

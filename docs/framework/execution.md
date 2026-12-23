@@ -2,6 +2,102 @@
 
 Kx.Execution 直接依赖 [Core](core.md)、[Messaging](messaging.md)、[Reliability](reliability.md) 与 [Resilience](resilience.md)。由应用把步骤声明注册成有序定义，宿主事件独立推进。调度器按时间创建实例，Worker 负责一次受限推进，存储是唯一进度依据。`Kx.Execution.Cloudflare` 仅依赖 Core、Execution、Cloudflare.Runtime，`Kx.Execution.Streaming` 仅依赖 Core、Execution、Streaming。业务工作流设计器、规则计算和租户授权策略不进执行内核。
 
+## 业务入口 · 定时任务和分块作业
+
+jobs 模板由宿主提供授权、时钟、分区资源和唤醒入口。只要定时执行一次检查，就声明一个 Scheduled 方法。要按需运行可恢复的多步作业，声明 Job 和按序的 Step。下例把版本化货架清单按页写入同库。每页可重算，输出与检查点一同提交。
+
+```csharp
+using Kx.Core;
+using Kx.Execution;
+using Kx.Reliability;
+
+public sealed class Health(IJobStore store) {
+    [Scheduled("watch", EveryMs = 60000)]
+    public async Task Observe(KxContext context) {
+        _ = await store.GetAsync("load.7", context);
+    }
+}
+
+[Job("load", 1)]
+[Chunk(1, "copy", typeof(Bins), typeof(Pages), Size = 50, OutputArea = "pages")]
+public sealed class Load {
+    [Step(2, "finish")]
+    public Task<StepResult> Finish(StepInput input, KxContext context) =>
+        Task.FromResult(new StepResult(StepAction.Complete,
+            new Checkpoint(1, input.Payload), null, null, null));
+}
+
+public sealed class Bins : IItemReader<byte> {
+    public Task<IReadOnlyList<byte>> ReadAsync(string version, long start,
+        int count, KxContext context) {
+        if (version != "s7") throw new InvalidOperationException();
+        return Task.FromResult<IReadOnlyList<byte>>(
+            Enumerable.Range(checked((int)start), count).Select(i => checked((byte)i)).ToArray());
+    }
+}
+
+public sealed class Pages : IItemWriter<byte> {
+    public ChunkWrite Write(ChunkRange range, IReadOnlyList<byte> items) =>
+        new(new RecordKey("pages", $"{range.JobId}.{range.Start}"), 0, items.ToArray());
+}
+```
+
+在 App 导出 `[KxExport("Jobs",typeof(IJobScheduler))]` 和 `[KxExport("Progress",typeof(IBatchProgress))]` 后，已验证域中的业务调用如下。例用同一 due=0 表示立即可领，重复请求不能换成新的当前时刻。
+
+```csharp
+var request = Batch.Request("load.7", "load", 1, "s7", 101);
+var created = await App.Jobs(scope).StartAsync(request, scope.Context);
+var page = await App.Progress(scope).ReadAsync(created.JobId, 0, scope.Context);
+```
+
+```csharp
+public sealed record ChunkRange(string JobId, int Partition, long Start, long End);
+public sealed record ChunkWrite(RecordKey Key, long ExpectedVersion, byte[] Data);
+public interface IItemReader<T> {
+    Task<IReadOnlyList<T>> ReadAsync(string version, long start, int count, KxContext context);
+}
+public interface IItemProcessor<T,U> { U Process(T item); }
+public interface IItemWriter<T> {
+    ChunkWrite Write(ChunkRange range, IReadOnlyList<T> items);
+}
+public sealed record BatchProgress(string SourceVersion, int Partition, int TotalPartitions,
+    long Start, long End, long Next, long Succeeded, long Failed, string? OutputRef);
+public interface IBatchProgress {
+    Task<BatchProgress?> ReadAsync(string jobId, int partition, KxContext context);
+}
+public static class Batch {
+    public static JobRequest Request(string jobId, string definition, int version,
+        string sourceVersion, long length, int partition = 0, int totalPartitions = 1,
+        long dueUnixMs = 0, int priority = 0);
+}
+```
+
+### 从声明到唯一 JobTable
+
+- `Scheduled(string scheduleId)` 标记可访问实例方法 `Task Run(KxContext context)`。属性 `long EveryMs` 默认 0 表示未设，与 `string? CronUtc` 恰选一项。可设 `Misfire Missed` 默认 Coalesce、`long FromUnixMs` 默认 0、`int Version` 默认 1。生成同名定义和唯一 run 步，Schema=1，正常完成返回空 Complete。调度模板 JobId 用 scheduleId，Priority=0，Payload 为空。无参照时间的固定间隔也锚定 Unix 纪元，便于冷启动后复算，首次安装以宿主明确给定的部署生效时间为下界，取不早于该下界的首个逻辑槽作为模板 Due。重启复用原 Due。首次安装窗口不执行生效时间之前的历史任务。要求多次执行安全，需外调时用显式步骤的 Wait。声明与普通 Job 的定义键共同查重。
+- jobs 部署入口生成 `Kx.Generated.JobTable.InstallAsync(IJobScheduler scheduler,long effectiveUnixMs,KxContext context) : Task`。按租户授权后、ScheduleId 升序对缺失项逐一 PutScheduleAsync(revision:0)。增加 JobRuntime 实现的可选读取口 `IScheduleReader.ReadScheduleAsync(string scheduleId,KxContext context) : Task<(Schedule Value,long Revision,bool Disabled)?>`，安装时要求 scheduler 同时实现该接口，缺失报 execution.incompatible，零写。按 read 授权，读取类别 07 副本。安装前先读，已存在且声明与原模板一致则保留高水位、活跃实例和禁用状态，比较时只对同一部署清单冻结的 effectiveUnixMs 计算 Due。并发创建争用重读。不同模板报 execution.conflict，显式受权 PutScheduleAsync 携原 revision 才更新。部署移除声明不删除持久行，先 Disable。启动只装配，不隐式枚举租户或改写部署配置。模板提供已登记分区的安装事件、单次 Tick 和 Pump 调用，不构造常驻计时器。
+- `Job(string definition,int version)` 标记具体类，`Step(int ordinal,string stepId)` 标公开或 internal 的非泛型实例 `Task<StepResult> Run(StepInput input,KxContext context)`，Schema 默认 1，Compensation 可引用原有反向步骤。`Chunk(int ordinal,string stepId,Type reader,Type writer)` 标在 Job 类上，首版每个分区作业限一个、必须在第一步，Schema 固定 1。Size 默认 50，范围 1..100。可设 `Type? Processor`，默认要求读写 T 相同，指定时须唯一匹配 IItemProcessor<T,U> 到 IItemWriter<U>。SkipInvalid 默认 false。Reader、Processor、Writer 和声明类均按具体类型补 Scoped 槽，显式同键绑定优先。生成 JobTable 的私有适配器、按定义名和数值版本排序的 Find、Ordinal 顺序的 StepBinding、独立 Schedule 模板表。与原 IJobStep 共享唯一序号和补偿检查。无 Boot 仍可手写 StepBinding。
+- jobs 只合成一份 Scoped JobRuntime，多个接口指向同一实例，显式存储、准入与时钟优先；缺强读、时间窗、授权或唤醒能力不启用持久任务。构造器允许末参换为 `Func<KxContext,KxScope> openScope`，Root 重载转发 root.OpenScope。每次恢复重新授权开域。负例 `[Scheduled("watch", EveryMs=1000, CronUtc="* * * * *")]`、Size=101、异步 void、读写泛型不匹配均报 KXEXECUTION003。相同步号或调度 ID 报 001，反向环报 002。禁止从配置动态加载类型。改分片算法、步语义或布局须另发版本，保留旧 JobTable 项。
+
+在有 KxApplication 的应用里，Execution 按 [组合输入](generators.md) 交给 App 的是原始声明、无键默认绑定和内部解析请求。由 Core 在 App 的槽工厂内调用 `Kx.Generated.JobTable.Create(…)`，返回 IJobDefinitions。参数按 Job 声明类、步骤类、定时方法所属类、分块组件及补偿类的具体闭合类型合并去重，按完整元数据名 Ordinal 排序，依次为 `Func<KxScope,T> resolve0` 等。没有显式绑定时为这些类型补 Scoped 槽。每个请求都作为内部入口保留对应槽，传入 `static scope => scope.Get(对应槽)`。JobTable 只在已重新授权的步骤域调用这些委托，禁止直接引用 App 私有槽、捕获 resolver、在建表时解析实例。如此 Health 的 IJobStore 取自步骤域，不与构建定义表形成构造环。Core 直接调用 JobTable 时声明对 Execution/@assembly 的 Requires，JobTable 只引用运行库与用户类型。无 App 时也可以显式传入相同委托。
+
+模板显式绑定同分区 IAtomicStore、IRelay、IJobAccess、IResiliencePipeline、IIdSource 和 `Func<KxContext,KxScope>`。后者由 [Boot 请求门面](boot.md) 的 Scoped 工厂取得，本事件持有者以 host 和本分区资源创建，重新核验后为每次调用打开独立域并注入对应门面。JobRuntime 用此委托重载，由生成工厂显式构造。IJobScheduler、IJobWorker、IJobStore、IScheduleReader、IBatchProgress 均以 Scoped 工厂返回本域的 JobRuntime。部署、扫描与中继分别导出 Jobs、Worker、Relay，后两项声明为 `[KxExport("Worker",typeof(IJobWorker))]` 和 `[KxExport("Relay",typeof(IRelay))]`。以下三行分别属于三个已授权的事件，事件结束前必须等所有借用者退出。
+
+```csharp
+await JobTable.InstallAsync(App.Jobs(install), effectiveUnixMs, install.Context);
+var claimed = await App.Worker(tick).TickAsync(16, tick.Context);
+var pumped = await App.Relay(send).PumpAsync(16, send.Context);
+```
+
+### 一个分区的一次推进
+
+1. Batch.Request 校验非空 sourceVersion、length≥0、分区号 0..p−1。用商和余数计算下文的左右界，禁止乘法溢出。初始 Payload 就是类别 08，next=start、两计数为 0、无输出或跳过项。启动时比对 JobId 与初始约束。首次取 Payload，Repeat 只取已提交的 Prior。空区直接 Advance，保存零进度页，不调用 reader 或 writer。否则取 `min(Size,end-next)`，请求一次不可变版本上的精确范围，返回条数不符报 execution.source_changed，禁止把短页当结束。
+2. 按原序处理。仅 Processor 显式抛出的 `InvalidItemException(string code)` 可在 SkipInvalid 时按下文计数，其他异常不跳。第 11 个坏项使整页失败，保留原已提交偏移。Writer 只构造一项应用 Cell 写入描述，range 是包含跳过项的半开区间，items 仅含有效项。全跳过时不调 Writer。Key 禁用技术区，分区输出以受信定义固定的业务 Area 为限，生成声明可设 `string? OutputArea`，默认 batch.output。ExpectedVersion 服从 Put。复制后验证总预算，输出引用取 Key.Id（≤128 字节，Area 由定义固定），无输出保留旧引用。页大小不因争用或重试而自动改变。
+3. 生成表构造运行库提供的封闭 `ChunkStep<T,U> : IJobStep`，只有这个内置适配器可在当前步骤实例内暂存已经复制的 ChunkWrite，返回普通 StepResult。运行器只向内置分块适配器取一次该副本，释放域后在原有步骤结果的同一 stage 增加一次可选业务 Put 和一次分区 Put。分区页首次 expectedVersion=0，以后强读页版本并核对其数据与 Prior 逐字节相等才可更新，缺失或不符报 execution.corrupt。版本冲突整组撤销，旧 fence 零输出。不得另开 Commit、绕过窗口或调用 JobLease.Require 再次核对正被 Put 的行。还未到 end 返回 Repeat，到达返回 Advance。分区 Cell 与对应步骤 Checkpoint.Data 均为完全相同的类别 08。跨域 Writer 不允许伪装成本地 Put，按原 IJobStep 使用 Wait(Effect)，保存原偏移，收到已验证业务确认后才推进。
+4. IBatchProgress 由同一运行时按 read 验权后精确读取分区 Cell，未提交返回 null，跨租户拒绝。按分区分别汇总各自最新已确认计数，不承诺跨区瞬时快照。示例偏移依次 50、100、101，结束步骤不会抹掉最后一页。暂停、Retry、重新授权和丢回执都走已有状态机。诊断按定义、步骤与状态记录耗时、读数、成功数、跳过数、滞后与抢占冲突，仅在确认后发进度，拒绝正文、输出内容或任意源版本作为标签。
+
+[固定调度处理](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/main/java/org/springframework/scheduling/annotation/ScheduledAnnotationBeanPostProcessor.java#L392) 与 [fixedRateTask](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/test/java/org/springframework/scheduling/annotation/ScheduledAnnotationBeanPostProcessorTests.java#L117) 对应 EX22–EX23。[ChunkOrientedStep](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java#L1133) 与 [回滚时 update 次数断言](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java#L424-L445) 对应 EX24–EX27。四份文件逐一与下文稳定版比对相同。Kx 使用有限范围读取和持久 CAS，禁止 writer 在提交外刷出不可回滚内容。
+
 ## 公开契约
 
 ```csharp
@@ -92,7 +188,7 @@ Schedule 每次变更 CAS 版本，0 只新建。CronUtc 与 EveryMs 必须恰�
 
 每槽 ID 固定 `s.<scheduleId>.<unixMs>`，保留这个前缀，模板 JobId 仅校验、运行时替换。Schedule 记录 nextSlot 和 activeJobId，当前实例未终止时不得重叠，恢复扫描跳过旧版本。到期只存在一个槽时执行；积压≥2 时 Skip 丢弃所有过期槽至首个未来槽，Coalesce 只取最新到期，CatchUp 按最早顺序补，每次扫描每个定义至多一个。创建实例与推进游标同一操作。Disable 只停止未来槽，不取消在途任务。重新启用不得复用已发槽，保留历史高水位。
 
-批处理将不可变源版本、分区编号、下一条偏移、累计成功/失败数和输出引用放入检查点；每分区单独 Job，每次最多 100 条且受字节上限限制，通过 Repeat 续批。父任务为每个子任务构造稳定键并通过 Wait 交给幂等启动处理器，收到创建回执立即推进下一分区；全部创建后定时 Wait 汇合，按分区编号读取已提交进度。分区总数 1..256，分片范围按 `[floor(n*i/p),floor(n*(i+1)/p))` 计算。默认单条失败停止该分区。显式 `SkipInvalid` 的任务将不合法项索引及固定错误码随同检查点提交，最多跳过 10 条，第 11 条失败。跨批写入必须通过幂等 Effect，只有确认后推进偏移。重启不重复已完成分区。
+批处理将不可变源版本、分区编号、下一条偏移、累计成功/失败数和输出引用放入检查点；每分区单独 Job，每次最多 100 条且受字节上限限制，通过 Repeat 续批。父任务为每个子任务构造稳定键并通过 Wait 交给幂等启动处理器，收到创建回执立即推进下一分区；全部创建后定时 Wait 汇合，按分区编号读取已提交进度。分区总数 1..256，分片范围按 `[floor(n*i/p),floor(n*(i+1)/p))` 计算。默认单条失败停止该分区。显式 `SkipInvalid` 的任务将不合法项索引及固定错误码随同检查点提交，最多跳过 10 条，第 11 条失败。跨原子域的批量写入必须通过幂等 Effect，只有确认后推进偏移。重启不重复已完成分区。
 
 ### 适配与成本
 
@@ -139,7 +235,7 @@ Schedule 每次变更 CAS 版本，0 只新建。CronUtc 与 EveryMs 必须恰�
 
 ## 入口、转移与恢复裁决
 
-`JobRuntime(IAtomicStore store,IRelay relay,IJobAccess access,IJobDefinitions definitions,IResiliencePipeline policy,IClock clock,IIdSource ids,KxRoot root)` 同时实现 IJobScheduler、IJobWorker 和 IJobStore。接口 `IJobDefinitions` 只公开 `IReadOnlyList<StepBinding>? Find(string definition,int version)`。生成与手工注册都返回冻结列表，`StepBinding(string StepId,int Schema,Func<KxScope,IJobStep> Resolve,string? CompensationId,int? CompensationSchema,Func<KxScope,IJobStep>? ResolveCompensation)` 为封闭记录，列表位置即普通步顺序，后三项全有或全无。使用授权后的上下文开作用域，等待用户代码及释放完成后才准提交结果。策略固定 MaxAttempts=1、TotalMs=AttemptMs=20000、并发与每租户上限均为 4、无排队，其余取默认。仅在预算足够且有计时能力时开始。读写缺授权先失败，运行恢复缺授权由可信控制面 CAS 暂停，发送端另核对当前授权。命令 CAS 不匹配报 `execution.stale`，不合法转移报 `execution.invalid_state`，禁止零行当成功。
+`JobRuntime(IAtomicStore store,IRelay relay,IJobAccess access,IJobDefinitions definitions,IResiliencePipeline policy,IClock clock,IIdSource ids,KxRoot root)` 同时实现 IJobScheduler、IJobWorker、IJobStore、IScheduleReader 和 IBatchProgress。接口 `IJobDefinitions` 只公开 `IReadOnlyList<StepBinding>? Find(string definition,int version)`。生成与手工注册都返回冻结列表，`StepBinding(string StepId,int Schema,Func<KxScope,IJobStep> Resolve,string? CompensationId,int? CompensationSchema,Func<KxScope,IJobStep>? ResolveCompensation)` 为封闭记录，列表位置即普通步顺序，后三项全有或全无。使用授权后的上下文开作用域，等待用户代码及释放完成后才准提交结果。策略固定 MaxAttempts=1、TotalMs=AttemptMs=20000、并发与每租户上限均为 4、无排队，其余取默认。仅在预算足够且有计时能力时开始。读写缺授权先失败，运行恢复缺授权由可信控制面 CAS 暂停，发送端另核对当前授权。命令 CAS 不匹配报 `execution.stale`，不合法转移报 `execution.invalid_state`，禁止零行当成功。
 
 | 事件 | 前置与写集 |
 | --- | --- |

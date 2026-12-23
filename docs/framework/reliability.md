@@ -2,6 +2,56 @@
 
 直接依赖 [Core](core.md)、[Messaging](messaging.md)。`Kx.Reliability.Sqlite` 直接依赖 Core、Reliability、Kx.Sqlite，使用 [SQLite 原子边界](../sqlite/runtime/transactions.md)。同一原子域只允许一个数据库连接事务、同一 DO 或一次 D1 batch。跨域用持久意图、独立接收和补偿。队列 Ack、HTTP 调用、抢占租约都不能替代存储提交证明。
 
+## 业务入口 · 原子收件和提交后通知
+
+沿用 [Counted、CountCodec](messaging.md) 声明。在需要持久效果的 worker 中，用下面的 Inventory 替换示例的 Stock。生产者和消费者不必共享部署。一个命令在一次提交内创建库存格及两项订阅意图，提交后分别更新两个投影。本例将每个货架限定为只建一次，事件号在租户内永久唯一。
+
+```csharp
+using Kx.Core;
+using Kx.Messaging;
+using Kx.Reliability;
+
+public sealed class Inventory(IAtomicStore store, ICommittedEvents events) {
+    public Task<CommitResult> Open(byte bin, KxContext context) {
+        var id = $"bin.{bin}";
+        return store.CommitAsync(new Operation("bin.open", id, [1, bin]), w => {
+            w.Put(new RecordKey("bins", id), 0, [bin], null);
+            events.Stage(w, id, new Counted(bin));
+        }, [bin], context);
+    }
+
+    [AfterCommit("ledger")]
+    public void Record(Counted value, IAtomicWriter w) =>
+        w.Put(new RecordKey("ledger", $"bin.{value.Bin}"), 0, [value.Bin], null);
+
+    [AfterCommit("catalog")]
+    public void Index(Counted value, IAtomicWriter w) =>
+        w.Put(new RecordKey("catalog", $"bin.{value.Bin}"), 0, [value.Bin], null);
+
+    [InboxListener("stock", "audit")]
+    public void Audit(Delivery<Counted> entry, IAtomicWriter w) =>
+        w.Put(new RecordKey("audit", entry.Message.Id), 0, [entry.Message.Body.Bin], null);
+}
+```
+
+Open 只产生 ledger 和 catalog 的意图。Audit 独立接收外部 stock 队列。若要把提交后事件外发至该队列，在 Counted 上显式追加 `[AfterCommitTo("stock")]` 并提供该端点的原帧绑定和核对者。仅有 MessageContract.Destination 不会外发。普通 PublishAsync 也不会触发 AfterCommit。需要多个实例间可靠恢复时，通过受信宿主事件调用已有 `await relay.PumpAsync(16,context)`，不在请求结束时启动后台任务。
+
+```csharp
+public interface ICommittedEvents {
+    IReadOnlyList<Effect> Prepare<T>(string eventId, T value);
+    void Stage<T>(IAtomicWriter writer, string eventId, T value);
+}
+```
+
+1. `InboxListener(string source,string consumer)` 和叶包 `Kx.Reliability.Sqlite.SqliteInboxListener(string source,string consumer)` 均为方法标记。沿用 MessageListener 的声明可见性和 `string? When`。方法为同步 `void Apply(T value,IAtomicWriter writer)` 或首参换成 `Delivery<T>`，Sqlite 版第二参必须为 ISqliteAtomicWriter。consumer 是全局唯一、跨重命名保持的消费身份。先验权，使用原帧、原逻辑 ID 和 consumer，分别进入 InboxHandler 或 CommitSqliteAsync。条件在同步 stage 内判定，false 提交空业务写集，写下消费决定，重复不再评估。接受与冲突沿用下文结算表，冲突隔离必须先获存储确认。条件和业务计算都可能在竞争时重复运行，禁网络与逃逸写者。
+2. `AfterCommit(string consumer)` 标记 `void Apply(T value,IAtomicWriter writer)`，同样允许 When，条件也在接收事务内判断。与 Inbox 共用 consumer 命名空间，长度限 32，内部目标为 `events.<consumer>`。`AfterCommitTo(string destination)` 是 DTO 上可重复的显式外发，destination 限 48，须与已登记的 Frame 映射一致。T 取 MessageContract 的唯一版本。跨版本双读由保留旧 DTO、旧契约和独立版本绑定完成，旧消费名不可换语义。只在应用声明所在编译收集本地订阅，远程订阅者不能靠运行时扫描补入。
+3. Prepare 要求已验证的生产作用域和租户内唯一 eventId，长度 1..48，按已冻结目标名 Ordinal 排序，每项 Effect.Key 用下文长度前缀连接 `evt`、eventId、目标，示例 `3_evt5_bin.713_events.ledger`。按消息协议编码完整帧，Id 为该键、CorrelationId 为 eventId、CausationId 为 null、时间从该批一次取钟。Effect.Payload 保存原帧副本，禁止重发时重算时间。仅确认持久 Inbox 能力时 ReusableKey 为真。Stage 等价于 Prepare 后逐项 writer.Enqueue。没有订阅报 reliability.unbound，重复目标拒绝，超出任一上限整组撤销。命令使用相同 Operation 和稳定 Request，时间与目标快照属于首次提交写集，非请求身份。不要将每次 Prepare 的新时间拼入操作键。提交后新订阅者不会追领旧事件。
+4. worker 在应用层为本地目标创建 External 适配器，复用已有 OutboxRelay。提交前只建意图。领取时按已验证租户与目标重新授权，在派发点再验证并开独立作用域。核对 Effect.Key 和帧 Id 后用原版 codec 还原 T，以 consumer、Effect.Key、原帧调用独立消费事务的 IAtomicStore.CommitAsync。操作记录和业务写入同一事务。Committed、Duplicate 返回 Accepted/null，已确定无提交的暂时故障才返回可重试 NotSubmitted，PendingParent、Unknown 或证据不全一律 SubmittedUnknown。原帧冲突报不可重试的 reliability.conflict，只在已证本次无提交时返回 NotSubmitted，否则保持未知并报警。发送端需要核对所有尝试时只信授权的持久收件证据，不能由缺行推断未提交。每个目标独立 Done 或待核，无跨目标顺序保证。目标下线先排空，未排空缺绑定则停发并保留原意图。外发用 Frame，只将正文作为原始字节发送，不再包第二层。同三元组的 DTO 发送器和 Frame 共用唯一输出登记，见下文。
+5. Frame 登记与显式类型发送同目标时，生成器统一用 `Output<byte[]>` 和纯复制 codec，生成的强类型发送器先经原 DTO codec 编码正文再调用 IMessageBus 的 byte[] 分支。此绑定下不同时暴露同键的任意泛型输出，显式 MessageOutput<T> 重复登记报 KXMESSAGING001。Integration 的 RouteOutputs 同样去重。同目标既是普通 Queue 又是 Frame 必须拆分目标名。使用 Kx.Data 时，应用桥在 IDataWork 的 stage 内执行 `foreach (var e in events.Prepare(id,value)) set.Publish(e.Key,e.Destination,e.Payload,e.ReusableKey);`，并把同一 IWriteSet 的 ExpectOne 交给同一 ISqliteAtomicWriter。禁止另开第二次 Commit 或在同一事件上再调 Stage。Data、Reliability 与 Messaging 不新增反向引用。
+6. 所有这些声明由 `Features/Messaging` 在同一 MessageDispatch 汇总，按需生成静态目标工厂、原帧适配、Scoped 的 ICommittedEvents 和消费工厂，直接调用原有注册入口。绑定来自 worker 显式选择的持久能力。原 Bind 外层先去重登记 reliability.conflict，缺 store、核对者、可信开域工厂、EffectTargets 或 SQL 同域能力时相应路径在启动即拒绝，显式服务覆盖默认槽，禁止降级为非持久订阅。错误的 consumer 或签名（如 `[AfterCommit("ledger")] public async Task Index(Counted e,IAtomicWriter w)`）报 KXMESSAGING002，重复消费名报 KXMESSAGING001，writer 外逸、异步 stage 和嵌套提交沿用 Reliability 分析器。诊断按登记目标、阶段和静态码记录 Ready、Leased、Done、Dead、NeedsReview 数，授权核对才允许查看单项键与 fence。
+
+[Spring Modulith 事件](https://docs.spring.io/spring-modulith/reference/events.html) 的每订阅者登记对应 REL17–REL21。下文锁定的 store 与 claimsResubmissionOnce 只提供登记与争用行为参照。独立目标键、事务内条件和未决结果的证明由 Kx 约束。
+
 ## 公开 API
 
 ```csharp
@@ -43,7 +93,7 @@ public interface IRelay {
 }
 ```
 
-Sqlite 叶包的命名空间为 `Kx.Reliability.Sqlite`，增加 `ISqliteAtomicWriter : IAtomicWriter` 的 `void ExpectOne(IQuery mutation)` 和 `ISqliteAtomicStore : IAtomicStore` 的 `Task<CommitResult> CommitSqliteAsync(Operation operation, Action<ISqliteAtomicWriter> stage, byte[] response, KxContext context)`。只收同一上下文的已知普通单表 DML，预期直接修改恰好一行。拒绝 raw、视图、REPLACE、IGNORE、FAIL、DDL、外部事务及未知触发器冲突策略。业务表通过此入口与技术记录一起提交。其余模块仅用 Cell API。
+Sqlite 叶包的命名空间为 `Kx.Reliability.Sqlite`，增加 `ISqliteAtomicWriter : IAtomicWriter` 的 `void ExpectOne(IQuery mutation)` 和 `ISqliteAtomicStore : IAtomicStore` 的 `Task<CommitResult> CommitSqliteAsync(Operation operation, Action<ISqliteAtomicWriter> stage, byte[] response, KxContext context)`。只收同一上下文的已知普通单表 DML，预期直接修改恰好一行。单表指一条语句只有一个写目标。允许 [仓库](repositories.md) 在同库同会话用无副作用的只读 EXISTS 校验父行，含对应的 INSERT SELECT。只接受经 SQL 语法树证明的只读来源和条件，冻结参数后作为同一语句执行，不预查后再写。守卫紧跟该语句，只计直接受影响的目标行。跨库、多个写目标或无法证明只读的子查询在派发前拒绝。拒绝 raw、视图、REPLACE、IGNORE、FAIL、DDL、外部事务及未知触发器冲突策略。业务表通过此入口与技术记录一起提交。其余模块仅用 Cell API。
 
 ### 组合根与存储交接
 

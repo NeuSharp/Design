@@ -4,6 +4,30 @@
 
 ## 公开契约
 
+### US-09 · 用业务别名记录、估算和核对
+
+手装项目直接引用 Kx.Usage。已有 Boot 应用可使用下面的导出。宿主为每个获授权的计量账户建立 Scoped 的 UsageClient，导出 `[KxExport("Costs", typeof(UsageClient))]`，键表只从受信配置读取。下面是同一业务跨两个请求的用法。首个请求把宿主生成的键和发生时刻与业务回执一并保存。核对请求由有权读取整个供应商账户的后台主体发起。
+
+```csharp
+var receipts = App.Costs(scope);
+Receipt written = await receipts.RecordAsync("orders", eventId, atUnixMs,
+    1, Source.Measured, scope.Context);
+var report = await App.Costs(adminScope).ReviewAsync("orders", new Period(0, 2000),
+    "USD", 30, adminScope.Context);
+```
+
+* 主包增加 `UsageClient(IReadOnlyDictionary<string,Meter> meters, IUsageSink sink, IPricing pricing, IUsageSnapshots snapshots, KxContext verified)`。模板工厂 `[KxProvide("costs", KxLife.Scoped)]` 用 `new UsageClient(aliases, sink, new Pricing(clock), snapshots, verified)`。orders 映射到 `new Meter("demo","shop","edge","global","request","count")`。复制别名表，ordinal 匹配，禁止空白和重复。调用核对绑定身份，别名缺失或身份错配报 usage.denied。sink 和 snapshots 对写入、全账户读取分别重验授权。默认无采集、无价格、无账单，演示用 MemoryUsageStore 不接生产。替换读端不改变写端。
+* `Task<Receipt> RecordAsync(string alias, string eventId, long atUnixMs, long? quantity, Source source, KxContext context)` 映射到唯一 Observation，保留原始时间和 null。写后失联查原键或按完全相同值重送。禁止在装饰器退出时再生成 ID 或从采样指标还原请求数。
+* `Task<Review> ReviewAsync(string alias, Period period, string currency, long thresholdNanos, KxContext context, string? snapshotId = null)` 返回 `sealed record Review(string SnapshotId, Estimate Estimate, Alert Alert, Comparison Comparison)`。调用 `IUsageSnapshots.OpenAsync(Meter meter, Period period, string? snapshotId, KxContext context)` 返回 `ValueTask<IUsageSnapshot>`。接口 `IUsageSnapshot : IAsyncDisposable` 提供只读 `string Id`、`IReadOnlyList<Tariff> Schedule`、`IUsageReader Usage` 和 `IInvoiceReader Invoices`。snapshotId 为 null 时固定当前已发布快照，显式 ID 要求原版本。先验整期完整性和身份，取同一租约下的计价视图、价表和已出具账单，依次 QuoteAsync、Check、CompareAsync，在 finally 释放。无发票时只让 InvoicedNanos 和 DeltaNanos 为空。当前指针换版不影响已打开的租约。缺少来源、租约内版本错配或授权失效必须失败，禁止换快照重试。返回的 SnapshotId 可用于同价复核。US-09 使用两段合成价表。示例账期在 1000 换价，整期免 10 单位，前 5 个累计付费单位在两段分别单价 2、3，此后分别为 4、6，Basis=1。两段各有 13 与 5 次事件，发票 37 和更正 -2，核对 30、35、5 及 Reached。
+
+### US-10 · 同一条助手回执只计一次
+
+应用按需增加 Kx.AI.Usage。简易模式将 TokenObserver 交给 ObservedModelClient。可靠模式按 [Harness](harness.md) 的模型意图预存派发时间和操作键，使用 CompleteAtAsync 并在确认后由外层工作项调用 CreateObservations。两条路径互斥。导入器在三维确认齐全或确认替代的两维后才允许发布，原子切换包含价表、用量与账单的快照。缺确认时不得把本期当零投放。此流程不要求 Usage 依赖 AI 或任务调度。
+
+核读 [OpenCost 的按来源和窗口取数](https://github.com/opencost/opencost/blob/96c67b0ce4223049ec94b44659123aa7b0f8c1b8/pkg/cloudcost/memoryrepository.go#L36-L50) 和 [来源、时间均须命中的测试](https://github.com/opencost/opencost/blob/96c67b0ce4223049ec94b44659123aa7b0f8c1b8/pkg/cloudcost/memoryrepository_test.go#L13-L70)。这里额外绑定不可变快照。US-10 强制在读取价表和首行之间切换指针，旧报告与指定旧 ID 重算相同，新的缺测输入只使相关成本变为未知。
+
+### 基础类型与规则
+
 ```csharp
 public enum Source { Estimated, Measured }
 public enum Receipt { Inserted, Duplicate }

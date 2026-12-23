@@ -4,6 +4,21 @@
 
 **建议阅读顺序**　先看 [Core](core.md) 和 [WASM 实测与限制](wasm.md)，再沿任意一条用例读下去。追踪一次写入时读 [SQLite](sqlite.md) → [Reliability](reliability.md) → [Execution](execution.md)。追踪一个可取消响应时读 [Streaming](streaming.md) → [Rpc](rpc.md) → [SignalR](signalr.md)。看完后按 [联合用例表](gates.tsv) 返回发生约束变化的底层模块。
 
+## 一个应用作者看到的框架
+
+设计参照 [Spring Boot 的自动配置](https://docs.spring.io/spring-boot/reference/using/auto-configuration.html)、[Spring 的事务边界](https://docs.spring.io/spring-framework/reference/data-access/transaction.html)和 [Spring Data 的仓库接口](https://docs.spring.io/spring-data/commons/reference/repositories.html)。把三件事做成可测试的公开约定。合理的默认项能跑通最小应用，显式声明能取代默认项，失败能从应用声明追到拒绝原因。承载这些约定的是 C# 声明、编译器输出和显式宿主能力。具体参考版本、源码、上游测试和保留差异按各模块的 Plan 映射逐行复验。范围按下面的 Kx 模块表划定。
+
+| 应用作者的工作 | 统一入口与明确边界 | 验收 |
+| --- | --- | --- |
+| 建应用、注入依赖、换默认值 | [Boot](boot.md) 的一个模板只创建一个根。应用显式声明服务，生成器合并静态候选。缺项、歧义、周期和生命周期违规定位到声明。解释报告不得调用业务或展示秘密 | F01、F02、F07、F08、F29 |
+| 绑定输入、授权、验证、缓存和重试 | 构造器拿到已解析依赖。入口提供同一请求的上下文、作用域、截止和取消。拒绝时不能先命中缓存或进入业务。每个效果只有一处负责重试 | F03–F06、F18 |
+| 暴露请求和流 | 在同一订单夹具比对 DTO 字节、字段错误、首帧后故障、断线清理。协议负责信封和终态，业务服务无传输句柄 | F12–F15、F28 |
+| 读取和提交订单 | 接口投影与游标交给 Repositories，复杂语句可直接用类型化 SQL。Data 管身份、租约、事务语义与未知结果。D1、DO 和本地执行器分别给出能力，禁止模拟无法保证的交互事务 | F09、F10、F30、F31 |
+| 换宿主、跑任务、接收消息 | 应用选择资源别名和处理器。桥负责绑定、结算、丢失回执和恢复。重启时按持久操作身份重查结果 | F11、F16、F17、F19、F20、F26 |
+| 接模型、工具和运维 | 先用脚本模型跑业务，再加工具审批和持久执行。用量按实际证据结算，导出失败不能替换业务结果。测试替身只进入测试构建 | F21–F25、F27 |
+
+六个模板共用 `new → build → test-slice → explain`。minimal 以 app 验证订单查询，web 验证授权后的 42，data 先生成独立 Schema，再跑 Local 仓库，worker 用两次独立事件核对绑定，jobs 复投相同键，ai 只接脚本模型。扩展场景显式安装所需模块。没有 Boot 的库消费者保留显式构造和端口测试。框架提供统一操作和错误归属，宿主专有能力、审批和不可逆效果仍需应用显式选择。
+
 ## 独立审查与联合验收
 
 每个实施者领取自己的两页和直接依赖的公开契约，编译器只额外读取元数据夹具。公开章节按标题提取，接口更名或分节变化必须重新验证下游材料。一个模块可在端口替身上推进；只有完成跨包调用、终态与失败恢复核对，才能签收对应联合场景。Core 的通过条件不依赖联合部署。
@@ -12,11 +27,18 @@
 
 ## 决策与依赖边界
 
-[项目图](packages.tsv) 是 53 个拟议项目在 Kx 内部的**直接引用**清单，项目名统一补 `Kx.`。每行只属于一个工作单元，`-` 表示无内部依赖。三方包版本和条件按模块页。图只约束设计，尚未构建这些项目。图中包括编译期资产与工具，不能从行数推断发布包数。
+[项目图](packages.tsv) 是 59 个拟议项目在 Kx 内部的**直接引用**清单，项目名统一补 `Kx.`。每行只属于一个工作单元，`-` 表示无内部依赖。三方包版本和条件按模块页。图只约束设计，尚未构建这些项目。图中包括编译期资产与工具，不能从行数推断发布包数。
 
 ```mermaid
 flowchart BT
-  App[应用组合根] --> Serialization
+  App[应用组合根] --> Boot --> Core
+  App --> Repositories --> Data --> Sqlite
+  Data --> Core
+  ReliableData[Data.Reliable] --> Data
+  ReliableData --> SqlStore
+  CFData[Data.Cloudflare] --> Data
+  CFData --> DB
+  App --> Serialization
   App --> Gate[Security / Validation / Aop]
   App --> Adapters[宿主与协议适配包]
   Adapters --> Services[Http / Rpc / SignalR]
@@ -71,10 +93,13 @@ flowchart BT
 | [WASM 兼容性](wasm.md) | NetWasm 与 .NET 12 WASI 的实际资产、运行和升级资格 | F26 |
 | [Python 文档 CI](ci.md) | Plan 和 Design 的选择、校验和跨仓一致性 | F27 |
 | [Serialization](serialization.md) | 可选静态 UTF-8 DTO 编解码、数值精度与版本互通 | F28 |
+| [Boot](boot.md) | 新建 Shop、静态装配、默认项让位、解释报告、启动与关停 | F29 |
+| [Data](data.md) | 请求级会话、数据源与事务、可靠写入、迁移和回档 | F30 |
+| [Repositories](repositories.md) | Schema 先编译，业务接口生成查询、投影、分页与并发控制 | F31 |
 
 ## 端到端回归
 
-[九条场景](flows.tsv) 逐条记录起始状态、故障插入点、持久结果与恢复。E01 覆盖授权读取，E02 验证条件更新和投递，E03 比较两种流式传输，E04 检查可靠聚合，E05 恢复工具调用，E06 校验对象存储与隔离，E07 替换工具链，E08 升级持久状态版本，E09 独立验证文档迁移。每条路径都引用 F 编号，覆盖全部 28 个工作单元。它们是联合消费者，不是生产引用。
+[十三条场景](flows.tsv) 逐条记录起始状态、故障插入点、持久结果与恢复。E01 覆盖授权读取，E02 验证条件更新和投递，E03 比较两种流式传输，E04 检查可靠聚合，E05 恢复工具调用，E06 校验对象存储与隔离，E07 替换工具链，E08 升级持久状态版本，E09 独立验证文档迁移。E10 验证模板到两个入口，E11 验证仓库、原子写与投递，E12 验证迁移中断及回档后的外部对账，E13 将三个独立应用的替身与恢复记录隔离。每条路径都引用 F 编号，覆盖全部 31 个工作单元。它们是联合消费者，不是生产引用。
 
 ## 真实组合的恢复边界
 

@@ -2,6 +2,58 @@
 
 主包引用 [Core](core.md)、[Messaging](messaging.md)。连接器通过已注册逻辑端点收发固定版本的消息，图中只有有限且可静态验证的节点。`Kx.Integration.Reliable` 额外组合 Integration、Core、Messaging、[Reliability](reliability.md)、[Execution](execution.md)、[Resilience](resilience.md)，负责持久组、Outbox 和过期唤醒。不存在指向宿主、HTTP 或商业连接器目录的强制依赖。
 
+## 业务入口 · 静态 IntegrationFlow
+
+worker 项目复用 [Counted](messaging.md) 的正文契约。为外部源 incoming 增加一个可靠消费者，只转发正货架号，转换后按大小分别发到 bulk 或 shelf。写一个有类型的表达式即可生成完整 RoutePlan。此处 Route 与源是两个不同的逻辑名。
+
+```csharp
+using Kx.Integration;
+
+[IntegrationFlow("supply", 1, Source = "incoming", Reliable = true)]
+internal static partial class Supply {
+    internal static FlowEnd Build() => Flow.From<Counted>()
+        .Filter(InUse)
+        .Map(Normalize)
+        .Choose(Bucket, "bulk", "shelf");
+
+    internal static bool InUse(Counted v) => v.Bin != 0;
+    internal static Counted Normalize(Counted v) => new((byte)Math.Min((int)v.Bin, 100));
+    internal static int Bucket(Counted v) => v.Bin >= 50 ? 0 : -1;
+}
+```
+
+不需要队列订阅时，省略 Source 和 Reliable 即可得到直发计划。将末端改成 `.To("shelf")` 得到单目标，或 `.Multicast("audit","shelf")` 得到两路扇出。给同一类型换图时更换版本，同一输入三元组只保留一个当前订阅。历史图作为无新输入绑定的计划保留，仍可处理旧组和重放。
+
+```csharp
+public static class Flow {
+    public static Flow<T> From<T>();
+}
+public sealed class Flow<T> {
+    public Flow<T> Filter(Func<T,bool> test);
+    public Flow<U> Map<U>(Func<T,U> convert);
+    public Flow<U> Split<U>(Func<T,IReadOnlyList<U>> split);
+    public Flow<T> Join(Func<IReadOnlyList<T>,IReadOnlyList<int>,T> reduce,
+        int timeoutMs, Expiry expiry = Expiry.Reject);
+    public FlowEnd Choose(Func<T,int> select, params string[] targets);
+    public FlowEnd Multicast(params string[] targets);
+    public FlowEnd To(string target);
+    public FlowEnd Discard();
+}
+public sealed class FlowEnd { internal FlowEnd(); }
+```
+
+### 编译、装配与回执
+
+1. `IntegrationFlow(string route,int version)` 标记非泛型顶层 static partial 类，`string? Source` 默认 null、`bool Reliable` 默认 false。唯一的 `internal static FlowEnd Build()` 只允许上面形式的表达式体。Flow 系列是源码声明语法，成员直接调用时抛 NotSupportedException，生成计划不调用 Build，不在运行时保存或解释链。Roslyn 只读取有此标记的表达式，在语义回调内核对实际方法符号，提取扁平值模型。回调必须为唯一可访问、无重载的静态方法组，纯函数，禁闭包、服务捕获、动态参数、分支建图。目标和时间为编译期常量。复杂 DAG 仍写 RouteGraph，二者进同一验证和发射管线。
+2. From 只声明入口类型。每个正文 T 取唯一 MessageContract 的 Kind、Version、Body、Codec，Destination 不参与路由。Filter 和 Map 转为 IRouteOperation，框架掌握所有封套字段。Choose 和 Multicast 按实参顺序生成终端 Send，最后的 Choose 目标为默认。Split 后只接受零到多个 Map、一个 Join 和 To。Join 先按排序后的 Index 解码，调用一次 reduce，再以同一输出 codec 编回。EmitPartial 自动补特殊类型输出。所有方法的参数和返回类型按符号精确检查，未声明类型不推断 JSON。名称固定 `n01` 起，按调用顺序递增，末端展开的 Send 紧接其后，From 不占号。示例图为 n01 Filter → n02 Map → n03 Choose → n04/n05 Send。然后统一执行原 Kahn 编号、路径展开、ID 计算和全部目标预算检查。
+3. `Features/Integration` 在声明类的 RoutePlan 角色内生成嵌套 RoutePlan.Create、操作适配器和静态输出清单。Boot 的 worker 组合根按图版本集合并冻结 codec 实例与 RouteOutputs，复用现有 Bind、Frame 与消息原帧入口。合并后同三元组输出只登记一次，同类型却不同 codec 或不同实例拒绝，DTO 发送器与 raw 输出的合并按 [提交后事件](reliability.md) 的规则，由应用生成代码完成。直发只需 IConnector、IClock 和默认容量 128 的 MemoryGroupStore，明确绑定优先。可按 route 和版本为每图导出 IRoute，例 `[KxExport("SupplyRoute",typeof(IRoute),Key="supply.1")]` 后 `await App.SupplyRoute(scope).RunAsync(frame,scope.Context)`，frame 是原始 Envelope<byte[]>。
+4. Source 要求 Reliable=true 且应用显式引用 Integration.Reliable。生成的单入口按输入三元组占用 Messaging 注册键，重复报 KXMESSAGING001。由 MessageDispatch 先校验来源和契约，桥用 Delivery.Original 还原原始字节，不能把 DTO 重编码。桥为持久图登记静态隔离码，并按本文末尾的 RouteResult 结算表处理。持久装配复用同分区 store、授权、时钟、Relay 和一次尝试策略。只有带 Join 的可靠图才自动登记本租户共用的 `integration.groups` v1、唯一 scan 步和一分钟 Coalesce 调度，使用 [调度安装入口](execution.md)。无扫描能力或缺历史绑定诊断具体图与版本，禁止改走直发。消息输入 ID 超过 48 或正文超限在入口隔离为 integration.limit，不截断。
+   对有 Source 的可靠订阅，先核验当前来源、租户和消息契约，再以 `Operation("integration.input", key, original)` 固定首次选图。key 按 Reliability 长度前缀依次拼接已验证 Source 和输入 Id，最多 118 个 ASCII 字符。original 取 Delivery.Original 完整副本。使用同分区 IAtomicStore 提交空写集，Response 为下文类别 06 的当前图标识。Committed 和 Duplicate 都只用已提交的 Response，重验原图权限、输入契约与冻结版本后才调用该图的 RunAsync，禁止按当前版本另建一次输入。Conflict 隔离为 integration.input_conflict。未确认时仅核对原 Operation，未决返回 Retry(5)，尚无路由效果。缺旧图保留登记，告警并 Retry(5)，禁止转发新版。登记成功本身不能 Ack。旧版已入列但 Ack 失败时由同版操作查重，分片中断按原组继续。此步骤由消息桥执行，直接指定版本的 IRoute 调用仍按版本独立。升级前须将历史已接收输入按可信来源和原帧回填登记，无法证明来源的旧入口须先停止接收新流量，再排空重投与隔离重放。
+
+5. 负例 `.Split(Parts).Filter(InUse).To("shelf")` 即使 Parts 返回正确列表也因未闭组报 KXINTEGRATION001。把 Source 留在直发图或目标改为运行时变量同报 001。Map 到无 MessageContract 的类型报 002，17 目标报 003。定位首个非法节点，故障图与依赖表停发，独立图仍可生成。诊断可按 Route、Version、节点名、固定结果和错误码统计过滤、分流、等待、积压、过期和冲突。禁止把 GroupId 和正文当指标标签，Staged 不能上报 Delivered。
+
+[IntegrationFlowDefinition 的 filter 和 transform](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/main/java/org/springframework/integration/dsl/IntegrationFlowDefinition.java#L56-L100) 与 [testLambdas](https://github.com/spring-projects/spring-integration/blob/bcb54c568cbf2732789e774f757843d8acf4c611/spring-integration-core/src/test/java/org/springframework/integration/dsl/flows/IntegrationFlowTests.java#L300-L320) 的放行和过滤行为对应 IN19–IN23。两文件稳定标签与 main 逐字节相同。Kx 固定生成节点、静态方法组和目标，保留手写图作为等价对照。
+
 ## 公开接口
 
 ```csharp
@@ -92,6 +144,7 @@ public interface IRoute {
 | 02 / 独立 Part | `s GroupId, b Index, b Count, d envelope`。外层订阅绑定确定 Route、Version 与 Node，不允许分片指定处理器 |
 | 03 / 聚合操作请求 | `s Route, h Version, s Node, s GroupId, l expectedRevision, b reason`，reason=0 后跟 `d(Part)`，reason=1 为受信过期任务，无其他字段 |
 | 04 / 持久路由回执 | `b state, b hasCode`，仅 hasCode=1 追加 `s code`，错误码最长 64 ASCII 字节。仅存 Filtered=0、Waiting=1、Staged=3、Quarantined=5，不存尚未确认的供应商 Receipt |
+| 06 / 订阅首次选图回执 | `s Route, h Version`，只接收已登记的图名和正版本。操作的租户、来源和原帧决定归属，不使用宿主 receiptId 或投递次数 |
 | 05 / 扫描游标 | `b active`，00 后无字段，01 后为 `l through, l due, s id`，0≤due≤through，id 为原 RecordKey.Id，最多 384 个 ASCII 字符。该 Cell 的 Due 恒为 null |
 
 组主键由 Route、Version 的无前导零十进制、Node、GroupId 按 Reliability 长度前缀组合。读取时必须核对租户、键和 Cell.Version。State=0 为 Open，此时 Cell.Due 必须等于 UntilUnixMs，storedCount 等于置位数，1 至 Count-1；片号与置位一一对应。首片本身完整时直接写闭组。State=1 为 Released，掩码为 Count 个低位全 1；State=2 为 Expired，掩码仍为原值，缺号取 Count 内的补集。两个终态都清空到期索引、storedCount=0、无内层帧。闭组返回空 Parts，墓碑永不恢复为 Open。终态重投只读原结果，不比较已丢弃的正文。过期部分结果通过已提交的 Outbox 原始帧恢复，禁止重新执行 Reducer。
@@ -108,7 +161,7 @@ public interface IRoute {
 | v1 组仅第 2 片，Revision=1，70 字节 | `010100000001720001000000016a0000000141000000000000000100000000000000c8030000020102000000194b584d010141016b00010000000000000000000000000001ff` |
 | 另一组的两片完整墓碑，Revision=2，40 字节 | `010100000001720001000000016a0000000141000000000000000200000000000000c80201000300` |
 
-轮换时按旧 GroupKey 固定 Route.Version、Join 语义、超时参数和目标映射。先发布同时识别旧新版本的读取器，按原始 GroupKey 交给原图完成。新流量明确选择新图，过期扫描器按键派发版本。撤掉旧图的前提是旧版没有 Open 或未决意图，墓碑与旧字节读取器长期保留。新二进制格式只在所有桥可双读后启用，不就地重编码旧帧。若重启时缺版本，隔离待处理组，禁止按新超时计算、补发或覆盖旧组。
+轮换时按旧 GroupKey 固定 Route.Version、Join 语义、超时参数和目标映射。先发布同时识别旧新版本的读取器，按原始 GroupKey 交给原图完成。新流量明确选择新图，过期扫描器按键派发版本。撤掉旧图的前提是旧版没有 Open 或未决意图且所有绑定旧图的输入均已结束重投、死信与隔离重放窗口，墓碑与旧字节读取器长期保留。新二进制格式只在所有桥可双读后启用，不就地重编码旧帧。若重启时缺版本，隔离待处理组，禁止按新超时计算、补发或覆盖旧组。
 
 ## 图编译、输出与操作结果
 

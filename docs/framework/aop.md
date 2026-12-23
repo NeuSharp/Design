@@ -120,6 +120,34 @@ public interface ILookup {
 - 异步桥按操作静态绑定 CallSpec。无 ReplaySafe 时 MaxAttempts 必须为 1。只读操作的正常返回映射为 Confirmed，已登记的瞬态读取错误映射为 Unknown 和原 KxError，未分类异常原样抛出。写操作须由资源适配器提供派发证明，无证明时记 Unknown，禁止单凭 Retryable 判为 NotSubmitted。最终失败时若错误来自目标，保留最近一次对应的原异常。准入或熔断拒绝时没有 next，桥抛返回的 KxError 所对应的 KxException，不产生 aop.missing_next。
 - 流只在已链接令牌确已取消且收到对应取消时判 Canceled。无关 OperationCanceledException 判 Failed。取到 true 后在同一次 Move 内读取源 Current 一次再检查预算并发布快照，外部多次读取 Current 不重复调用源。源或某层清理第一次失败令尚未退出的所有外层收到 Failed 和该异常。成功退出的层不重入，已有主错或已确定的取消不会被清理异常覆盖。
 
+## 从业务接口调用到静态入口
+
+A15 的最小消费者只用 Core、Aop 和可选生成器。策略不保存 next，作用域内的不同调用各自持有上下文。代理构造器和手写路径使用同一策略类型。
+
+```csharp
+[KxProxy("orders")]
+internal interface IFind {
+    [KxUse(KxPhase.Validate, typeof(Positive))]
+    Task<int> Read(int id, KxContext context);
+}
+internal sealed class Positive : IKxAsyncAdvice<int,int> {
+    public Task<int> InvokeAsync(KxCall<int> call, KxNextAsync<int> next) =>
+        call.Input > 0 ? next() : Task.FromException<int>(
+            new KxException(new KxError("orders.invalid_id", "Invalid order id.")));
+}
+internal sealed class Find : IFind {
+    public Task<int> Read(int id, KxContext context) => Task.FromResult(id);
+}
+```
+
+有生成器时按 `IFind service = new IFindProxy(new Find(), clock, new Positive());` 构造，再 `await service.Read(42, context)`。无插件时令 `var target = new Find();`，把同一个目标的方法组 传入 `KxPipeline.InvokeAsync<int,int>("orders.Read", id, clock, steps, target.Read, false, context)`，steps 只有一个 `new KxStep<IKxAsyncAdvice<int,int>>(KxPhase.Validate, 0, new Positive())`。默认不重放。传 0 时返回原业务错，目标零调用。
+
+使用 [Boot](boot.md) 可在 App 加 `[UseService(typeof(IFind),typeof(Find))]`、`[KxBind("positive",typeof(Positive),typeof(Positive),KxLife.Scoped)]` 和 `[KxExport("Find",typeof(IFind))]`，时钟取标准 Starter，调用 `App.Find(scope).Read(42, scope.Context)`。Boot 只接线。显式 KxUse 与同阶段同顺序的自动策略冲突须修正声明，不能执行两次。ValidateCall 已有入口所有者时代理不再生成校验。Security 在进入 scope 前执行。
+
+同编译 UseService 的策略形状由原始接口特性确定。Validate、Cache、Resilience 的隐式类按需在代理内各发一个 `internal sealed` 嵌套类型，依次取 `Validate_<方法名>(ValidationChain<T> chain)`、`Cache_<方法名>(ICache<V> cache)`、`Resilience_<方法名>(IResiliencePipeline pipeline)`，均为公开构造，order=0。V 为读取方法缓存的值类型，失效方法用同一缓存值类型。按代理元数据名、加号和嵌套名参与原有构造器排序。调用链和策略语义归领域，装配图显式连到上述输入服务。合成类不成为可查找的运行时服务。阶段不合法由 KXAOP005 优先，显式链本身冲突归 KXAOP004，自动策略和显式声明冲突归 KXBOOT005。
+
+[ReflectiveMethodInvocation.proceed](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-aop/src/main/java/org/springframework/aop/framework/ReflectiveMethodInvocation.java#L144) 和 [oneAdvisedObjectCallsAnother](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/test/java/org/springframework/aop/framework/AbstractAopProxyTests.java#L236) 导出嵌套调用验证，A15 要求两个代理显式传递同一 Context，内层失败后外层保留本次操作号，不使用线程局部代理。
+
 ## 上游实读 · 2026-12-23
 
 - Spring Framework [v7.1.1](https://github.com/spring-projects/spring-framework/releases/tag/v7.1.1) 及 main [ReflectiveMethodInvocation.proceed](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-aop/src/main/java/org/springframework/aop/framework/ReflectiveMethodInvocation.java) 体现逐层推进和克隆调用栈。[AbstractAopProxyTests](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/test/java/org/springframework/aop/framework/AbstractAopProxyTests.java) 的 reentrance、cloneInvocationToProceedThreeTimes 对应 A03、A04。Kx 只在受控重试槽复制内链，采用显式代理，按[自调用限制](https://docs.spring.io/spring-framework/reference/core/aop/proxying.html)保留绕过负例。

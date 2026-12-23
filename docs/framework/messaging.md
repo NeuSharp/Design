@@ -2,6 +2,71 @@
 
 `Kx.Messaging` 仅引用 [Core](core.md)。`Kx.Messaging.Cloudflare` 直接引用 Core、Messaging、Kx.Cloudflare.Runtime，绑定队列名称、宿主提交状态和逐条确认。订阅在部署时声明。发布者不需要数据库、路由图或常驻消费者。持久去重和投递恢复见 [Reliability](reliability.md)。
 
+## 业务入口 · 发一条消息或通知本地订阅者
+
+在 worker 模板里加入以下声明即可生成收发端。例中货架号按一个无符号字节传输，0 是不参与盘点的占位值。外部真实队列、可信租户映射、死信和隔离库由部署提供。只需要进程内通知时，保留 EventListener 与 IEventPublisher 即可。
+
+```csharp
+using Kx.Core;
+using Kx.Messaging;
+
+[MessageContract("bin.counted", 1, typeof(CountCodec), Destination = "stock")]
+public sealed record Counted(byte Bin);
+
+public sealed class CountCodec : IMessageCodec<Counted> {
+    public byte[] Encode(Counted value) => [value.Bin];
+    public Counted Decode(ReadOnlyMemory<byte> bytes) =>
+        bytes.Length == 1 ? new(bytes.Span[0]) : throw new FormatException();
+}
+
+public sealed class Stock(IEventPublisher events) {
+    public static bool Physical(Counted value) => value.Bin != 0;
+
+    [MessageListener("stock", When = nameof(Physical))]
+    public Task Receive(Counted value, KxContext context) =>
+        events.PublishAsync(value, context);
+
+    public int Seen { get; private set; }
+
+    [EventListener(Order = 10)]
+    public Task Count(Counted value, KxContext context) {
+        Seen++;
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class Counter(IMessageSender<Counted> stock) {
+    public Task<Receipt> Report(byte bin, KxContext context) =>
+        stock.SendAsync(new Counted(bin), context);
+}
+```
+
+Seen 仅用于观察本次发布的通知次数，下一次发布重新计数。发送返回 Receipt，只有 Accepted 表示已入队。若业务要求核对重投，首次发送前用 Create 保存同一个封套和不可变正文。写库存并在提交后通知多个订阅者见 [原子消费与提交后事件](reliability.md)。直接调用 PublishAsync 不登记持久意图。
+
+```csharp
+public interface IMessageSender<T> {
+    Envelope<T> Create(T body, string? correlationId = null, string? causationId = null);
+    Task<Receipt> SendAsync(T body, KxContext context);
+    Task<Receipt> SendAsync(Envelope<T> message, KxContext context);
+    Task<IReadOnlyList<Receipt>> SendBatchAsync(
+        IReadOnlyList<Envelope<T>> messages, KxContext context);
+}
+public interface IEventPublisher {
+    Task PublishAsync<T>(T value, KxContext context);
+}
+```
+
+- `MessageContract(string kind,int version,Type codec)` 标单个封闭 DTO，可选 `string? Destination` 默认 null。只声明输入不用配输出。每个 T 至多一个默认目标，多个目的地或同类型多版沿用显式 MessageOutput 和 IMessageBus。读取引用 DTO 时只访问声明参数可达的公开契约。Codec 由同一用户声明确定，要求实现 IMessageCodec<T>。无参纯类直接构造单例，有参数则注入同类型单例，显式绑定优先。选 JSON 时用 [静态 codec 桥](generators.md)，不推断版本。Create 从 IIdSource 与 IClock 取一次新 ID 和 UTC，继承链由调用方给出，要保留重投依据时先 Create 并冻结 DTO，再发送同一个 Envelope。SendAsync(body,context) 等价 Create 后转交现有 MessageBus，带封套的重载先核对 Kind 与 Version，错配报 messaging.invalid。发送器无隐式重试、编码缓存或批次切分。
+- `MessageListener(string source)`、`EventListener()` 标在具体类的 public 或 internal 非泛型实例方法上，均可设 `string? When`，缺省通过。取同类唯一可访问的 `static bool Predicate(T value)`，直接生成调用。禁止异步、重载、捕获服务、脚本表达式。消费签名为 `Task Handle(T value,KxContext context)` 或 `Task<Settlement> Handle(Delivery<T> delivery,KxContext context)`，前者正常结束自动 Ack，后者保留逐条决定。条件均作用于正文，在来源、授权、解码后且调用实例方法前求值，false 只计过滤并 Ack，异常走处理故障。无状态队列对相同原帧可重复调用。每个源、Kind、Version 只能有一个入口，条件不充当分流器。要多目标独立确认时走持久事件或 [集成路由](integration.md)。
+- EventListener 仅允许 `Task Handle(T value,KxContext context)`，T 为不可变事件类型，可无消息契约。按 PublishAsync 的闭合 T 精确匹配，不按运行时派生类型扩展。生成器取 `int Order` 默认 0，从小到大串行 await，同序按所有者完整元数据名和方法签名 Ordinal。发布器以应用提供的受信 `Func<KxContext,KxScope> openScope` 和调用时的已验证上下文为每次发布开一个独立域，本次订阅者共享它，结束或异常均 await 释放。不可借用发布者尚未提交的资源。无订阅正常完成，false 跳过本项，第一处异常或停止立即向调用方传播，后续不再执行，先前调用不会撤销。禁止监听器递归发布同一事件，需继续派生的持久处理按显式路由建模。无工作线程、静态事件列表或环境事务。
+- worker 的默认装配从声明类补 Scoped 槽，EventPublisher 仅持有受信开域工厂，按需补闭合发送器、MessageTable、MessageBus 与接收端。显式相同服务和 Key 的绑定替换默认实现，不能覆盖重复线路。若使用导出，在同标 KxApplication 与 KxComposition 的 App 上加 `[KxExport("Counts",typeof(IMessageSender<Counted>))]`，用 `await App.Counts(scope).SendAsync(new Counted(7),scope.Context)`。只发消息无需 IQuarantine，只发本地事件无需 transport、IIdSource 或持久包。缺消费者隔离或真实目标配额时相应入口不可就绪，拒绝无声降级。除原构造器外 MessageDispatch 接受第二参数改为 `Func<KxContext,KxScope> openScope` 的重载，逐条用已授权上下文开域并负责释放，原构造器传 root.OpenScope。不得捕获启动域或复用上一条资源。
+- [Boot](boot.md) 的 worker 项目只对显式选择的入口加默认装配，手写合成不变。生成仍归 `Features/Messaging` 的 `MessageDispatch`，所有者 @assembly。将监听方法和可选 Reliability 标记归一为输入记录，发送契约归一为输出记录，再与手写标记一同检查。原 Bind 只登记 Input/Output，方法入口对应私有嵌套适配器，工厂参数按用户所属类型与原 handler 一起排序，同类共用工厂。事件分派生成同文件内部类 LocalEvents，按 T 直接比较和调用，工厂以当前域延迟解析，构造发布器时不解析订阅者。Boot 将这些槽纳入同轮组合模型，不扫描 DLL 或生成树。无 Boot 也可显式注入 Bind 的工厂。仅引用 Messaging 时不产生 Reliability 或 Integration 符号。
+- 自动装配只向已标记的唯一 App 提交 [CompositionInput](generators.md)。消费类和本地订阅者按具体类型去重，以 Scoped 默认绑定和延迟解析请求交给组合根，进入可达集合。根向生成的 Bind 和本地发布器工厂传入 `static scope => scope.Get(对应槽)`，处理器在各自授权域才解析。若 Stock 依赖 IEventPublisher，创建发布器时只保存静态委托与受信开域工厂，不得立即构造 Stock 或捕获 resolver。开域工厂由模板从本事件的 [RequestResources](boot.md) 显式提供，调用级借用。含可靠路由的源还须按 [首次选图](integration.md) 固定重投归属。表内每个输入三元组只占一个登记。生成的业务入口与显式绑定都使用同一个表。
+
+- 负例 `[MessageListener("stock")] public Task Again(Counted v,KxContext c) => Task.CompletedTask;` 与示例共存报 KXMESSAGING001，命中同一输入键。把 When 改为 `"Bin > 0"`、把参数换成 object 或返回 async void 报 KXMESSAGING002，定位参数或方法，不发半张表。运行期按 source、kind、version、调用结果记录计数，区分 filtered、failed、quarantine_pending、ack 和 retry，不用原帧、消息 ID 或用户字段作指标标签。
+
+[Spring 事件说明](https://docs.spring.io/spring-framework/reference/core/beans/context-introduction.html) 对照固定的 [processEvent](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/main/java/org/springframework/context/event/ApplicationListenerMethodAdapter.java#L256-L290) 和 [conditionDoesNotMatch、orderedListeners](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/test/java/org/springframework/context/event/AnnotationDrivenEventListenerTests.java#L588-L622)。这两份文件在下列稳定版与 main 逐字节相同。MSG14–MSG18 固定静态谓词、串行完成与逐条结算的边界。
+
 ## 公开契约
 
 ```csharp

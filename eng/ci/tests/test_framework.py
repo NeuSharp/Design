@@ -17,6 +17,15 @@ class Framework(unittest.TestCase):
     def changed(self, name, **kwargs):
         return [{**p, **kwargs} if p["package"] == name else p for p in self.projects]
 
+    def test_application_assembly_is_not_a_package_dependency(self):
+        for package, references in [("Boot", "Core,Http"), ("Data", "Core,Sqlite,Reliability"),
+                                    ("Repositories", "Core,Sqlite"), ("Http", "Core,Boot"),
+                                    ("Data.Reliable", "Core,Data,Sqlite"), ("Cache", "Core,Data")]:
+            with self.subTest(package=package), self.assertRaises(ValueError):
+                fw.catalog(self.changed(package, references=references), self.gates)
+        self.assertEqual(set(fw.impact({"boot"}, fw.read_catalog())[0]), fw.MODULES)
+        self.assertEqual(fw.impact({"repositories"}, fw.read_catalog())[1], ["F07", "F08", "F31"])
+
     def test_layers_cycles_and_missing_edges(self):
         for name, ref in (("Core", "Http"), ("AI", "Cloudflare.SharpFlare"),
                           ("AI", "AI.Mcp"), ("Rpc", "Testing"), ("Rpc", "Generators"),
@@ -34,7 +43,8 @@ class Framework(unittest.TestCase):
 
     def test_gate_coverage_elsewhere_cannot_replace_local_dependencies(self):
         rows = fw.flows(self.gates)
-        for scenario, remove in (("E02", "F02"), ("E05", "F19")):
+        for scenario, remove in (("E02", "F02"), ("E05", "F19"), ("E10", "F29"), ("E11", "F30"),
+                                 ("E12", "F31"), ("E13", "F21")):
             altered = [{**r, "gates": ",".join(g for g in r["gates"].split(",") if g != remove)}
                        if r["id"] == scenario else r for r in rows]
             with patch.object(fw, "table", return_value=altered), self.assertRaises(ValueError):
@@ -81,7 +91,7 @@ class Framework(unittest.TestCase):
         _, gates = fw.impact({"serialization"}, fw.read_catalog())
         self.assertEqual(gates, ["F07", "F08", "F28"])
         self.assertEqual(fw.selected_flows(fw.flows(self.gates), gates),
-                         ["E01", "E02", "E03", "E07", "E08"])
+                         ["E01", "E02", "E03", "E07", "E08", "E10"])
 
     def test_missing_document_fails_even_when_unrelated(self):
         with patch.object(Path, "iterdir", return_value=iter([])), self.assertRaisesRegex(ValueError, "roster"):

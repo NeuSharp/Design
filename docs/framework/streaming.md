@@ -2,6 +2,23 @@
 
 用途是让本地消费者、Execution、模型调用与 Harness 使用一种有界拉取约定。HTTP/SSE、Hub、持久日志和队列在外层。NuGet `Kx.Streaming → Kx.Core`，不传递 JSON、网络、Channel、数据库、DI 生成器。保持普通方法返回 `IAsyncEnumerable<T>` 的能力，仅需可观察事件语义的地方才引入此包。
 
+## 订单列表逐项返回 · S-Orders
+
+业务已有可取消仓库读取 `IAsyncEnumerable<OrderDraft> Follow(KxContext context)` 时，在 [OrdersController](http.md) 增加下列方法即可按项发 SSE。Orders 是应用服务，OrderDraft 见 [Serialization](serialization.md)。单次 HTTP 请求不需要另写推送循环。
+
+```csharp
+[HttpEndpoint("GET", "/events", "orders.events")]
+[RequireAccess("orders.events", "orders.read")]
+public IAsyncEnumerable<OrderDraft> Events(KxContext context)
+    => orders.Follow(context);
+```
+
+新增 `public static IAsyncEnumerable<StreamEvent<T>> StreamPump.Events<T>(IAsyncEnumerable<T> source,string kind = "item")`。该方法只投影，直连 consumer 用 `StreamPump.CopyAsync(StreamPump.Events(values),sink,clock,context)`。生成的 HTTP 入口把 Events 的结果直接交 SseWriter，Hub 入口直接枚举一次 Guard，RPC 仍由显式接口提供事件形状。已是 StreamEvent 的序列永远不再套 Events。入口未引用 Streaming 时仅针对用到事件的声明报错，普通 HTTP 不变。
+
+* 调用时拒绝 null 源，按 Kind 规则检查常量，跨传输保留 kx.end。返回单次投影，二次领取报 streaming.consumed。投影先取得枚举 token，首次 Move 才调用 source.GetAsyncEnumerator(token)。每个 Move 只等待一次底层 Move，true 后只读一次 Current，序号从 1 递增，Kind 固定，Cursor=null。在 long.MaxValue 后仍允许最后一次读到 false，若为 true 则抛 streaming.sequence，不访问溢出项 Current。不缓存历史，不提前探测终点，不建第二份链接。失败、break、取消均由外层 Guard 驱动 Dispose，投影把 Dispose 转交源一次。
+* 只对直接返回 `IRecoverableStream<OrderDraft>` 的 HTTP 方法启用恢复。空 Last-Event-ID 等价 null，重名或非法值报 streaming.cursor。其他返回形状收到非空位置在取服务前报 streaming.unsupported。恢复源工厂按已经核准的租户、主体、资源和过滤器创建，执行 `ReadAfter(cursor,context)`，惰性读取见下文。Hub 与 RPC 通过请求记录的显式 Cursor 传位置，禁止从连接 ID 猜测。只拿到序号的旧版本客户端不能把序号当作恢复位置。
+* 请求作用域由传输入口持有到流关闭。仓库把 GetAsyncEnumerator 收到的 token 传给等待中的存储读取，源用 async iterator 时标注 [EnumeratorCancellation]。独立使用 Guard 时，调用者也要在循环退出时等待释放。空流、业务终态、传输取消三者分别记账，宿主没有断线通知或无法停止读取时不得宣称支持可取消长流。
+
 ## 发布面与所有权
 
 以下为签名清单，方法体省略。类型均位于 `Kx.Streaming`。

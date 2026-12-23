@@ -94,7 +94,7 @@ namespace Kx.Security;
 public sealed class SecuritySensitiveAttribute : Attribute { }
 ```
 
-请求、响应与恢复载体命中禁传表或显式标记都拒绝生成。KXSECURITY004 检查显式安全入口能到达的线 DTO 图，检查构造器参数和公共实例属性，递归进入数组、可空底层类型及已闭合的泛型实参。以类型符号和所属程序集判等，访问集合防循环，定位到首次引入受禁类型的声明。仅豁免入口末尾按值传入、未标记的基础设施 KxContext。手写 codec 必须逐项列出输出字段并执行相同的负样本，禁用将整个上下文转成 object 的兜底序列化。安全事件投影只允许固定五个字段 `code`、`operation`、`outcome`、`traceId` 和 `elapsedMs`，其中 outcome 固定为 `permit`、`deny`、`unavailable`、`cancelled` 之一，code 为已登记的错误码或成功时的空串。未知 operation 记录固定值 `unknown`，不回显请求值。耗时使用非负 int 毫秒，超过上限饱和。日志记录与授权来源严格隔离。
+请求、响应与恢复载体命中禁传表或显式标记都拒绝生成。KXSECURITY004 检查显式安全入口能到达的线 DTO 图，检查构造器参数和公共实例属性，递归进入数组、可空底层类型及已闭合的泛型实参。以类型符号和所属程序集判等，访问集合防循环，定位到首次引入受禁类型的声明。入口末尾按值传入、未标记的基础设施 KxContext 不参与线 DTO 检查。仅对 [HTTP](http.md) 和 [Hub](signalr.md) 控制器，再豁免由传输从已准入上下文注入的唯一、按值、无标记末参 System.Threading.CancellationToken。两种末参互斥。DTO 成员、普通契约参数、返回值、上传元素和恢复载体中的令牌仍禁传。RPC 保持末参 KxContext。手写 codec 必须逐项列出输出字段并执行相同的负样本，禁用将整个上下文转成 object 的兜底序列化。安全事件投影只允许固定五个字段 `code`、`operation`、`outcome`、`traceId` 和 `elapsedMs`，其中 outcome 固定为 `permit`、`deny`、`unavailable`、`cancelled` 之一，code 为已登记的错误码或成功时的空串。未知 operation 记录固定值 `unknown`，不回显请求值。耗时使用非负 int 毫秒，超过上限饱和。日志记录与授权来源严格隔离。
 
 组合根在短租约结算并确定入场结果后仅投影一次事件。成功为 permit 与空串，拒绝为 deny 与实际拒绝码。父取消（包括与截止同时命中）保留携带原令牌的 OperationCanceledException，投影 cancelled 与 `security.cancelled`，此码仅供事件登记，不对外抛出。仅父截止则保留 Core 异常，投影 cancelled 与 core.deadline_exceeded。身份服务或清理不可用、入场中切版，以及预算和身份仍有效时提供方自行抛取消异常，均在主错为 security.unavailable 时投影 unavailable 与同码。
 
@@ -106,7 +106,44 @@ public sealed class SecuritySensitiveAttribute : Attribute { }
 
 恢复端只有 SignalR 持久目录的连接关联或任务存储中已登记的委托关联可用于查询当前凭据，引用不得作为授权证明。仅允许上层协议列出的版本、关联、计数和时限等字段。日志或检查点里的 operation、主体别名和历史决定不构成授权输入。旧版本若持久化凭据或可直接恢复权限，拒绝读取，清除旧会话并请求重新认证，任务暂停等待有效的委托关联。
 
+## SEC10 从方法声明到一次受控调用
+
+应用引用 Core、Security、Boot 和编译期 Generators。声明受保护接口，手工目标实现 IDocuments。示例的 `DocumentQuery` 为具有只读 string Id 的 sealed record，`Document` 为响应类型。
+
+```csharp
+[AccessSurface]
+public interface IDocuments {
+    [RequireAccess("document.read", "read", "owner", TenantRequired=true,
+        ResourceRequired=true, ResourceMember="Id")]
+    Task<Document> Read(DocumentQuery input, KxContext context);
+}
+```
+
+1. RequireAccess 新增可命名的 `string? ResourceMember { get; set; }`，缺省 null 保留既有显式选择表。非空要求 ResourceRequired=true。接口或 Hub 读取唯一 DTO 的顶层线字段，HTTP 控制器读取唯一路由参数线名，只接非空 string、int、long，数字转 invariant 十进制。RPC 原有 ResourceMember 必填场景不变，两处都指定必须相同。冲突报 KXRPC006，其他无法静态绑定的声明报 KXSECURITY001。AccessSurface 也可标在同编译的显式 HttpController、HubController 实例类，仅其入口方法纳入；仍按操作逐个声明 PublicAccess 或 RequireAccess，无类级许可继承。控制器在授权后解析，不实例化来取资源。
+2. Boot 对已导出的 AccessSurface 及选中的传输入口读取原始声明，Requires 指向 Security 单元，复用 `IDocumentsAccessRules.Create()`，按上文双向比对。生成的入口在同一次调用借用宿主身份适配器与权限服务，发布器在装配可远程访问的端点前校验每个受保护入口都具有这两种能力。缺失拒绝启动，不默认使用固定主体。公开方法不要求身份提供者。没有传输的本地调用也须显式通过下述入口；`App.Documents(scope)` 或 `App.DocumentsSlot` 只用于受信分发器已完成入场后的目标解析。禁止将其导出给未受信调用者，直接构造对象及 this 不产生授权。
+3. 为避免每个入口重复编写凭据清理代码，Security 提供 `public sealed class AccessEntry(IReadOnlyList<AccessRule> rules, IPermissionEvaluator evaluator, IClock clock, Func<bool> isCurrent)`，公开 `Task<KxContext> EnterAsync(string operation, string? resource, string? tenant, CredentialBinding? binding, KxContext parent)`。规则复制校验同 Gate，isCurrent 由发布器捕获清单引用，固定不可替换的切片可传 `static () => true`。方法接管本次短租约，构造 AccessRequest，以 binding 或无凭据 verifier 执行一次 SecurityGate，按上文在末次评估、释放后复核版本与到期，所有退出路径等待释放，主错优先。之后立即由分发器检查仍在同版再开 scope。已执行此入口的 HTTP、Hub、RPC 不再叠加 Security advice。同一服务的嵌套受保护操作重新入场。
+4. Boot 为同程序集 AccessSurface 的上述单 DTO 方法在既有 AccessRules 类型内增加 `internal static Task<KxContext> EnterReadAsync(AccessEntry entry, DocumentQuery input, string? tenant, CredentialBinding? binding, KxContext parent)`。方法名取 Enter + 源方法名 + Async，重名按 KXGEN003 处理。静态提取失败也要释放传入租约。只为已有规范输入且声明 ResourceMember 的接口提供此便捷入口，手写路径可直接调用 AccessEntry。跨程序集用声明方公开门面。传输仍须在构造 DTO 前用本协议的资源读取器。调用者只传同一个不可变输入，禁止在两次调用间修改资源。
+
+```csharp
+var verified = await IDocumentsAccessRules.EnterReadAsync(
+    entry, input, "A", binding, parent);
+parent.ThrowIfStopped(host.Clock);
+if (!isCurrent()) throw new KxException(
+    new KxError("security.unavailable", "security.unavailable", true));
+if (verified.DeadlineUnixMs is long d && host.Clock.UtcNowUnixMs >= d) {
+    parent.ThrowIfStopped(host.Clock);
+    throw new KxException(new KxError(
+        "security.unauthenticated", "security.unauthenticated"));
+}
+await using var scope = host.OpenScope(verified);
+return await App.Documents(scope).Read(input, verified);
+```
+
+这里 `entry` 仅由受信任的分发器用已核对的当前清单创建，例如 `new AccessEntry(IDocumentsAccessRules.Create(), permissions, host.Clock, isCurrent)`。应用根在 [Boot](boot.md) 的标准模板中声明 `[KxBind("docs", typeof(IDocuments), typeof(Documents), KxLife.Scoped)]` 与 `[KxExport("Documents", typeof(IDocuments))]`。手工、生成两路均由应用选择可信宿主，凭据和权限服务不从已授权的业务 scope 反取。测试替身仅用于隔离消费项目。
+
 ## 宿主适配与上游证据 · 2026-12-23
 
 - 主包不解析 JWT。[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/) 入口由宿主经受信配置和成熟验证组件核验签名、明确允许的方法、发行者、受众、类型、有效期与当前会话状态。只接受配置的密钥来源，验证失败拒绝，轮换期间须通过真实绑定测试。[RFC 8725](https://datatracker.ietf.org/doc/html/rfc8725#section-3) 与 [RFC 6750](https://datatracker.ietf.org/doc/html/rfc6750#section-3.1) 对应 SEC04。未具备验证能力时整个受保护入口禁止上线，不能改为信任转发字段。普通 .NET、NetWasm、官方 WASI 的宿主资格分别验收。
 - Spring Security 7.2.1 [AuthorizationManagers](https://github.com/spring-projects/spring-security/blob/b21fb6d69a1392ed3b0d83ebd8e931bf2670faee/core/src/main/java/org/springframework/security/authorization/AuthorizationManagers.java) 支持组合与弃权。[组合测试](https://github.com/spring-projects/spring-security/blob/b21fb6d69a1392ed3b0d83ebd8e931bf2670faee/core/src/test/java/org/springframework/security/authorization/AuthorizationManagersTests.java) 中 `checkAllOfWhenEmptyThenGrantedDecision`、`checkAnyOfWhenEmptyThenDeniedDecision` 对应 SEC01、SEC02。Kx 明确拒绝空规则，All 中弃权即未满足。[消息测试](https://github.com/spring-projects/spring-security/blob/b21fb6d69a1392ed3b0d83ebd8e931bf2670faee/messaging/src/test/java/org/springframework/security/messaging/access/intercept/AuthorizationChannelInterceptorTests.java) 的 `preSendWhenDenyThenException` 对应 SEC05，按 [OWASP 消息级授权](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html#message-level-authorization) 复核长连接。研究时主线 [c09e55a](https://github.com/spring-projects/spring-security/commit/c09e55a6924e876aafd0c8802a9503da303f0fcb) 的 AuthorizationManagers 相比该标签仅文件头不同。测试映射均为待验收目标。
+
+- [Spring Security 方法授权](https://docs.spring.io/spring-security/reference/servlet/authorization/method-security.html) 的业务入口参照 [AuthorizationManagerBeforeMethodInterceptor.attemptAuthorization](https://github.com/spring-projects/spring-security/blob/b21fb6d69a1392ed3b0d83ebd8e931bf2670faee/core/src/main/java/org/springframework/security/authorization/method/AuthorizationManagerBeforeMethodInterceptor.java#L248-L266) 与 [AuthorizationManagerBeforeMethodInterceptorTests.invokeWhenCustomAuthorizationDeniedExceptionThenThrows](https://github.com/spring-projects/spring-security/blob/b21fb6d69a1392ed3b0d83ebd8e931bf2670faee/core/src/test/java/org/springframework/security/authorization/method/AuthorizationManagerBeforeMethodInterceptorTests.java#L142-L149)。AccessEntry 在分发前检查，受保护操作须明确许可，拒绝或释放失败均不建业务作用域。SEC10 验收时，两项许可才进入目标，版本切换时释放一次且不开 scope。

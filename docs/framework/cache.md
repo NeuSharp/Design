@@ -140,8 +140,44 @@ var result = await cache.GetOrLoadAsync(key, 60, Load, context);
 
 read 的类型为 `Func<KxContext,Task<(long Version,Counter Value)>>`。应用错误 app.version_conflict 作为加载原错交付，不编码、不发布、不在旧键上重读。KV 显式填充须在 Put 前同样调用 Load。旧远端写入即使晚于 Delete 也只能触及原版本键。
 
+## CA11 在服务方法上声明查询与提交后失效
+
+在 [Boot](boot.md) 模板的 Kx.Generated 命名空间内替换示例根。空业务项目引用 Core、Cache、Boot、Aop，编译期引用 Generators。沿用上文 Counter 和 CounterCodec 时才需要 Serialization。以下接口由 Prices 实现。授权后的业务入口从权威源取不可复用的 ObjectVersion，先构造不可变请求。Read 按该版本查询，读到其他版本抛 app.version_conflict。Retire 正常返回只代表已按该版本提交，冲突必须抛错。
+
+```csharp
+[CacheId("Id", "ObjectVersion")]
+public sealed record PriceKey(long Id, long ObjectVersion);
+
+[KxProxy("price")]
+public interface IPrices {
+    [Cacheable("prices", 60)]
+    Task<Counter> Read(PriceKey key, KxContext context);
+    [CacheEvict("prices")]
+    Task Retire(PriceKey key, KxContext context);
+}
+
+[Kx.Boot.KxApplication, KxComposition("default")]
+[Kx.Boot.UseStarter(typeof(Kx.Boot.StandardStarter))]
+[Kx.Boot.UseService(typeof(IPrices), typeof(Prices))]
+[KxExport("Prices", typeof(IPrices))]
+internal static partial class App {
+    [KxProvide("codec", KxLife.Singleton, Key="prices")]
+    internal static ICacheCodec<Counter> Codec() => new CounterCodec(Counter.JsonCodec);
+}
+```
+
+标准 Starter 提供 IClock。业务只调用 `await App.Prices(scope).Read(key, scope.Context)`。首次成功加载，同 scope 二次命中；`await App.Prices(scope).Retire(key, scope.Context)` 返回后旧版键已请求删除。后续读先取最新权威版本，未取得时走显式非缓存服务。不得将客户端自报版本直接用于该快捷路径。
+
+1. Cache 新增两个 public sealed 方法特性，单次、不可继承。`CacheableAttribute(string region, int ttlSeconds)` 的 Region、TtlSeconds 只读，命名属性 `int Schema` 默认 1，`CacheScope Scope` 默认 Subject。`CacheEvictAttribute(string region)` 只读 Region。同一根内一个 Region 对应一个查询声明，零到多个失效方法引用它，复用同一请求类型、键函数、值类型、Schema、Scope 和缓存槽。查询限非空 Task<R>，失效限 Task，唯一输入须有 CacheId，另带末位 KxContext。声明者保证键覆盖所有变化来源，固定输入缺有效版本证明则禁用此声明。
+2. 只对同编译中 [UseService] 选中的 KxProxy 生效。无选中根、跨版键、孤立失效、同名多读、两特性同标、与同方法显式 KxUse(Cache,…) 争用、非法返回和 TTL 等报 KXBOOT005，定位冲突标记。CacheId 自身仍报 KXCACHE001/002。Boot 读原始符号，Aop 单元 Requires 对应 CacheId 单元；接口、DTO 与代理必须在同一编译。类型按完整元数据名参与代理构造器排序。
+3. 缺省按 Region 作 Key 注入唯一单例 `ICacheCodec<R>` 和无键 IClock，生成单例 MemoryCache<R>，默认 256 项、1048576 字节。显式同键 `ICache<R>` 可替换此槽，登记方负责核对 codec、版本、Scope 与一致性，KV 必须显式选择并限定调用级，最小 TTL 为 60。缺 codec 且无替代报 KXDI001，同层冲突 KXDI002；启动期或请求级工厂在首次使用前再次校验声明与实际提供者，不能匹配即拒绝，业务调用为零。
+4. 在代理内生成 internal sealed `Cache_Read(ICache<Counter> cache)`、`Cache_Retire(ICache<Counter> cache)`，分别实现 `IKxAsyncAdvice<PriceKey,Counter>` 和 `IKxAsyncAdvice<PriceKey,KxUnit>`，均为 Cache 阶段 Order=0。调用 PriceKeyCacheId.Create 一次。同一实例加载接口使用 GetOrLoadAsync，loader 只调用本次 next。普通端口按 Get、Found 判断、一次 next、成功后 Put 排序。默认传播读故障，明确需要上文有限回源时改用手写策略。失效先固定旧键，等 next 正常完成才调用 RemoveAsync；提交后失效失败只按固定错误类别报告，保留写结果，不重放。一次失败、取消及过期均按前述状态机结算。
+5. 方法特性仅描述已具备读写语义的业务接口，不判定提交状态。返回值中携带失败分支或需要跨事务提交钩子的操作，去掉便捷特性并使用手写 KxUse 或直接 ICache。需要重试的读取把有 Observation 的上游调用放在查询实现内，按 [Resilience](resilience.md) 先核对终态再返回 R，禁止把失败 Attempt 缓存成业务值。
+
 ## KV 与上游核对 · 2026-12-23
 
 - KV 桥按单次调用使用 `ICfKv.GetAsync(key,context.Cancellation)`、`PutAsync(key,bytes,ttlSeconds,context.Cancellation)`、`DeleteAsync(key,context.Cancellation)`。每个操作至多一次宿主调用。不跨请求复用绑定。[KV 写约束](https://developers.cloudflare.com/kv/api/write-key-value-pairs/) 给出 512 字节键与最短 60 秒 TTL。[一致性说明](https://developers.cloudflare.com/kv/concepts/how-kv-works/) 表明负缓存也会滞后，因此删除完成后仍可能读到旧值。使用业务提供的不可变对象版本作为 Id 的一部分，绝不以 KV 失效保障撤权。写热点和需要条件更新的路径走权威 DO 存储，禁止抽象出虚假的全局 CAS。
 - Spring Framework v7.1.1 [CacheAspectSupport](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/main/java/org/springframework/cache/interceptor/CacheAspectSupport.java) 区分执行前后驱逐。[AbstractCacheAnnotationTests](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/testFixtures/java/org/springframework/context/testfixture/cache/AbstractCacheAnnotationTests.java) 的 `testCacheableSync`、`testEvictException` 对应 CA03、CA05。Kx 采用成功后失效，放弃自动表达式和空值缓存。主线 [6774ccd](https://github.com/spring-projects/spring-framework/commit/6774ccd8e29d35898ef2fa47073e86ade0fc0501) 所查文件与稳定版相同。
 - dotnet/extensions v11.1.0 [DefaultHybridCache.Stampede](https://github.com/dotnet/extensions/blob/ec513f282588f3913b27da41b51bca01c333b3a7/src/Libraries/Microsoft.Extensions.Caching.Hybrid/Internal/DefaultHybridCache.Stampede.cs) 与 [StampedeTests](https://github.com/dotnet/extensions/blob/ec513f282588f3913b27da41b51bca01c333b3a7/test/Libraries/Microsoft.Extensions.Caching.Hybrid.Tests/StampedeTests.cs) 在主线 [c6f509d](https://github.com/dotnet/extensions/commit/c6f509d560aca7c03cf60cd5105046e029a56594) 所查文件相同。`CompletedOldOperationDoesNotRemoveReplacement`、`MutableTypesNeverShareFinalTask` 映射 CA03、CA04。[Worker 请求 I/O 归属](https://developers.cloudflare.com/workers/observability/errors/#cannot-perform-io-on-behalf-of-a-different-request) 使跨请求合并不适用。以上是预定验证项，不能据此声称宿主已通过。
+
+- [Spring 声明式缓存](https://docs.spring.io/spring-framework/reference/integration/cache/annotations.html) 的业务入口参照 [CacheAspectSupport.evaluate](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/main/java/org/springframework/cache/interceptor/CacheAspectSupport.java#L545-L590) 与 [AbstractCacheAnnotationTests.testEvictException](https://github.com/spring-projects/spring-framework/blob/e800fef560027f0508e7c82af2115d7efa446e13/spring-context/src/testFixtures/java/org/springframework/context/testfixture/cache/AbstractCacheAnnotationTests.java#L163-L176)。Aop 代理只在写成功后失效，静态 CacheId 与权威版本限定键。CA11 验收时，提交失败不删除，确认后失效一次，已提交结果不因失效失败改变。

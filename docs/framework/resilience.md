@@ -71,8 +71,42 @@ Snapshot 只供当前实例观察。禁止序列化许可、等待者、取消�
 - 入队到期取 QueueWaitMs 与总剩余较小者，等时先父取消、再总限、再队列限、最后发槽。总限在首发前耗尽返回 timeout 和 NotSubmitted，重试等待中耗尽则交回已累积结果。busy、queue_timeout、open 和 timeout 的 Error.Retryable=true，重试资格仍须另判。其余配置或协议错误抛 KxException，不采样。回调 OCE 只有父取消或子计时器实际到期才归因，否则保留原异常。
 - 每次逻辑调用只以最终结果计样。迟到 Confirmed 仍返回原值，但本次记超时失败。及时成功记成功，Retryable 故障或未分类异常记失败，及时非 Retryable 业务拒绝不采样。未到期 Open 与已有探针的 HalfOpen 在队列和并发额度判定前短路，不入等待队列。半开无样本时探针位释放，代数不变，下一调用仍可成为唯一探针。
 
+## RS14 在上游接口选择具名策略
+
+在 [Boot](boot.md) 模板的 Kx.Generated 命名空间内替换示例根。业务项目引用 Core、Aop、Boot、Resilience 和编译期 Generators。由标准 Starter 提供 IClock，宿主绑定单例 IResilienceTimer 和 IJitter，计时能力须能服务并发调用且不保存请求句柄。以下 PricesClient 只执行一次传输尝试，将提交观察值转换为现有 Attempt。业务方用一次调用取得最终结果。
+
+```csharp
+[KxProxy("upstream")]
+public interface IPricesClient {
+    [KxReplaySafe, Resilient("pricing", ReplaySafety.ReadOnly)]
+    Task<Attempt<int>> Fetch(long id, KxContext context);
+}
+
+[Kx.Boot.KxApplication, KxComposition("default")]
+[Kx.Boot.UseStarter(typeof(Kx.Boot.StandardStarter))]
+[Kx.Boot.UseService(typeof(IPricesClient), typeof(PricesClient))]
+[KxExport("Prices", typeof(IPricesClient))]
+internal static partial class App {
+    [KxProvide("pricing", KxLife.Singleton, Key="pricing", Profile="default")]
+    internal static Options Pricing() => new(MaxAttempts: 2, TotalMs: 900, AttemptMs: 300);
+}
+```
+
+```csharp
+var result = await App.Prices(scope).Fetch(7, scope.Context);
+if (result.Error is { } error) throw new KxException(error);
+return result.Value;
+```
+
+- Resilience 声明 `public sealed ResilientAttribute(string name, ReplaySafety safety)`，只读 Name、Safety，方法上一次且不可继承。名称采用 DI Key 语法，类别必须显式选择。首版自动路径只收闭合 KxProxy 异步单值 `Task<Attempt<R>>`，一个输入和末位 KxContext。ReadOnly 需要 KxReplaySafe 且由声明者保证无副作用。Never 使用单次策略，不接受 KxReplaySafe。ProviderKey 需要逐调用原键与去重证明，使用前述五参构造器和显式 RunAsync；禁止直接用特性猜测这些信息。禁止将同一方法交给 Cacheable 或第二个重试所有者。
+- 生成由 Boot 与 Aop 读取原始方法声明完成，Resilience 仍无独立生成特性。未被同编译 UseService 选中、非法形状/名称/类别、安全声明冲突、显式 KxUse(Resilience,…) 重复均报 KXBOOT005。原有静态误用诊断保留。按 Name 选择同 Key 的唯一单例 Options，未提供时 ReadOnly 使用 `new Options()`，Never 使用 `new Options(MaxAttempts:1)`。同一个名称只对应一个目标操作和安全类别；重复归属报 KXBOOT005。显式 Options 整体替换默认值，按 KxComposition 筛选 Profile。需要动态配置时用手写生命周期在部署预热阶段复制已验证整数并安装管道，禁止把请求快照注入单例。缺所需宿主能力的注册报 KXDI001，歧义 KXDI002。
+- Boot 在启动生命周期校验 Options，构造每个名称的唯一 ResiliencePipeline，Never 若 MaxAttempts 不为 1 即 resilience.invalid_policy，整批不就绪。生成的槽在使用前已准备完成；关闭时按 Boot 排空顺序调用 StopAccepting，在线切换仍按上文先停止旧实例准入。不同 host 不共享计数。需要调用级计时器、外部持有的管道或不同策略替换协议时，撤下方法特性，以手工 KxUse 绑定完整闭合策略，不强制引入 Boot。
+- 代理内生成 internal sealed `Resilience_Fetch(IResiliencePipeline pipeline)`，实现 `IKxAsyncAdvice<long,Attempt<int>>`，阶段 Resilience、Order=0，按完整元数据名参与构造器排序。调用一次 `pipeline.RunAsync<int>(new CallSpec(ReplaySafety.ReadOnly,null), (i, child) => next(child.Cancellation, child.DeadlineUnixMs), call.Context)`。每次尝试只进入剩余步骤。已调用 next 的终态保留完整 Attempt；准入短路时 **没有** next，因 Aop 不允许本阶段正常短路，代理抛带原 Error 的 KxException，保证目标调用 0 次。要求取得首发前 NotSubmitted 结构时直接调用 RunAsync。业务错误、取消与未决写不做默认值降级，是否提供只读兜底由外层显式决定。
+
 ## 研究对照
 
 2026-12-23 读取 Polly 稳定 [8.9.1](https://github.com/App-vNext/Polly/tree/8c62032728ca06347daea183d1b45792cbf47216) 及 main，[RetryResilienceStrategy.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/src/Polly.Core/Retry/RetryResilienceStrategy.cs)、[RetryResilienceStrategyTests.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/test/Polly.Core.Tests/Retry/RetryResilienceStrategyTests.cs) 和 [TimeoutResilienceStrategyTests.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/test/Polly.Core.Tests/Timeout/TimeoutResilienceStrategyTests.cs) 抽查同版。`ExecuteAsync_CanceledDuringDelay_EnsureNotExecutedAgain`、`Execute_CallerCancellation_EnsureExceptionCarriesCallerToken` 对应 RS03/04。[RetryHelperTests.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/test/Polly.Core.Tests/Retry/RetryHelperTests.cs) 的溢出与最大延迟对照 RS02。这里使用有界全抖动，未复刻 Polly 的具体随机分布。
 
 Resilience4j 稳定 [v2.4.0](https://github.com/resilience4j/resilience4j/tree/f1c3be8e79d09c70d457b2f89c3f89d03f1b5720)。master [CircuitBreakerStateMachine.java](https://github.com/resilience4j/resilience4j/blob/2671d78c7b9852f9947199a932b26e050c0c6d65/resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java) 与 [CircuitBreakerStateMachineTest.java](https://github.com/resilience4j/resilience4j/blob/2671d78c7b9852f9947199a932b26e050c0c6d65/resilience4j-circuitbreaker/src/test/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachineTest.java) 的 `shouldTransitionToHalfOpenAfterWaitDuration` 映射 RS05；[SemaphoreBulkhead.java](https://github.com/resilience4j/resilience4j/blob/2671d78c7b9852f9947199a932b26e050c0c6d65/resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/SemaphoreBulkhead.java) 和 [SemaphoreBulkheadTest.java](https://github.com/resilience4j/resilience4j/blob/2671d78c7b9852f9947199a932b26e050c0c6d65/resilience4j-bulkhead/src/test/java/io/github/resilience4j/bulkhead/internal/SemaphoreBulkheadTest.java) 的异步 FIFO 与 `shouldSkipCancelledPermissionAsyncWhenGranting` 来自 master 新增路径，未在上述稳定标签中发现，作为 RS06 场景依据。WASM 使用有界异步等待，不移植 JVM 线程池。
+
+- [Resilience4j 的 Spring 配置](https://resilience4j.readme.io/docs/getting-started-3) 的业务入口参照 [RetryAspect.retryAroundAdvice](https://github.com/resilience4j/resilience4j/blob/f1c3be8e79d09c70d457b2f89c3f89d03f1b5720/resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/retry/configure/RetryAspect.java#L104-L119) 与 [RetryConfigurationSpringTest.testAllCircuitBreakerConfigurationBeansOverridden](https://github.com/resilience4j/resilience4j/blob/f1c3be8e79d09c70d457b2f89c3f89d03f1b5720/resilience4j-spring6/src/test/java/io/github/resilience4j/spring6/retry/configure/RetryConfigurationSpringTest.java#L52-L88)。具名策略取自闭合装配图，方法只接一个重试所有者，用户 Options 覆盖默认。RS14 验收时，默认最多三次，显式两次，开路后零次。

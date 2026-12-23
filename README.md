@@ -2,10 +2,11 @@
 
 为 C# WASM AOT 设计的 Spring 式企业框架。Cloudflare 优先，公开模块可独立引用，服务装配、代理、映射与诊断尽量前移至编译期。这里存放可审阅的设计、证据与测试条件。功能实现进度不能由文档数量推断。
 
-**[完整设计与阅读顺序](docs/framework/README.md)** · [53 个项目的直接依赖](docs/framework/packages.tsv) · [28 个联合用例](docs/framework/gates.tsv) · [9 条端到端路径](docs/framework/flows.tsv) · [当前阶段](CURRENT-PHASE.md)
+**[完整设计与阅读顺序](docs/framework/README.md)** · [59 个项目的直接依赖](docs/framework/packages.tsv) · [31 个联合用例](docs/framework/gates.tsv) · [13 条端到端路径](docs/framework/flows.tsv) · [当前阶段](CURRENT-PHASE.md)
 
 | 目标 | 阅读路径 |
 | --- | --- |
+| 新建应用并落一笔订单 | [Boot](docs/framework/boot.md) → [Repositories](docs/framework/repositories.md) → [Data](docs/framework/data.md) → [Sqlite](docs/framework/sqlite.md) |
 | 独立实现底层装配 | [Core](docs/framework/core.md) → [Aop](docs/framework/aop.md) → [Generators](docs/framework/generators.md) → [Analyzers](docs/framework/analyzers.md) |
 | 同一 DTO 走不同传输 | [Serialization](docs/framework/serialization.md) → [Rpc](docs/framework/rpc.md) → [Http](docs/framework/http.md) / [SignalR](docs/framework/signalr.md) |
 | 判断一次写入能否安全重试 | [Sqlite 增量](docs/framework/sqlite.md) → [原始 jOOQ 合同](docs/sqlite/README.md) → [Reliability](docs/framework/reliability.md) → [Execution](docs/framework/execution.md) |
