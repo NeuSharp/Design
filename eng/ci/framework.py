@@ -105,12 +105,18 @@ def impact(changed, data):
 
 
 def flows(gates):
-    rows = table("flows.tsv", "id gates name fixture cut assertion recovery")
+    rows = table("flows.tsv", "id owner gates name fixture cut assertion recovery")
     require(distinct([r["id"] for r in rows], "flows") == {f"E{i:02}" for i in range(1, 23)},
             "Scenario roster")
     covered = set()
+    owners = {g["id"]: g["owner"] for g in gates}
+    leads = ("aop reliability rpc integration harness providers wasm execution ci boot repositories "
+             "data boot data boot http reliability sharding scheduler mcp management migrations").split()
     for row in rows:
-        covered.update(distinct(row["gates"].split(","), row["id"]))
+        cases = distinct(row["gates"].split(","), row["id"])
+        require(row["owner"] == leads[int(row["id"][1:])-1] and
+                row["owner"] in {owners.get(k) for k in cases}, "Scenario lead " + row["id"])
+        covered.update(cases)
         require(len({row[k] for k in ("fixture", "cut", "assertion", "recovery")}) == 4,
                 "Incomplete scenario " + row["id"])
     require(covered == {g["id"] for g in gates}, "Unknown or unreachable gate")
@@ -118,6 +124,14 @@ def flows(gates):
     require({"F02", "F09", "F10", "F17"} <= by_flow["E02"], "Missing rollback prerequisite")
     require({"F11", "F19", "F23", "F24"} <= by_flow["E05"], "Missing recovery prerequisite")
     for flow, required in {
+        "E01": "01 02 03 04 05 06 07 08 21 28",
+        "E02": "01 02 09 10 16 17 18 28",
+        "E03": "01 04 05 12 13 14 15 21 28",
+        "E04": "05 10 16 17 18 19 20 36",
+        "E05": "01 05 11 15 17 19 22 23 24",
+        "E06": "03 06 10 11 18 21 25",
+        "E07": "07 08 09 13 25 26 28",
+        "E08": "16 17 19 20 23 24 28",
         "E10": "29 01 02 03 04 12 13 21 25 28",
         "E11": "31 29 30 06 09 10 16 17",
         "E12": "30 09 10 17 19 24 31 35",

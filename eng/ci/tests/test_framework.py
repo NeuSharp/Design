@@ -110,6 +110,17 @@ class Framework(unittest.TestCase):
             with patch.object(fw, "table", return_value=altered), self.assertRaises(ValueError):
                 fw.flows(self.gates)
 
+    def test_providing_a_contract_does_not_assign_the_business_scenario(self):
+        rows = fw.flows(self.gates)
+        self.assertFalse(any(r["owner"] == "core" for r in rows))
+        for scenario, owner in (("E01", "aop"), ("E02", "reliability"), ("E03", "rpc"),
+                                ("E05", "harness"), ("E18", "sharding")):
+            row = next(item for item in rows if item["id"] == scenario)
+            self.assertEqual(row["owner"], owner)
+            wrong = [{**r, "owner": "core"} if r["id"] == scenario else r for r in rows]
+            with patch.object(fw, "table", return_value=wrong), self.assertRaisesRegex(ValueError, "Scenario lead"):
+                fw.flows(self.gates)
+
     def test_gate_roster_invalid(self):
         for delta in ({"participants": "core,typo"}, {"id": "F02"},
                       {"participants": "ai,harness"}, {"owner": "aop"}):
