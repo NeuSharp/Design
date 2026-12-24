@@ -189,6 +189,12 @@ public sealed class JobHistory {
 
 只可回放已提交的调度元数据。04 不包含业务输入、等待回复或结果，不能重建完整 06、复跑步骤或重发意图。恢复依次核对 06、0b、被引用的 03 与仍在等待的 0c，损坏隔离，历史不得填补缺失证据。步骤依赖由同一 Job 的 Advance 或受信号约束的 Wait 表达。正向 A、B 已完成，C 发起补偿后先执行 undoB，确认后才运行 undoA。反向 Wait 的有效 Signal 使同一反向步骤再次可领取，保留 compensating 和 reverseOrdinal，不能误走 C。B 的补偿位和新游标同批提交，重放此前事件不改变位图。反向失败进 NeedsReview，禁止用正向 Retry 跳过。取消有未决意图时先核实终局，绝不暗中触发补偿。补偿若需外调，同样用独立稳定 Effect.Key 和 Outbox。
 
+### 普通任务启动操作的核验
+
+对普通 IJobScheduler.StartAsync，含 EX32 的工作投递，可信宿主先绑定原租户和工作分区，再核验原始请求和当前读取权限。创建事务用 `new Operation("execution.start", request.JobId, JobWire.EncodeRequest(request))`，与初始 Job、首事件及状态行一起提交，响应为 JobWire.EncodeView 的初始 09。保持原 Due，不包含传输 receipt 或重试时间。调度器保留的周期键走 AdvanceAsync 专用事务，不套此操作。
+
+授权恢复者在相同 IAtomicStore 调 LookupAsync，用完整原始 01 而非重建当前请求。Duplicate 且响应为同 JobId、Revision=1 的初始视图只证明受理，必须另读现态和停机事实。Conflict 为异帧，报 execution.conflict 并隔离；null 仅说明此刻没有可见凭证；响应损坏、未决或存储不可达均不证明未执行，不得释放旧槽。调度身份不得向不受信调用者提供查重接口。
+
 ### EX32 · 冷启动和多个 Worker 投递
 
 ```csharp

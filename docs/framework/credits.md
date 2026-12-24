@@ -84,9 +84,27 @@ CreditLedger 先检查 context.ThrowIfStopped(clock)、身份、命令类型及�
 
 1. **先锁定请求和报价。** 一个租户的受信入口共用同一持久登记分区，防止两个 Hub 分别放行。商业 Operation 等于 Parallel 的 `H("op",TenantId,RunId)`。H 将每个参数写成 u32 大端字节长度跟原字节，依次串接后求 SHA-256 的 64 位小写十六进制，字符串用严格 UTF-8，数字用无前导零十进制 ASCII。应用在同一 IAtomicStore 提交中用 expectedVersion=0 写 `billing.run / RunId` 和 `billing.op / Operation`，两者互指。冻结完整 CreditWallet、Operation、租户、原授权主体与业务 Hub、Parallel 规范请求原字节、布局摘要、已核验前序及保留权、报价版本、账期、最大额和依据。按规范字节计算 Request 摘要并保留原文。双向一一绑定，业务入口来源可不同，但主体、业务 Hub、钱包或其他冻结内容变化即冲突。同值重投只能查询原流程。只有该分区获准用受信运行身份提交对应的 ParallelRequest，外部入口不得绕过。
 2. **按缺失部分报价。** 发起前核验冻结来源树与已发布前序，依据相同布局、完整范围和逐层摘要证明计算可复用的原始逻辑叶。按源阶段分别计数，同一叶被物理拆开仍计一份。空快照、确认全复用直接记 Free，走控制准入和运行登记，账本调用为零，不构造 Maximum=0。部分复用只报未命中项，非零报价按批准上限 ReserveCredit。无可核验前序不得擅改为全额付费。暂不能确定命中数时仅允许采用用户已明确接受的上限，最终按封口事实取实扣，超上限暂停并核对。若启动后才证实全复用，同一 Started 以 SettleCredit(原键,0,证明) 归还全额。
-3. **控制尝试只负责启动一次运行。** 正额先确认预扣。无论是否 Free，应用均以单独持久化的控制 Demand 调 ICapacity.RequestAsync，Key=`H("control",Operation,控制尝试序号)`，序号从 1 起，不与分片 AttemptId 混用。固定受信分区、地区、一个槽、子请求上限和原截止。先记 Granted 的 Permit，只有本次 ICapacity.StartAsync 赢得 Running 且 Error=null 才继续。正额由原主体执行一次 StartCredit，确认首次 Started 后才凭当前控制票的 Key、Fence、期限及控制行旧版本，排他提交启动意图再调 IParallelRuns.StartAsync。Free 仅跳过账本两步。禁止持有跨组件事务或在持票期间轮询等待。控制调用确认停止、迟到旧发送已隔离即归还该票，不等作业完成。控制票核销获证后才开放分片，应用的 IParallelCatalog 在此之前不授权 dispatch。IParallelPolicy 仅为各物理尝试单独领票、启动和核销，不访问账本。不存在首个分片时仍有控制入口，分片重试不得重复商业启动。
-4. **核对中断。** 对未启动的治理申请按原 Demand 撤排，对已启动且确停的控制尝试用原 Permit 归还，未知按治理契约核对。StartCredit 丢回复时，先查 ReadCredit 的 Hold、原业务登记和在途执行者，核实当前仍是同一笔 Started，禁止重放直接派发。原控制尝试可证明已隔离且没有启动意图时，才可用新控制尝试接管并按旧版本排他登记，沿用首次 Started，绝不再次启动账本。若已有启动意图则核对原 `parallel.start` 操作及 IParallelRuns.GetAsync。已受理只续原 RunId，明确未执行且旧执行者不能再发送时才可按原请求恢复。拒绝、查空和超时均不足以证明未执行。不能证实时保留冻结额和未决状态。
+3. **控制尝试只负责启动一次运行。** 正额先确认预扣。无论是否 Free，应用均以单独持久化的控制 Demand 调 ICapacity.RequestAsync，Key=`H("control",Operation,控制尝试序号)`，序号从 1 起，不与分片 AttemptId 混用。固定受信分区、地区、一个槽、子请求上限和原截止。先写 Granted 的 Permit 和 GateStarting 阶段，只有本次 ICapacity.StartAsync 赢得 Running 且 Error=null 才可继续。正额且仍 Held 时先按下文条件写入 CreditStarting，取得唯一首次发送权后才允许原主体调用 StartCredit。确认首次 Started 后凭当前控制票的 Key、Fence、期限及控制行旧版本排他登记 Dispatch，再调 IParallelRuns.StartAsync。Free 从 GateStarting 直接登记 Dispatch。禁止持有跨组件事务或在持票期间轮询等待。控制调用确认停止、迟到旧发送已隔离即归还该票，不等作业完成。控制票核销获证后才开放分片，应用的 IParallelCatalog 在此之前不授权 dispatch。IParallelPolicy 仅为各物理尝试单独领票、启动和核销，不访问账本。不存在首个分片时仍有控制入口，分片重试不得重复商业启动。
+4. **区分已取得治理许可和已取得商业启动权。** 先强读原控制行及原动作回执，ICapacity.CheckAsync 只接受原池、原代、原 Demand。Running/replay、Blocked 均不赋予派发权，禁止在旧票上补启动。未启动的申请按治理协议撤排。已启动的控制尝试必须先封闭旧入口，包括延迟回调，确认已接收的调用均已停止，才用原 Permit 归还。归还失联按 [治理核销证据](governance.md) 处理。核销事实和钱包事实分别取证，不能以过期、查空或容量已退证明未收费。下文给出两类接管路径。
 5. **只核销成功封口。** 强读同一运行的 ParallelView，要求 State=Published、Result 非空、Completed=Total、0≤Reused≤Total，核实冻结请求、最末 Revision、结果根和对应复用证明。按 `Total−Reused` 个未复用原叶及原报价计算，不能按 Job、归并、重试或 CPU 次数计价。持久登记原证明与结算命令后才按原键 SettleCredit，丢回复核对原回执，禁止重做运行。失败或取消经排空并确认没有交付且不能再发布，才可 ReleaseCredit。未决、暂停、凭据矛盾均保持冻结。Free 无终局账本命令，若实际存在未报价的工作则隔离核对，不追加收费。
+
+#### E25 两次条件更新与接管证据
+
+`billing.run` 是唯一可推进的业务记录。所有授予发送权的提交按控制行预期版本 Put，并用 RequireWindow 限于本票原截止前。阶段数据固定控制序号、Demand、Permit、冻结请求引用、待发动作与已验凭据。每次动作按 `billing.<动作>` 和 `H(动作,Operation,控制序号,旧版本)` 独立查重，保存稳定请求原文。截止、Fence 和下次核对时间是执行前提，不进稳定请求。只有本次确认 Committed 的写者能执行所登记的那一次调用。Duplicate、冲突、未知、外层未确认只核对。对同一版本并发的不同动作由版本条件裁决。
+
+| 原状态和强读证据 | 恢复操作 |
+|---|---|
+| 治理 StartAsync 回执丢失，仍是 GateStarting | 以 GateStarting 的版本 CAS 转 Closing，与旧执行者转 CreditStarting 或 Free 转 Dispatch 竞同一行。前者成功即阻止迟到响应再取得权利。若输，强读新阶段，不能宣称未发。封闭旧票、确停并核销后，核对原保留仍为 Held、未获商业发送权且无启动意图。只有确认所有旧调用均未发送 StartCredit、无在途及无延迟派发可能，才在一次提交中插入不可改的 `billing.unsent / 旧控制Key`（初版 1，含操作、序号、旧票、封口、停机、核销和未发证明）并将原控制行转 RetiredHeld。Free 仅核实未派发，无钱包访问 |
+| RetiredHeld 且业务授权仍在 | 两个恢复者以同一旧版本 CAS 登记下一序号、全新控制 Key 与 Demand，只有胜者申请。重新获票并记录 GateStarting。只有新票首次 Running/null、复核原 Reserved 内容和 Held，且在同一提交 RequireVersion 校验上一代 unsent 证据、按控制行版本转 CreditStarting 成功，才取得**首次** StartCredit 发送权。不得重新预扣。核对必须覆盖整个前代链，不能以一次 Held 查询替代未发证明 |
+| CreditStarting 已经登记 | 该次 StartCredit 可能已在途。禁止仅据 Held 换票发送。必须首先隔离旧执行者并核实全部发送证据。只有独立证明确未发送、旧票已封闭确停且核销、原单仍 Held、无派发意图时，才可按上行相同证明协议退到 RetiredHeld。已证实拒绝且无履约可能时按原键有证释放。未知保留复核 |
+| 已证实同一笔 Started、没有 Dispatch | 原控制尝试已封闭、确停且核销后，可按旧版本登记新控制尝试。获准后沿用已核实的首次 Started，直接竞争 Dispatch，不再调用 StartCredit。已终局的保留不得派发 |
+| 已有 Dispatch | 按 [Parallel](parallel.md) 的查证整场启动契约，在原控制分区对 `parallel.start`、同一 RunId 与原规范字节做 IAtomicStore.LookupAsync。Duplicate 须核对 OperationId 并由 IParallelRuns.GetAsync 验当前视图，已受理只续同一 RunId。null 不能自行证明未执行。明确未受理、在途已排除且旧执行者已隔离并核销时，才可取得新控制票并按旧版本恢复同一条派发意图。禁止新建运行键、预扣或再次商业启动。未能证明则保持未决 |
+
+#### E25 没有作业或重投时的发现
+
+首次双向登记时 `billing.run` 的 DueUnixMs=当前可信 UTC 毫秒。每个非终态包括申请、GateStarting、Closing、RetiredHeld、CreditStarting、Dispatch、受理、票据核销、运行中、待核、结算和交付确认，都在**同一笔**阶段提交中写下一次核对时间，默认 `checked(now+1000)`，治理明确要求更长等待时取更迟者。不得越过可表示范围，不能调度时拒绝提交并保留原到期记录。仅当费用或 Free 决定、业务结局、交付或无效果证据、所有占用与未决都已核清，才以终局 CAS 将该行 due 清空。静态反向索引和不可改证明无需到期时间。不得在提交后另发消息填补空 due。
+
+应用按受信租户与控制分区清单，在宿主冷启和独立周期触发时扫描，不能依赖作业、业务重投或尚未设置的 alarm。每轮固定 through=本轮可信时间，第一页 DueAsync，后续 DueAfterAsync，按 (DueUnixMs,Id) 升序每页至多 32 条。逐项强读当前版本、授权与阶段后按上述条件更新。并发输家不派发。缺证时保留待核与下一到期时间。页处理后持久保存本轮 through 和末项原游标，空页或不足一页结束并清游标，下轮必从头补扫。中断重复页无害，游标只用于发现。超出单次预算则下次从上次已处理项续扫。每个租户独立推进。查询失败不当作空页。周期扫描须有独立部署的可靠触发器，启动前验证其能覆盖全部受信分区。
 
 ### 持久格式与错误
 

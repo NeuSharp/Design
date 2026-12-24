@@ -121,6 +121,21 @@ ICapacityStore 在同一个串行事务中读取完整页和可信 Unix 毫秒�
 4. 占用等于 Granted、Running、Blocked 的 Slots 和 Subrequests 分别求和。目标从 InitialSlots 起，永不超过 HardSlots。Finish 两参等于 Neutral。仅一次真实归还可提供压力样本，来源限受信宿主。收到明确超限 Overload 时 `target=max(1,target/2)` 向下取整并清连续成功值。Healthy 在归还前槽占用达到目标且仍有排队时累计，连续四次后 `target=min(HardSlots,target+1)` 并清零。其他 Healthy 和 Neutral 清连续值。降载只暂停新授予，旧许可保留至结束或到期。目标低于全部候选需求而无可用样本时，等待项会到期，业务须在下一次独立尝试拆小工作或排空后调换策略。禁止靠虚构成功回升。
 5. 决策取推进后的状态。获准时返回 Permit，Running 和 Blocked 也带原票便于核对。仅本次 Start 赢得转换返回 Running、Error=null。已开始项的任何其他查询、重复 Start、Cancel 返回 Running/replay。Blocked 对应 blocked。Retired 的重复 Request 或 Start 为 retired，成功归还、撤销及其重放为 Retired/null。Waiting 与 Denied 均无票。Waiting 按租户或池窗耗尽优先返回 rate，RetryAfterMs 为到下一窗的距离，其他情况为 waiting/100。Denied 在记录满、队列满时分别为 records/100、queue/100。仅此四种状态错误 Retryable=true，其他 RetryAfterMs=0。Retryable 只表示背压可能解除。保留排队的 Waiting 可在下一事件用原 Demand 调 Request 推进，加入 0..50ms 非负抖动且不越过原截止。明确 Denied 的物理尝试终止，获准重试须另登记新尝试。在线请求用 429 表达受限，排队工作由持久调度器记录下次时间，不在 Worker 睡眠。拒绝后不能降级为直接执行。
 
+### 两槽如何从限流中恢复
+
+GV01 的基线先让 A1、A2 运行，A3、A4、B1 按序等待。失联的 A2 到期后仍在目标运行。Check(A2) 只把它改为 Blocked。在 A1 停止前，让 B1 的同一份申请再次到达，若收到 Granted 就立刻调用 Start 并记录目标是否开始。正常结果仍为 Waiting。若实现错误地在过期时退槽，B1 会因为这次 Request 取得新票，目标端实测 A1、A2、B1 同时运行。仅检查 A2 的状态或先归还 A1 都不足以复现这项超额。
+
+E24 第一轮由应用保留排队位置。A1 确停，重复 Neutral 归还只授 B1 一次。B1 明确遭下游拒绝，确认停止并报告 Overload，目标从 2 降到 1。B2 是 B1 的唯一后继尝试，按持久延期到时入队，保留原商业操作键并使用新治理 Key。A2 核清后以 Neutral 归还，A3 获准，随后补 A5 和另一个独立请求 B3。此时两租户的等待队列分别为 A4、A5 和 B2、B3。
+
+| 已实际启动并完成的项 | 归还前等待总数 | 本次 Healthy 后的连续值和目标 | 下一张票 |
+|---|---|---|---|
+| A3 | 4 | 1，目标 1 | B2 |
+| B2 | 3 | 2，目标 1 | A4 |
+| A4 | 2 | 3，目标 1 | B3 |
+| B3 | 1 | 0，目标 2 | A5 |
+
+四次归还前均占满一槽。中途跨窗只重置授予次数。A5 最后启动并以 Neutral 归还。恢复的目标是 2，剩余需求只有一项，不能把此时的实际占用 1 误读为恢复失败。若缺 B3，第四个完工者改为 A5，归还前等待为零，目标保持 1。第二轮独立运行 [Parallel](parallel.md) 的逐尝试策略，已撤排的尝试不保留上述位置。
+
 ### 满表、失联和跨截止核对
 
 应用在首次调用前持久绑定原池、策略代、租户、主体、完整 Demand 及物理尝试号。先登记发送意图，再允许对应一次调用，逐次保存已知结果。关闭尝试时先用原版本 CAS 禁止新的申请和派发，核对尚未获得结论的发送。崩溃后保留同一记录，迟到者不能再从旧阶段取得启动权。未核清不得换策略代或迁池。

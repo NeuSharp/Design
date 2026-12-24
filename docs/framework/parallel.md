@@ -188,6 +188,23 @@ jobs 模板选中 Parallel.Execution 后，在应用源生成一份 `[JobStep("p
 * BaseRunId 必须指向同租户、同授权数据域、同布局且 Published 的前序，不能指向自己。两份源树同形时成对比较已核验的范围与摘要，相等即引用整棵旧子树并固定保留权，不读取其原行。不同只下钻相异子树。脏叶用新状态整体替换旧状态，等价于撤回旧贡献再加新贡献，完全删除的组也必须消失。没有逆运算的规则仍正确。行数变化时重新生成源分片，逐个完全匹配范围与摘要才复用。后继对规范化前驱输入做同样检查，不能按旧桶号直接复用。缺前序授权或清单损坏报 parallel.base，重新全量须新请求且省略 BaseRunId。重放相同运行不会再次累加。
 * 控制面为每组保存预期子位掩码、已接收掩码、各子修订和目录根。逐位 CAS，重投同位同证据无变化。全部预期位齐且上游版本一致才使父就绪。未齐的最小区间起点是本阶段的完成水位，后面的完成不能填洞。跨层结清按目录区间与掩码校验，禁止仅按已完成数量或队列空闲判断。长流以一串已封口快照递进，下一运行显式指定前序，迟到修正另建一版，禁止改写已发布窗口。
 
+## 应用可核验的启动与停止
+
+**查证整场启动。** 每套部署的受信路由按租户和 RunId 唯一绑定控制分区，分区在原储存命名空间内保持独占，迁移时先封写再完整搬迁。固定部署与权限分区由该存储实例和原租户共同限定，规则版本由已授权的原布局摘要限定。提交和恢复都用同一原始请求，IParallelCatalog.AuthorizeAsync 分别校验 start 或 recover，并在读取前重验 read。部署不得把同一租户的一个 RunId 发给两个可写分区。任何路由变更先按原登记强查。
+
+StartAsync 同一事务保存 Planning 与操作 `new Operation("parallel.start", request.RunId, bytes)`。bytes 依次为 b=1、s 原 TenantId、s 原 ParallelPlan.Digest、d 上文运行请求，响应为 s OperationId。获授权的组合宿主在原控制存储调用 IAtomicStore.LookupAsync，普通应用只用 IParallelRuns。Duplicate 必须校验响应并 GetAsync 读当前视图，重放同 Start 也读现态。Conflict 报 parallel.conflict 并隔离。null 时若原提交仍可到达则继续核对，只有排除在途、仍有排他启动意图和有效授权才可同请求再送。无操作凭证却已有运行、回执损坏、PendingParent、Unknown、不可达都保留待决，不放行分片、退款或改键。未授权请求和未知运行读统一 parallel.forbidden。
+
+**取消与拆分的外部断言。** F40 夹具在受信队列出口保留解码 JobRequest 的 JobId 和完整原帧，用 GetAsync 读最新运行 Revision。对同一 [0,50) 未封口叶，Cancel 传 null，Split 传该 JobId。按当前版本调用 ChangeAsync，过时一律 parallel.stale，重新读取后按以下裁决。每档另起运行，不用内部表做夹具接口。
+
+| 发出命令的时点 | 控制端应看到什么 | 何时可以继续 |
+| --- | --- | --- |
+| 已送且 Job 已建，尚无物理尝试 | 先停止原任务，以原 execution.start 和终止版本经 SealAsync 确认，无治理票可还 | 独立 stopped 核销控制槽一次，未确认受理保持待查 |
+| 已开工，或写块后尚无 done | 冻结旧 Job，停机事实不全仍占用，旧块不可见 | 控制票与分片票分开。实际运行票核销一次，stopped 只清自己的一槽 |
+| 有 done 但控制端未接受成功 | 冻结与回报按同一任务版本竞争。冻结先赢时留原报告供核销，不记父位 | 不另发 stopped。带策略按胜出 AttemptId 和原报告核销，无策略确认停机后随报告核销 |
+| 已承认成功 | Split 对已成功叶报 parallel.stale，不再拆分。Cancel 仍可在发布前禁止发布，不能撤回已发布结果 | 只结清原有票据，重放不二次归还 |
+
+取消须等全部未决结清才转 Cancelled，绝不启动子任务。拆分只有在旧任务核销后才可登记 [0,25)、[25,50) 两个新 Job 并按预算获新票，旧代迟到不补父位。
+
 ## 控制、投递与恢复
 
 **归属和持久表。** 每个运行由一个已授权的控制分区持有发布权。不同运行可在不同分区，作业的计数、租约与输出分散到已登记的工作分区。IParallelCatalog.AuthorizeAsync 依据当前已验证主体、租户、部署和原始业务授权校验 start、read、change、plan、dispatch、work、report、recover 权限，返回唯一同版计划。服务身份只可代表原已批准分区。未知运行与无权读取统一 parallel.forbidden。每次跨区调用重新验权，消息中的租户、摘要或对象名都不是授权凭据。所有 Cell 使用 [Reliability 原子语义](reliability.md)，同租户使用以下 Area。字段按表内顺序，枚举取 b，布尔仅 b=0/1。版本由 Cell.Version 提供，计时由 Cell.DueUnixMs 提供。持久值前置 b=1，除请求与布局外不在业务请求中写入可变时钟。
@@ -246,7 +263,7 @@ OperationId=H("op",TenantId,RunId)。工作描述取 d 请求、s 布局摘要�
 
 [Usage](usage.md) 的 ResourceAttempt 按实际物理调用登记。批次 invocation 使用独立操作号和尝试号，另存批次与各项的多对多关联，只计一次整批 CPU。分片不能充当上游 Worker、队列投递或其他同批项的父。只有分片实际发起的下游调用才把它登记为父，每次对象、SQL 或队列调用独立取号，重投计量回执复用原号和原时间。保留失败与未采用的计算，业务字节、行数、耗时均不能推算收费 CPU。
 
-组合应用按 [Credits](credits.md) 在启动整场运行前，用已授权的 InspectAsync 对照前序根，固定快照、布局、保留权与报价。商业 Operation=OperationId。控制尝试为 H("control",OperationId,序号)，从 1 起。正额报价预留后，只有首次获准的控制尝试可对整场发起一次 StartCredit，确认首次 Started 后按控制行旧版本、原票与截止排他登记运行启动意图，才允许提交 parallel.start。失联核对原商业操作与启动意图，重放 Started 不赋予二次启动权。控制调用确停并封口后立即归还控制票，随后才放行分片。分片策略只负责物理配额，不调用商业账本。
+组合应用按 [Credits](credits.md) 在启动整场运行前，用已授权的 InspectAsync 对照前序根，固定快照、布局、保留权与报价。商业 Operation=OperationId。控制尝试为 H("control",OperationId,序号)，从 1 起。正额报价预留后，只有取得商业首次发送权的控制尝试可对整场发起一次 StartCredit。若启动许可丢回复且钱包仍 Held，必须先封旧写权、核清旧票、证实未发商业启动，才允许下一控制代按版本竞争首次发送权。确认首次 Started 后按控制行旧版本、原票与截止排他登记运行启动意图，才允许提交 parallel.start。失联核对原商业操作与启动意图，重放 Started 不赋予二次启动权。控制调用确停并封口后立即归还控制票，随后才放行分片。分片策略只负责物理配额，不调用商业账本。
 
 Published 后 Total−Reused 是净新增逻辑源叶数。首次报价已证实空快照或全复用且按约定为 Free 时，零账本请求、一次控制启动、零数据票；全部复用直接引用已封存结果，不派发虚拟归并。已按获准正额上限启动，封版时才确认全命中则用同一 Started 执行一次 `new SettleCredit(operation, 0, proof)`。其他已启动履约按冻结报价结算一次。无付费组合时没有商业依赖。
 

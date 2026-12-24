@@ -38,6 +38,6 @@ F36	scheduler	scheduler,execution,reliability	从 UTC 声明算出到期槽并�
 F37	batch	batch,execution,reliability	读入 101 条，按 50 条一页执行变换与写入。在持久组合第二页提交前中断进程	正常页长为 50、50、1，中断只承认首批 50 条，旧持有人不能修改进度
 F38	mcp	mcp,ai,harness	读取分页工具目录并批准一次固定调用。替换已批准 schema，或追加一页同名工具	漂移和重名均零调用，同一授权和定义只发一次，拒绝隐式续调
 F39	management	management,cloudflare	安装只读管理客户端并通过受控传输读取清单。令下一页重复游标，再尝试装配至 Worker	分页循环终止，写请求为零，Worker 清单没有管理端依赖
-F40	parallel	parallel,execution,reliability,messaging,cloudflare,providers,core	三片按 2、1、1、0 到达，第二片丢确认。重开后只改第 51 行金额	一片一个胜出结果，首版总和 5151，次版 5161。拒绝旧代发布，旧结果仍可读
+F40	parallel	parallel,execution,reliability,messaging,cloudflare,providers,core	两槽先发 0 和 1，报告按 1、1、2、0 到达，首次 1 已核销后丢确认。重开后只改第 51 行金额	一片一个胜出结果，首版总和 5151，次版 5161。拒绝旧代发布，旧结果仍可读
 F41	governance	governance,resilience,cloudflare,core	两个租户共享两槽，单键并发申请并启动。断开一项执行，重开控制对象	每代至多启动一次，未证实停止仍占槽。归还只生效一次，另一租户有界前进
 F42	credits	credits,core,cloudflare	两个 Hub 共用 100 Credits，各争 80。成功一方实扣 60，结算后丢确认并重启	只准入一笔，余 40。重放不能重复扣费，未决不可盲退，独立商户余额不变
