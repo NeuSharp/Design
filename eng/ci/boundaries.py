@@ -62,6 +62,13 @@ sqlite tool Sqlite.Tool:-
 streaming portable Streaming:Core
 testing testing Testing:Core
 usage portable Usage:Core Usage.Pricing:Core,Usage
+credits portable Credits:Core
+credits bridge Credits.Cloudflare:Core,Credits,Cloudflare.Runtime
+governance portable Governance:Core
+governance bridge Governance.Cloudflare:Core,Governance,Cloudflare.Runtime
+parallel portable Parallel:Core
+parallel bridge Parallel.Execution:Core,Parallel,Execution,Reliability,Messaging Parallel.Cloudflare:Core,Parallel,Parallel.Execution,Cloudflare.Runtime,Messaging,Messaging.Cloudflare,Providers,Providers.Cloudflare,Execution,Reliability
+usage bridge Usage.Cloudflare:Core,Usage,Cloudflare.Runtime
 validation portable Validation:Core
 """
 

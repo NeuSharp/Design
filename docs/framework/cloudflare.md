@@ -237,7 +237,7 @@ public sealed class CfPortException(string code, Submission submission) : Except
 }
 ```
 
-**对象端口。** 上述声明只在 Runtime 定义，云模块实现桥，[Providers](providers.md) 消费。Supports 按 Ordinal 精确识别 `range`、`section`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，其他值为 false，查询不派发。创建另需 ICfR2Create 和 put、abort_before_commit。Head/Get 的 null 只表示缺失，条件不符返回 CfRead(全长元数据,null)，命中交出调用方独占释放的非空 body。仅在同一次 Get 已排除缺失与条件失败并确证请求区间与对象无交集时抛 `CfPortException("cloudflare.range", Submission.NotSubmitted)`。不得 HEAD 探测或解析错误文本，桥不能区分时关闭 range。尾部可截短，Size 始终是全长。List 只在 Truncated 为真时给出非空原生 Cursor。
+**对象端口。** 上述声明只在 Runtime 定义，云模块实现桥，[Providers](providers.md) 消费。Supports 按 Ordinal 精确识别 `range`、`section`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`、`multipart`，其他值为 false，查询不派发。创建另需 ICfR2Create 和 put、abort_before_commit。Head/Get 的 null 只表示缺失，条件不符返回 CfRead(全长元数据,null)，命中交出调用方独占释放的非空 body。仅在同一次 Get 已排除缺失与条件失败并确证请求区间与对象无交集时抛 `CfPortException("cloudflare.range", Submission.NotSubmitted)`。不得 HEAD 探测或解析错误文本，桥不能区分时关闭 range。尾部可截短，Size 始终是全长。List 只在 Truncated 为真时给出非空原生 Cursor。
 
 GetAsync 和 BeginAsync 的 ifMatch=null 为无条件，非空严格采用 CF17 的无引号标签语法，星号、空串等非法值在派发前报 cloudflare.invalid / NotSubmitted，通过后原样传 etagMatches，BeginCreateAsync 要求同一次 put 的 If-None-Match: *。上传交给调用方串行写入并释放。每次写入非空且至多 65536 字节，累计不能超过声明长度。首个非尾片启动 put 并等待写入背压，**保留恰好达到声明长度的整片副本**，仅在 Complete 时送尾、关闭并等待该 put。单片与零长度的 put 也推迟至 Complete。长度不符拒绝完成。Open 退出用 Abort 丢尾、中止并等待已有 put，Dispose 兜底且不重复中止。成功返回对象元数据。
 
@@ -254,7 +254,7 @@ GetAsync 和 BeginAsync 的 ifMatch=null 为无条件，非空严格采用 CF17 
 3. Vars 和 Secrets 按互斥静态清单区分，合法缺失返回 null，错类别拒绝。KV 读空数组与缺失分离，TTL 最少 60 秒，过期和失效只声明最终一致。模型、Gateway 和向量索引使用部署名白名单，消息负载只携带业务数据。实现包的 `RuntimeBindings.Ai(CfAi? model, IReadOnlyDictionary<string,CfVectorizeIndex> indexes)` 返回 `ICfAi`，复制按 ordinal 唯一的索引映射，借用绑定且只活到本次调用结束。RunAsync 仅使用模型绑定，QueryAsync 仅按精确别名选取 Vectorize 绑定。请求的绑定缺失直接报 cloudflare.unsupported，别名不在清单则报 cloudflare.denied。[CfAi 公开方法](https://github.com/sebastienros/SharpFlare/blob/1563d5dfddf7e2db95367013ff80c7eaae3db9f2/src/SharpFlare/Bindings/CfAi.cs#L68-L155) 不接受 Gateway 选项。gateway 非 null 时必须验证带 Gateway 参数的宿主桥已启用，否则在模型调用前报 cloudflare.unsupported，不能忽略配置改走直连。未开放的检索、Hyperdrive、TCP、AI Search、邮件及多媒体操作无默认绑定、无隐式公网替代。新增提供者以单独 operation、版本和能力测试进入。
 4. 队列按 bytes 精确快照。单条可复用 SharpFlare SendBytesAsync。批次需证明原始字节语义，不能把 RawJsonBody 当二进制；不满足时用单次 sendBatch 的薄桥，禁止改为多次发送。首投 Attempts=1，逐条仅允许 Open → Ack 或 Retry。每个原生批次只建一次投递状态和只读 Items 快照，重复取包装共享同一状态。Id 原样供 [Messaging](messaging.md) 作 ReceiptId，拒绝重复 ID、非严格 UTF-8、长度不在 1..512 字节或含 NUL 的 ID 及 Attempts<1。决定只收本批发布的 QueueItem 原引用，用 ReferenceEquals 找到原生项，不按 ID 或 record 值相等查找。先验归属、Open 和延时 0..min(86400,宿主上限)，失败报 cloudflare.invalid / NotSubmitted，状态不变。通过后原子占用决定再调用宿主一次，异常也不重新开放，立即中止批处理。返回成功前逐条决定，不依赖整批隐式 ack。Cron 时间来自事件，DO 只有一个 Alarm，设置替换旧值，缺失返回 null，唤醒后重新读取持久化任务。
 5. Workflow 的 Start、Status、Terminate、SendEvent 分别绑定 create、get 后 status、terminate、sendEvent。payload 传 `{v:1,base64:<标准带填充编码>}`，工作流定义必须显式接受该 schema，拒绝未知版本、重复字段、非规范填充或包含空白的编码，状态返回原字符串，未知状态按不可推进处理。不把 Worker 函数伪装成 [WorkflowEntrypoint](https://developers.cloudflare.com/workflows/build/workers-api/)。未证实桥存在时四项关闭。DO socket 使用休眠 API，保存最多 1024 字节的版本化会话引用。缺少 attachment 方法时仅允许专用宿主桥，经持久化与真实唤醒测试再开启。唤醒始终重新授权。
-6. SharpFlare 已有的公开方法优先。薄桥仅补绑定缺口，通过输入清单裁剪并以 `kx_cf_runtime_v1_` 前缀隔离导出。共享同一 Worker 时，与原数据库 companion 各注册一次，通过入口统一组合，禁止两方分别重写 shim。ABI、导出或能力不匹配即在调用前拒绝。[双工具链](wasm.md) 逐能力复测。
+6. SharpFlare 已有的公开方法优先。薄桥仅补绑定缺口，通过输入清单裁剪并以 `kx_cf_runtime_v1_` 前缀隔离导出。共享同一 Worker 时，与原数据库 companion 各注册一次，通过入口统一组合，禁止两方分别重写 shim。ABI、导出或能力不匹配即在调用前拒绝。[当前工具链](wasm.md) 逐能力复测。
 
 ### CF17 已知版本的回执分段读取
 
@@ -272,6 +272,93 @@ public interface ICfR2Section : ICfR2
 * 在同一个 [R2 get](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/) 中同时传 `{onlyIf:{etagMatches:expected.ETag},range:{offset,length}}`。SDK 不暴露原始选项或响应区间时由宿主薄桥在本次调用内完成。缺对象返回 null。已返回元数据且无 body 表示条件不成立，须核准键和有效元数据、确认标签已变，否则报 cloudflare.malformed。命中先逐项比对原始键、全长、标签和响应区间的 offset、length，再交给消费者唯一的 body。即使字节数正确也不能接受起点错误。错位、缺区间、缺元数据、同标签不同大小一律先关 body 再报 cloudflare.malformed。
 * 通用 `range` 依然要求能分辨任意合法请求的不相交结果。`section` 只接版本内的有效区间，两项不相互推导。未能取得结构化状态的已发异常按 cloudflare.transport / SubmittedUnknown 处理。禁止按文案将异常映射成越界、标签变化或缺失，禁止补 Head、改成整件下载或重发。资格失效只关闭依赖该操作的入口，基础回执元数据查询照常工作。
 
+### CF18 单个业务对象内的命令与回执
+
+配额池和钱包各有自己的 DO 类、命名空间及命令格式。例如应用在部署清单分别登记 GOVERNANCE、CREDITS，只给受信的调用 Worker 相应的私有命名空间。需要哪项就装哪项。两种业务都要在**同一对象的一次同步事务**内查重、更新本地记录、写回执。Runtime 只提供下列可移植端口，不解释键的业务含义。普通 Worker 和只用 alarm 的对象无需安装事务桥。
+
+```csharp
+namespace Kx.Cloudflare.Runtime;
+
+public interface ICfObjectRoute
+{
+    Task<byte[]> InvokeAsync(string objectName, ReadOnlyMemory<byte> command,
+        CancellationToken cancellation);
+}
+public interface ICfAtomicObject
+{
+    byte[] Transact(Func<ICfAtomicTransaction, byte[]> apply,
+        CancellationToken cancellation);
+}
+public interface ICfAtomicTransaction
+{
+    long NowUnixMs { get; }
+    byte[]? Get(string key);
+    void Put(string key, ReadOnlyMemory<byte> value);
+    void Delete(string key);
+}
+```
+
+宿主在 RuntimeBindings 增加两个 public 实例工厂 `ICfObjectRoute ObjectRoute(CfDurableObjectNamespace ns, string? locationHint = null)` 和 `ICfAtomicObject AtomicObject(CfDurableObjectStorage storage)`，沿用原七参登记、引用身份与调用代。前者只借调用 Worker 的命名空间，后者只借当前 DO 的 State.Storage。DO 仅用 [SQLite 后端的同步 KV](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)，不暴露 SQL、表、异步事务或数据库租约，不依赖 SQ-BRIDGE。每类独占其存储，不给同一存储注册第二个写入协议。Worker 不可远程取得存储实例。
+
+**路由。** `do.route` 和同槽 `body.read` 均须授权。objectName 和每个事务 key 分别匹配整串 ASCII `[A-Za-z0-9._:/-]{1,256}`，区分大小写，不当 URL 路径用。应用由已验证身份、域和固定分区规则生成对象名。command 与成功响应均为 0..262144 字节，含应用封套。调用端先复制有效切片，按审核的命名空间执行一次 GetByName，向该 stub 的固定 `https://kx.internal/v1/command` 发送 POST，CfFetchInit.BytesBody 传二进制，Content-Type 为 application/octet-stream。不跟随跳转，不透传外部 URL、头或凭据。DO 的 FetchAsync 只从授权的私有绑定接收，先查方法、目标、类型与长度，应用重新校验封套的来源、身份、授权、期限、版本、分区及操作标识。无法证明来源的共享入口不得启用。两端读流均有 262144 上限和一字节 EOF 探针。成功只收 200 和同一媒体类型，复制回复后关流并释放 response、stub。业务冲突、拒绝、重放由应用回执区分。未派发按原错误表，提交后断线、超限、截断、畸形或其他状态一律 CfPortException 加 SubmittedUnknown，结构错误用 cloudflare.malformed，其余用 cloudflare.transport。原命令不可盲发，业务用同对象同操作号强读核对。
+
+**事务。** `do.atomic` 只允许同步的 `storage.transactionSync` 包住一次 apply。入口先验调用代、资格、取消和非空委托。进入事务时采样一次宿主 Date.now()，要求 0..253402300799999 的精确整数，作为此次 NowUnixMs。绝不取客户端时钟，跨事务不承诺单调，业务按自身规则处理回拨。Get/Put/Delete 对应 `storage.kv.get/put/delete`，Get 缺失为 null，空值是非 null 的空数组，Put 当场复制字节，Get 返回独立副本，读己写，Delete 缺失无副作用。单值 0..65536 字节。每次最多 128 个读写删除操作，Get 命中与 Put 的值长度合计至多 1048576 字节，重复计入，键和回执另算。缺失读取和删除仍各占一次。使用 checked 计数。返回值非 null，按路由上限在退出前校验并复制。
+
+* 不准嵌套、并发、挂起、网络、闹钟或捕获 tx 延后使用。进入时登记子租约，返回或异常时立即清空。重入为 cloudflare.overlap，逸出为 cloudflare.expired。参数和额度越界为 cloudflare.invalid，宿主值类型或时间错误为 cloudflare.malformed。回调内部任一端口故障均标记本轮失败，即使业务捕获也令宿主回调抛出。退出前再验停止和资格。已证实回滚才给 NotSubmitted，保留原委托异常或原取消令牌。没能证明回滚、提交或应答时为 cloudflare.transport / SubmittedUnknown。业务拒绝若正常返回会提交之前的写入，故应先判定后写，需放弃写入就抛错。
+* Transact 返回只表示同步事务已正常退出。宿主将该结果直接封装为 CfResponse.Bytes，等待平台输出门放行，禁止在确认前另起外部副作用。调用 Worker 只有拿到有效应答才认定成功。实例被逐出后重开同名对象，恢复只读持久记录；跨对象、消息和对象存储的提交互不担保。
+* SharpFlare 0.2.1 已有 [GetByName](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/Bindings/CfDurableObject.cs#L87-L103) 和 [FetchAsync](https://github.com/sebastienros/SharpFlare/blob/88b9809fc8d9d5eebc8f53dede2d2a9756c38941/src/SharpFlare/Bindings/CfDurableObject.cs#L243-L264)，缺公开同步 KV 和事务方法。仅在宿主适配内使用现有 storage.Handle，补受裁剪的同步导入及一次回调导出，必须通过 [W10](wasm.md)。不能以 BlockConcurrencyWhileAsync、多个异步 Put 或进程锁代替。
+
+以下是对象内的独立测试命令，固定操作号 op/1。两次调用都得 01，第一次只写两行，第二次不写。生产命令还须按所属模块核对完整命令是否相同。
+
+```csharp
+static byte[] ApplyOnce(ICfAtomicObject cell, CancellationToken stop) =>
+    cell.Transact(tx =>
+    {
+        if (tx.Get("op/1") is byte[] saved) return saved;
+        byte[] value = [1];
+        tx.Put("v", value);
+        tx.Put("op/1", value);
+        return value;
+    }, stop);
+```
+
+### CF19 部署位置和扩容边界
+
+locationHint 为 null 时复用 GetByName。非空只接受部署表中为该槽选定的一个小写值，首版取 [平台位置提示](https://developers.cloudflare.com/durable-objects/reference/data-location/) 中 wnam、enam、sam、weur、eeur、apac、apac-ne、apac-se、oc、afr、me 与当前目标实测支持项的交集。禁止外部请求指定。宿主另需 `do.location_hint`，工厂和每次调用在 Check 之外按槽检查静态值，非法字符串报 invalid，偏离部署表报 denied，未验证或缺方法报 unsupported，均在取 stub 前终止。SDK 无双参重载，仅为缺口补 `ns.get(ns.idFromName(name), {locationHint})`。清单不得自动改成无提示调用。提示仅影响首次定位尝试，不能据成功推断所在地、迁移或隔离。
+
+司法辖区限制属于不同命名空间和数据边界。若部署要求受限辖区，必须有该命名空间及全部下游资源的独立资格，当前接口不合成辖区，无法证明就拒绝部署。不得以 NewUniqueId、换提示或读取入口机房来满足硬约束。更换命名空间即换数据身份，先停写、核清在途、迁移并比对后才可切换。Cloudflare 负责实例调度与自动扩容。应用可限制待发数、每批条数、每对象争用和总预算；同名命令始终进同一逻辑对象，不能借多副本并发写，也不许承诺物理同机、固定核心数或指定机房。
+
+### CF20 队列的二进制边界
+
+沿用 ICfQueue、ICfDelivery 和 [Messaging](messaging.md) 的限制。生产端每条最多 120000 字节，批次 1..100 条、合计最多 240000 字节，与 [实际绑定上限](https://developers.cloudflare.com/queues/platform/limits/) 取小值。业务层空批直接返回，直接端口空批或超限为 invalid，零派发。首个 await 前逐项检查并复制有效切片，单发用 SendBytesAsync，批发一次 `sendBatch`，每项 `{body: Uint8Array, contentType:"bytes"}`。不得以裸 ArrayBuffer、普通数组或 RawJsonBody 代替发送视图。缺二进制批桥仅关闭 send_batch，单发不变。
+
+消费端先证明原消息正文为二进制及原生 id、attempts 有效，再以 SDK 取字节及逐项 Ack、Retry。0.2.1 的宿主脚本会把字符串或 JSON 转为 BodyBytes 并为缺失 attempts 补 1。只看该 getter 不足以证明线型和首投。必要时在已登记的原生消息 Handle 做只读类型和元数据检查，消费正文接受 ArrayBuffer 或 Uint8Array 的有效区间。缺少此证据禁用该消费入口。业务坏帧交给隔离逻辑，宿主元数据不合法则整批失败。重投、乱序和批次部分确认均不能用静态内存去重。发送被受理不代表业务已执行；未确认时不自动再发。计量按 [Usage](usage.md) 的独立证据处理。
+
+### CF21 可跨事件恢复的 R2 分片
+
+下列扩展归 Runtime。原 R2 工厂不变，`Supports("multipart")` 只在实现此接口且同槽四项写资格全部有效时返回 true。各次操作另验对应权限。既有 ICfUpload 仍为一次固定长度的 put，不使用 multipart 模拟条件创建。
+
+```csharp
+namespace Kx.Cloudflare.Runtime;
+
+public sealed record CfMultipart(string Key, string UploadId, long Length);
+public sealed record CfPart(int Number, int Length, string ETag);
+public interface ICfR2Multipart : ICfR2
+{
+    Task<CfMultipart> CreateMultipartAsync(string key, long length, CancellationToken cancellation);
+    Task<CfPart> UploadPartAsync(CfMultipart upload, int number,
+        ReadOnlyMemory<byte> bytes, CancellationToken cancellation);
+    Task<CfObject> CompleteMultipartAsync(CfMultipart upload, IReadOnlyList<CfPart> parts,
+        CancellationToken cancellation);
+    Task AbortMultipartAsync(CfMultipart upload, CancellationToken cancellation);
+}
+```
+
+* `r2.multipart_create` 调 createMultipartUpload。Key 是完整物理键，含互斥前缀，UTF-8 1..1024 字节。总长 1..52428800000。UploadId 是 1..4096 严格 UTF-8 字节的不透明字符串，不含 NUL，按 Ordinal 比对。其余三项每次先用本次桶和原 key、uploadId 调 resumeMultipartUpload，仅重建临时包装，不据此判断会话存在。用后释放，不能保存 JS 句柄或把 UploadId 写入日志。
+* `r2.multipart_part` 调 uploadPart。片号 1..ceil(Length/5242880)，最多 10000 片。非末片恰 5242880 字节，末片为剩余 1..5242880 字节，首个 await 前只复制有效切片。接收原片号与精确标签，长度取本次已确认输入。每次最多一个在途片，不聚合全文件。标签与 CF17 语法一致，不能推断正文哈希。
+* `r2.multipart_complete` 只传一次完整且已按 1..N 连续升序排列的 `{partNumber,etag}` 数组，先快照并核对每片长度、总和及标签，不补排、不合并。返回值须与原键及总长相同且标签有效。`r2.multipart_abort` 只 abort 原会话，禁止 Delete 键。每次提交前的结构错误为 invalid / NotSubmitted，已发后损坏回执为 malformed / SubmittedUnknown，无法确证结果的异常为 transport / SubmittedUnknown。无条件 complete 可能覆盖同键对象，禁止将本能力当成 create_only。
+* 0.2.1 缺分片方法，只有以已有桶 Handle 补齐四项并在 N 和 C 分别通过 [P11、P12](providers.md) 才授予对应资格。服务端自动中止期限由部署生命周期决定，不能依赖默认天数恢复。原生 [分片约束](https://developers.cloudflare.com/r2/objects/upload-objects/#multipart-upload-details) 允许更大分片，首版为约束单次内存只开放上述尺寸。
+
 ## 能力清单与入口裁决
 
 组合根在部署时生成只读表。按 `(plane, resourceSlot, operation, version, target)` 唯一，列为所需绑定种类、只读或写权限、SDK 成员或薄桥符号、宿主限制、实测资格和证据摘要。resourceSlot 是静态资源别名，target 为 [WASM](wasm.md) 的完整能力键。此表只接收 runtime。管理清单独立生成，混入其他平面直接拒绝。版本为正整数，首版为 1。名称按 Ordinal 比较，重复键、同槽混入不同资源种类、同符号不同签名在装配前拒绝。部署表不保存账号原值、令牌、会话或句柄。
@@ -280,10 +367,11 @@ public interface ICfR2Section : ICfR2
 |---|---|---|
 | runtime | `env.variable`、`env.secret`、`kv.get/put/delete`、`service.fetch`、`body.read` | 斜线分隔同组不同方法，如 kv.get 与 kv.put。只读 KV 不产生写权限。body.read 控制读取，不阻断清理 |
 | runtime | `queue.send/send_batch/deliver/ack/retry`、`cron.tick`、`alarm.get/set/delete`、`workflow.start/status/terminate/event` | 投递和消费分别验收。整批发送是一项 Submission，不能拆成逐条提交证据。消费入口必须同时具备 deliver、ack、retry |
+| runtime | `do.route/atomic/location_hint`、`r2.multipart_create/multipart_part/multipart_complete/multipart_abort` | 路由需要同槽 body.read。事务仅在对象内。multipart 是四项操作的汇总能力，不单独派发 |
 | runtime | `socket.send/close/save/load`、`ai.run/gateway/query` | 休眠另需 save 与 load 及真实唤醒证据。Gateway 同时需要 run 与 gateway。query 只证明 Vectorize |
-| runtime | `r2.head/get/put/delete/list`，外加上述对象端口每个 Supports 键前缀 `r2.` | `r2.create_only` 另需 ICfR2Create、put 和 abort_before_commit。条件读、条件写和仅创建逐项独立。数据库沿用原能力矩阵 |
+| runtime | `r2.head/get/put/delete/list`，外加上述对象端口除 multipart 外每个 Supports 键前缀 `r2.` | `r2.create_only` 另需 ICfR2Create、put 和 abort_before_commit。条件读、条件写和仅创建逐项独立。数据库沿用原能力矩阵 |
 
-生成入口清单时，对 r2.get（含区间及条件读取）、service.fetch、ai.run、ai.query 分别追加**父槽** body.read，独立请求流则使用其自身登记槽。预检校验全部声明，发起父操作前再验，因而缺项不会先取得未授权的正文。Supports 中依赖读取的 range、conditional_read、section 也受同槽约束。派生正文每次读重验原操作和 body.read。中途撤权拒绝后续读，已取得资源仍应关闭一次。只取 Head 或仅写入不要求正文权限。
+生成入口清单时，对 do.route、r2.get（含区间及条件读取）、service.fetch、ai.run、ai.query 分别追加**父槽** body.read，独立请求流则使用其自身登记槽。预检校验全部声明，发起父操作前再验，因而缺项不会先取得未授权的正文。Supports 中依赖读取的 range、conditional_read、section 也受同槽约束。派生正文每次读重验原操作和 body.read。中途撤权拒绝后续读，已取得资源仍应关闭一次。只取 Head 或仅写入不要求正文权限。
 
 入口先校验调用代和取消，再以可信上下文选取已授权资源槽，检查操作、精确版本、实际资产与当前环境的资格，最后验证入参。替身只能由测试组合根显式注入。真实环境首次资格试验只在单独的受控测试部署中直连被测操作，不给业务入口预先开放权限。缺资格、版本、桥或绑定在派发前报 cloudflare.unsupported，权限或别名越界为 cloudflare.denied。运行时用 CfPortException 和 NotSubmitted，不重试。仅在所有必要操作合格时注册组合入口。资格下降即停止新调用，已提交操作独立收尾。
 
@@ -310,6 +398,8 @@ public interface ICfR2Section : ICfR2
 实现包增加 `RuntimeBindings.Snapshot() → IReadOnlyList<BridgeStats>`。不可变 `BridgeStats(string Operation, long Dispatches, long Completions, long Unknown, long BytesIn, long BytesOut, long Copies, long LiveHandles, bool Overflow)` 按静态 operation 名 ordinal 排序。每个请求内按操作合计，非用户可控名称。可在 DisposeAsync 后读取最终快照。计数饱和到 long.MaxValue 后置 Overflow。派发前失败不计提交，实际调用宿主时 Dispatches 加一。每次已派发操作首次终止时计一次 Completions，包含失败，无法确认提交者另计 Unknown。重复回调不得加计。字节只含跨边界的数据区，入站为宿主到托管，出站为托管到宿主，字符串以 UTF-8 计算，不计协议头和句柄。Copies 只统计薄桥显式执行的缓冲复制次数，不推断 SDK 内部开销。LiveHandles 只跟踪本次拥有的资源，最终为零。
 
 快照是性能证据，不是计费输入。[Usage](usage.md) 的实测值只由组合根根据供应方已验证计量记录写入，使用原始事件 ID 和时间戳。同批消息的单次 Dispatches 不等于消息条数，网络耗时不等于 CPU。没有可核验的计费项即保持缺测。诊断事件只保留静态 operation、计数和错误码，禁止原始别名、游标、账号、模型提示和凭据。两种消费均不增加宿主包依赖。
+
+F10 与 E26 的独立组合宿主按 [US-14、US-15](usage.md) 另装 Usage、Usage.Cloudflare 及其直接依赖。每次调用独立登记，使用一次专用日志标记关联获准的 workers_trace_events.CPUTimeMs。N 验证登记、缺测和回放，C 必须用同一候选的真实完成事件。共用一批的 CPU 不重复分给各项。缺失、重复或无法归属按该模块核对，不给 Runtime、宿主适配器或普通业务包增加反向依赖。
 
 ## 研究基线 · 2026-12-23
 

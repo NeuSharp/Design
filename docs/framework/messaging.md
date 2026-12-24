@@ -142,6 +142,32 @@ public interface IMessageDispatch {
 
 参照 [JmsListenerEndpointRegistry.getListenerContainerIds](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-jms/src/main/java/org/springframework/jms/config/JmsListenerEndpointRegistry.java#L87-L105) 及 [createWithDuplicateEndpointId](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-jms/src/test/java/org/springframework/jms/config/JmsListenerEndpointRegistryTests.java#L41-L47)。沿用 Spring JMS 的唯一登记和可枚举端点，Kx 按静态线路和版本审查升级。
 
+### MSG21 · 乱序输入和死信补投
+
+按实体连续处理时，生产者显式选择以下 Kx.Messaging 正文。每条流在同一租户内固定生产者、逻辑线路和版本，Stream 为 1..48 字符的逻辑名，Number 为 1..9007199254740991，Data 限 32768 字节。无顺序要求的现有封套保持不变。队列本身无需提供顺序承诺。
+
+```csharp
+public sealed record SequencedBody(string Stream,long Number,byte[] Data);
+public sealed class SequenceCodec : IMessageCodec<SequencedBody> {
+    public SequenceCodec();
+    public byte[] Encode(SequencedBody body);
+    public SequencedBody Decode(ReadOnlyMemory<byte> bytes);
+}
+```
+
+```csharp
+var item = new Envelope<SequencedBody>("x.2","k",1,null,null,0,
+    new SequencedBody("x",2,[0xff]));
+var receipt = await bus.SendAsync("q",item,verified);
+```
+
+在 MessageTable 明确登记该线路输入和输出的 SequenceCodec。正文按 `01, u8 Stream 字节数, ASCII Stream, i64 Number, u32 Data 字节数, Data` 紧密排列，多字节整数大端，不允许尾字节。数组每次复制，先验剩余长度与上限。非法编码参数抛 ArgumentException，解码非法抛 FormatException。示例全帧为 `4b584d0103782e32016b00010000000000000000000000000010010178000000000000000200000001ff`。Id 固定为 Stream、点和无前导零十进制 Number，用最后一个点拆分。到达顺序、ReceiptId、Attempt 与关联 ID 均不能替代 Number。生产端在同一提交分配下一个连续序号并保存可重发的完整原帧，禁止先分号后落帧或重投时重编码。手工发送示例只演示线上字节。
+
+- 需要持久保序时由组合宿主显式安装 [Reliability 的 OrderedInbox](reliability.md)。受信线路在进入处理器前固定租户及流归属。队列收到 2、1、3 时仍按到达顺序逐条结算。Ack 证明该帧已经由收件端持久接管，业务写入与连续高水位另行确认。禁止为一个缺口阻塞整批、信任上次进程内排序、按收到时间改号或跳过缺号。只装 Messaging 时没有自动重排。
+- 对死信、隔离和缺号补投，运维先冻结来源、原队列、租户、版本、原帧与处置单的对应关系，使用 MSG19 核验旧版读者，重新验权。宿主以原可信 source、原 receiptId 和原帧调用一次 IMessageDispatch.DispatchAsync，attempt 为本次受控投递次数。原 receiptId 不可得时在处置单登记一个独立且稳定的维护回执，不得伪称平台回执。拒绝不明来源、线路已换属和原字节丢失。隔离重放仍可能再次隔离，因此 Ack 只能结束本次分派。只有受信收件账本确认原帧且业务高水位已覆盖，才能关闭顺序恢复单。Retry、提交未知或权限失效保留原证据，不自动循环。重复处置不删原件、不重置重试预算。无保序账本的消费须另有独立业务提交证明。
+
+参照 Temporal [重入队确认后清理死信](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/worker/dlq/workflow.go#L315-L338) 和 [重入队不可重试错误](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/worker/dlq/workflow_test.go#L268-L310)。本契约不删除宿主死信，也不内置跨租户搬运。
+
 ## 消费循环与宿主
 
 `Kx.Messaging.Cloudflare.QueueConsumer.RunAsync(ICfDelivery delivery, KxContext context)` 返回 `Task`。以 `ICfDelivery.Queue` 为 Source，按 Items 顺序单条处理，ReceiptId 为 QueueItem.Id，先检查本批宿主 ID 唯一。每条结束释放作用域。Ack 要求零延迟、Reason 为空；Retry 延迟 0..86400 秒并受已验证宿主上限约束，0 表示立即允许；Quarantine 要求零延迟和固定错误码。无效决定视作处理错误。Quarantine 及解码失败调用 `IQuarantine.StoreAsync`，按来源和宿主 ID 去重，只有 Accepted 才能 Ack。应用启动若缺隔离端口直接失败。未知版本用 `messaging.unsupported_version`，损坏帧用 `messaging.malformed`。

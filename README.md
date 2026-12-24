@@ -1,10 +1,12 @@
 # NeuSharp Design · Kx
 
+**Cloudflare 专项**　[分布式并行计算](docs/framework/parallel.md) · [多租户容量](docs/framework/governance.md) · [资源计量](docs/framework/usage.md) · [预付账本](docs/framework/credits.md) · [业务闭环](docs/framework/product.md)
+
 **[按需安装与功能交接](docs/framework/product.md#按需安装与功能交接)** · [用户验收条件](docs/framework/requirements.tsv) · [当前 NetWasm 构建与验证](docs/framework/wasm.md)
 
 为 C# WASM AOT 设计的 Spring 式企业框架。Cloudflare 优先，公开模块可独立引用，服务装配、代理、映射与诊断尽量前移至编译期。这里存放可审阅的设计、证据与测试条件。功能实现进度不能由文档数量推断。
 
-**[完整设计与阅读顺序](docs/framework/README.md)** · [76 个项目的直接依赖](docs/framework/packages.tsv) · [39 个联合用例](docs/framework/gates.tsv) · [22 条端到端路径](docs/framework/flows.tsv) · [当前阶段](CURRENT-PHASE.md)
+**[完整设计与阅读顺序](docs/framework/README.md)** · [84 个项目的直接依赖](docs/framework/packages.tsv) · [42 个联合用例](docs/framework/gates.tsv) · [26 条端到端路径](docs/framework/flows.tsv) · [当前阶段](CURRENT-PHASE.md)
 
 | 目标 | 阅读路径 |
 | --- | --- |

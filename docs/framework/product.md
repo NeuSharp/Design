@@ -4,7 +4,7 @@
 
 **产品承诺**　一个使用 C# 的团队可以从新模板或已有工程开始，用相同的应用服务完成本地测试、接入 Cloudflare、定位拒绝、升级和故障恢复。业务代码只在选择不同语义时改变，例如从单库提交改为跨对象查询。换一份相同能力的适配器只改组合根和资源映射。没有要求接入整套框架的基础包。
 
-[逐项用户需求](requirements.tsv) 规定 39 项新增验收条件。[已有模块合同](README.md) 的正常、边界、失败、性能与兼容向量继续执行。每行的 case 是回归入口，完整交付取模块页、[联合用例](gates.tsv)与[端到端场景](flows.tsv)约束的并集。
+[逐项用户需求](requirements.tsv) 规定 42 项新增验收条件。[已有模块合同](README.md) 的正常、边界、失败、性能与兼容向量继续执行。每行的 case 是回归入口，完整交付取模块页、[联合用例](gates.tsv)与[端到端场景](flows.tsv)约束的并集。
 
 ## 用户、问题与产品边界
 
@@ -31,6 +31,7 @@ Kx 提供执行与开发基础设施。订单规则、付款判定、租户分�
 | E07、E08 | WASM、Execution | 编译与宿主资格、进行中作业的升级 |
 | E09 | CI | 文档迁移单独验收 |
 | E10–E22 | 按场景清单逐项交接 | 业务组合只在各参与模块提供相应证据后运行，不给主包加反向依赖 |
+| E23、E24、E25、E26 | Parallel、Governance、Credits、Usage | 多 Worker 分群、限额、共享权益和独立成本复核 |
 
 ## 按需安装与功能交接
 
@@ -50,9 +51,12 @@ Kx 提供执行与开发基础设施。订单规则、付款判定、租户分�
 | 事件、恢复与重试 | Messaging 定义信封，Reliability 持有原子记录，Resilience 管重试策略 | 队列桥与 SQL 日志适配按宿主选择。MSG20、REL23、RS16、F17、F18 防止重复重试和提前确认 |
 | 作业与批处理 | Execution 管持久状态和租约。Scheduler、Batch 各自只需 Core | Scheduler.Execution、Batch.Execution 由持久场景显式接入。EX22–27 与 SC01–05、BA01–05 同时保留，EX29 核对扩展提交 |
 | 集成流 | Integration 处理消息路由、变换与拆分 | Integration.Reliable 增加可靠转发，Integration.Groups 增加持久聚合与超时。IN17、IN18、IN25 对照 |
-| 诊断与费用 | Diagnostics 管本地信号，Usage 记录计量 | Diagnostics.Health 不要求导出器，Diagnostics.OpenTelemetry 另装。Usage.Pricing 才处理价格和结算。DG-11、US-12 |
+| 诊断与费用 | Diagnostics 管本地信号，Usage 记录计量 | Diagnostics.Health 不要求导出器，Diagnostics.OpenTelemetry 另装。Usage.Pricing 负责价格和费用核算，Usage.Cloudflare 对接调用事实。DG-11–14、US-12–22 |
+| 并行计算 | Parallel 提供分片规则、归约与预览 | Parallel.Execution 组合持久任务。Parallel.Cloudflare 适配 Worker 调用。PL01–16、EX30–32、REL24–25、MSG21 |
+| 多租户保护 | Governance 管并发许可与用量窗口 | Governance.Cloudflare 落到单池对象，外呼保护仍归 Resilience。GV01–13、RS17 |
+| 预付权益 | Credits 独立预留、扣减、退款与对账 | Credits.Cloudflare 在钱包对象内事务提交。CR01–16。自营订阅适配由应用持有 |
 | 模型与代理 | AI 负责模型协议，Harness 负责会话和工具策略。AI.Retrieval 只需 Core | 云检索与模型供应商分装。AI.Mcp 承接 AI-05，远端调用按 MC01–05。持久会话用 Harness.Execution，异步审批再装 Harness.Approvals。AI-18、HA-18 |
-| 验证与发布 | Testing 只供独立消费者。WASM 和文档 CI 不发行运行库 | T12、W9 和 DX03 分别检查进程、部署与项目引用。文档通过不替代运行环境资格 |
+| 验证与发布 | Testing 只供独立消费者。WASM 和文档 CI 不发行运行库 | T12、W9–10 和 DX03 分别检查进程、部署与项目引用。文档通过不替代运行环境资格 |
 
 **迁移顺序**　先冻结旧入口的输入、输出、错误与次数，再分离项目和公开接口。每次只替换一个提供者，同一套调用分别跑最小根和扩展根。新旧编号并行保留。撤掉扩展后重建最小根，旧数据、待处理任务和未决提交仍可读且有归属，方可移除旧注册。涉及写权切换的路径先封写、对账、换代后再放行。旧端不得与新端同时宣告写权。
 
@@ -67,8 +71,9 @@ P0 在对应基础能力交付前阻断使用。P1 标识需要显式安装或�
 | 在线业务 | 受保护请求、双向通信、取消与版本化文件、单库下单、消息交付和跨对象查询可用 | E02、E03、E06、E11、E14、E16 |
 | 持久工作与运维 | 聚合、工具审批、旧版本续作、故障回档、用量与就绪诊断在重启后能核对 | E04、E05、E08、E12、E13、E17、E19、E20 |
 | 容量与独立部署 | 目录与分片按需引入，迁移可接管，运维清单与 Worker 分开授权 | E18、E21、E22 |
+| 分布式计算与商业履约 | 失联后仍不超发、增量不重算未变输入、跨 Hub 一次核销与实际成本逐项可查 | E23、E24、E25、E26 |
 
-各范围可并行研发。局部通过只允许声称该范围和环境的结果。完整产品必须在同一候选中覆盖全部 22 个场景和 39 个模块的消费断言。已验证的生产版本不会因新候选失败自动失效。若故障也能在旧版复现，旧版的受影响能力同时撤回。
+各范围可并行研发。局部通过只允许声称该范围和环境的结果。完整产品必须在同一候选中覆盖全部 26 个场景和 42 个模块的消费断言。已验证的生产版本不会因新候选失败自动失效。若故障也能在旧版复现，旧版的受影响能力同时撤回。
 
 ## 重新对齐 Spring 的取舍
 
@@ -112,6 +117,32 @@ P0 在对应基础能力交付前阻断使用。P1 标识需要显式安装或�
 3. **一次持久提交。** 普通 CRUD 与可恢复写入入口分离。操作身份、数据身份与请求 trace 独立。同一事件的重复交付可以多次，业务已确认的效果不得重复。跨对象订单以 DO 为权威、D1 为查询模型的约定只在显式选择该组合时适用。查询未追上指定版本时点查最多回源一次，列表返回 Pending 与空结果，不扇出查询所有对象。
 4. **一次排障。** 支持按可公开的编号和代际定位。读取就绪状态、流水、任务或用量不得越权或重放。报告禁止包含原始凭据、机密配置、模型私有内容及未经投影的业务对象。可由受权操作者持原键重新核对，状态查询不能代替审批。
 5. **一次升级。** 在发布前比对公开 API、生成声明、诊断编号、序列化字节、schema、持久帧、CLI 报告、宿主导入和实际资源映射。兼容新增先放读端，再放写端。破坏性变化需要新版本、迁移、明确拒绝旧写及回滚演练。旧消息与持久任务未终结前保留对应读取与处理能力。无法读取新状态时隔离写入并保持可诊断，禁止盲目降级。
+
+## 面向商业应用的 Cloudflare 执行路径
+
+ArcForges 的验收对象是从已授权的 CRM 事件产生可复核的人群，按时交给营销自动化，事后能说明换了哪一批、用掉什么资源、为何付费或免单。数据导入要能从页边界恢复。面向应用作者有三种独立选择，分别是纯规则、有状态运行和付费服务。普通应用不需要钱包、管理令牌、分片协议或外部账单服务。只在组合根装配选择的能力，规则源码在本机和 Worker 共用。当前交付只含 C#，以 SharpFlare.Sdk 0.2.1、NetWasm 0.17.1 的 net10.0-netwasm 为准。未来 WASI 宿主复用可移植契约，另过能力、字节和故障探针。本期不增加另一套运行时、编译器、GC、SIMD 或平台绑定。
+
+| 应用提出的要求 | 负责交付的现有或新增项目 | 明确的边界和失败结果 |
+| --- | --- | --- |
+| 同一条分群定义可预览、排队、恢复、取消、更新 | [Parallel](parallel.md) 负责规则、分片和合并，Parallel.Execution 负责跨分区依赖及发布，Parallel.Cloudflare 接实际路由 | 只发布封版结果。源水位、算法、抑制名单或同意状态变更时重验依赖。过期代次、未停止的旧执行和部分输出不能触发营销 |
+| 定时、批量导入和故障后继续 | [Scheduler](scheduler.md) 计算时槽，[Batch](batch.md) 交接页，[Execution](execution.md) 拥有单个任务的租约、重试及恢复 | 一次持久重试只有一个所有者。[Reliability](reliability.md) 交付本地原子写与待送记录，[Resilience](resilience.md) 保护外呼。跨对象使用幂等回执与补偿 |
+| 忙时限制资源，跨租户保持可用 | [Governance](governance.md) 和 Governance.Cloudflare 把并发票和窗口交给受信池；[Cloudflare](cloudflare.md) 与 [Providers](providers.md) 用平台现有能力 | [平台限制](https://developers.cloudflare.com/workers/platform/limits/)是上界。按数据所属分区投递，地区提示不保证落点。硬驻留要求无法证明即拒绝。Kx 只控制在途量、页、请求和字节预算。[消费者扩缩](https://developers.cloudflare.com/queues/configuration/consumer-concurrency/)和实例供应归平台 |
+| 能追问为何变慢以及重试花了多少钱 | [Diagnostics](diagnostics.md) 关联追踪及性能，[Usage](usage.md) 与 Usage.Cloudflare 保存有来源的实际消耗，Usage.Pricing 独立重算，[Management](management.md) 在受控环境核对 | 不再建平行的 Observability 包。诊断可采样，收费凭证不可依赖采样。一次调用只有一个 CPU 总量，多片同批只留关联，缺测公开标记未知 |
+| 自营各 Hub 共享权益且不影响商户 | [Credits](credits.md) 与 Credits.Cloudflare 只做通用权益和账务。Paddle、套餐和结算政策在私有 SaaS | Billing Hub 对外提供的账本与自营应用分部署、身份、凭据、存储和对账任务。相同租户或业务号也无权跨账。没有自营应用适配时，框架不上报客户数据、不发起扣款 |
+
+**验收数据。** 使用合成记录重现真实业务约束。冻结 asOf、同意版本、手工排除、来源清单、规则版本与租户。按稳定客户号折叠跨片重复，取截止前最新有效事件，同版本冲突拒绝。拒绝联系优先。预览不可直接投递。发布前重新校验授权，变化则作废本次投递许可，构造新快照。自动化只用封版清单和幂等接收键，对端回执未知先核对。静态汇总与商业履约分离，营销发送另取授权，不能因重放汇总而再次发送。
+
+**商业边界。** 默认套餐不增加按 CPU 收费项。用户明确选择付费计算才按已同意的上限预留。空输入、已证全复用和预览免费，增量仅计新增的合同工作。若合同要求独占算法 CPU，但只有 [调用级日志](https://developers.cloudflare.com/logs/logpush/logpush-job/datasets/account/workers_trace_events/)，拒绝开通。失败尝试仍计入平台成本。确认无履约才释放，结果未知保留待查。客户自带模型密钥的用量可观测，禁止重复转售。终局后退款用反向分录。
+
+每月预付 20 美元、100 万 Credits 是敏感性样本。L1、L2、L3、L4 的预算分别是 100、1000、10000、100000 CPU 毫秒，每次分别模拟 1、10、100、1000 Credits。四档在满用时同为 1 亿毫秒，调用次数、数据库写入和并行成本不同。只有平台允许且预算覆盖时才准入相应任务，绝不把等级解释成平台保证。真实价目默认禁用。E26 用完整月度发票与高分位业务组合验证，按批准的合同版本、风险准备、目标毛利及生效周期开启。缺任一项维持关闭，额度试验不能发布价格。
+
+## 参考实现如何约束验收
+
+[Grafbase 在 Workers 上的案例](https://blog.cloudflare.com/powering-platforms-on-workers/)提供平台背景。另按当前源码的 [构图](https://github.com/grafbase/grafbase/blob/b8223903090f38b50d74c6678656d90d4e8dadb7/crates/engine/src/prepare/operation_plan/builder.rs#L71-L100)、[执行状态](https://github.com/grafbase/grafbase/blob/b8223903090f38b50d74c6678656d90d4e8dadb7/crates/engine/src/execution/operation/state.rs#L74)和 [nested_join](https://github.com/grafbase/grafbase/blob/b8223903090f38b50d74c6678656d90d4e8dadb7/crates/engine/query-solver/src/tests/entities.rs#L40) 设计双父就绪测试。就绪依据是两个不同的有效父回执。重复回放其中一个永远不能放行。案例不证明当前源码能直接在 SharpFlare 上运行。
+
+[Cloudflare 的 Pumpkin 移植](https://blog.cloudflare.com/rust-workers-emscripten-target/)展示了对象状态与协作式让出。对读 [上游调度](https://github.com/Pumpkin-MC/Pumpkin/blob/a8c53eb2b9196e78d009722a5d54318fc53158da/crates/pumpkin-world/src/chunk_system/schedule.rs#L418)及 [恢复](https://github.com/Pumpkin-MC/Pumpkin/blob/a8c53eb2b9196e78d009722a5d54318fc53158da/crates/pumpkin-world/src/chunk_system/tests.rs#L68)、[取消](https://github.com/Pumpkin-MC/Pumpkin/blob/a8c53eb2b9196e78d009722a5d54318fc53158da/crates/pumpkin-world/src/chunk_system/tests.rs#L297)。E23 注入让出后重启、取消后父回报，恢复点必须持久，已取消分支不得充当成功输入。只研究行为，不移植 JSPI、线程运行时或游戏源码。
+
+分布式调度以 Ballista 为主。DataFusion 约束流式批量和内存，Rayon 只约束分割和归约接口。Timely、Differential 与 [Materialize 的索引复用](https://materialize.com/docs/fundamentals/concepts/arrangements/)用于确定何时可见、何时撤回和重用哪些输入。本期支持有界快照的增量更新，不承诺任意无限流。Temporal 约束持久历史和失租，APISIX 约束限额作用域，workers-rs 用作桥边界对照，OpenMeter 约束权益和余额重放。各模块分别锁定源码、上游测试、Kx 反例和许可证。Grafbase 为 MPL-2.0，Pumpkin 为 GPL-3.0-only，均限行为研究。RipGit 与 AGPL 依赖排除。工具、运行时和产物的不同授权必须分别通过 [WASM 发布检查](wasm.md)。
 
 ## 可量化的质量边界
 

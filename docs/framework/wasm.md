@@ -1,6 +1,6 @@
 # WASM · 编译器与宿主可替换契约
 
-2026-12-24。当前产品只有一个 Worker 编译目标 N，使用 [NetWasm.Sdk 0.17.1](https://www.nuget.org/packages/NetWasm.Sdk/0.17.1)、SharpFlare 0.2.1、SDK 11.0.101 和 net10.0-netwasm。C 是同一份 N 产物的真实部署验证。W1–W9 是测试编号。未来的运行时只在宿主适配边界考虑可替换性，不创建新目标、依赖或验收前置。没有 Kx.Wasm 运行时包。
+2026-12-24。当前产品只有一个 Worker 编译目标 N，使用 [NetWasm.Sdk 0.17.1](https://www.nuget.org/packages/NetWasm.Sdk/0.17.1)、SharpFlare 0.2.1、SDK 11.0.101 和 net10.0-netwasm。C 是同一份 N 产物的真实部署验证。W1–W10 是测试编号。未来的运行时只在宿主适配边界考虑可替换性，不创建新目标、依赖或验收前置。没有 Kx.Wasm 运行时包。
 
 ## 一份 Worker 业务源码和可替换的宿主 · W7
 
@@ -52,7 +52,7 @@ npm ci
 
 ## W9 · 按入口比较实际构建资产
 
-`Cloudflare.Runtime` 和 `Cloudflare.Runtime.SharpFlare` 独立支持 CF16。前者无 Kx 项目依赖，后者只依赖前者及指定的上游实现。回执 Worker 不加载数据库 ABI。只有 D1 或 SQLite DO 消费者才显式安装 SQL 端口和 SQL 桥。一个入口同时需要两种能力时分别适配同一次调用的绑定，关闭后两侧都失效。禁止用一个同名端口模拟另一份 ABI。各独立根按下表验收。SQL 组合资格还要按适用后端取得 S3、S6 和 CF4 的真实证据，F10 与 F26 各自判定。
+`Cloudflare.Runtime` 和 `Cloudflare.Runtime.SharpFlare` 独立支持 CF16。前者无 Kx 项目依赖，后者只依赖前者及指定的上游实现。回执 Worker 不加载数据库 ABI。只有执行 D1 或 DO SQL 的消费者才显式安装 SQL 端口和 SQL 桥。一个入口同时需要两种能力时分别适配同一次调用的绑定，关闭后两侧都失效。禁止用一个同名端口模拟另一份 ABI。各独立根按下表验收。SQL 组合资格还要按适用后端取得 S3、S6 和 CF4 的真实证据，F10 与 F26 各自判定。
 
 每个入口的审核分开比较直接引用、还原的传递项目、实际编译与发布文件、生成绑定和宿主导入。恢复到工具缓存的 CLI、编译器服务及 SDK 文件不计为应用资源。产物中不允许有测试替身、管理客户端、迁移工具、通用编译器或 MCP 客户端。以审核通过的入口声明选择依赖，未授权能力即使未调用也阻断部署。升级只重建相应的适配器与宿主证据，对外契约保持版本化。
 
@@ -65,6 +65,26 @@ npm ci
 | F26 专用组合 | D1 和 DO 两组 S6、S3、完整 CF4、CF9 独立请求正文与 Streaming LifecycleTests。四个独立根的资产及执行证据分别保留，组合运行不代签 |
 
 每根独立执行 W2、W3、W6、W8。W3 使用该根已有异步边界或宿主测试的延迟响应，不为仅同步 SQL 的根引入其他业务绑定。W1、W4 公共标量探针独立运行，SQL 部分只在 SQL 根执行。
+
+### W10 原生方法、SDK 入口与可发布能力
+
+Kx 当前仓库的 src/Kx.Hello 继承 net11.0 工程默认值。以下是新 Worker 消费者的验收边界。N 不改变仓库默认 TFM，独立工程用 W8 的全局版本属性和本机锁。C 使用同一 N 原件，不产生第二个编译目标。未来工具只在同一清单上做替换评审。既有 SQLite DO 执行器仍走 SQL 项目；CF18 的 SQLite 后端同步 KV 不访问 SQL，可单独启用。
+
+| 用例 | 锁定版本可直接调用 | 单独待验证的能力 |
+| --- | --- | --- |
+| CF18、CF19 | CfEnv.GetDurableObject、GetByName、stub.FetchAsync、Storage.Handle | 命名对象附 locationHint、storage.transactionSync、storage.kv、同步回调失败穿透和对象重建。NewUniqueId 的 jurisdiction 参数不替代上述功能 |
+| CF20 | CfQueue.SendBytesAsync，消息的 Ack、Retry、BodyBytes | 原始二进制入站类型和元数据核对，以及一次发多条的 Uint8Array 批桥。JSON 批次方法只支持它自己的序列化约定 |
+| CF17、CF21 | 普通 Head、Get，含条件与区间选项，整件 Put 和 List | 公开返回值缺响应区间，PutOptions 缺条件写，分片四项也缺方法。命中区间字节不代表可执行 Section，不能打开依赖写条件的 P9 |
+
+先运行最小 SDK 消费者，再用同一输入运行选定的 Runtime.SharpFlare 适配器，最后单列真实业务发布包。比较清单、出入字节、同步错误、取消、重试决定、重启持久记录和残留句柄。每项须区分可编译、SDK 直调、经桥本地通过、同原件远端通过。缺少任何所需证据都不能自动升级资格。跨 JS 回调需以实际 Release 模块证明同一调用代内同步返回、异常确实穿过宿主事务边界且未泄漏临时引用。每次新建临时状态，禁止复用另一次 DO 的回调槽。
+
+**发布权利。** SharpFlare 与其 SDK 0.2.1 的发行包为 MIT。[NetWasm 0.17.1 的许可分区](https://github.com/zion-sati/NetWasm/blob/6bb456bed8b27139718147b1a163290faddedbbb/LICENSE.md#L3-L24) 将编译器、SDK、工具包及其资格套件列为 Community License 1.0。使用方须核对[完整条款](https://github.com/zion-sati/NetWasm/blob/6bb456bed8b27139718147b1a163290faddedbbb/LICENSES/LicenseRef-NetWasm-Community-1.0.txt)，评估用途有连续 30 天及用途限制，内部开发权不自动覆盖向第三方捆绑或托管编译服务。分别登记 MIT 的应用运行库、生成支持和 JS 宿主、Apache-2.0 的两个 GC 及第三方通知。Kx 包不再分发工具或上游测试，模板只声明引用和锁。缺构建权利即停相应构建，分发资格缺失则冻结该原件，保留已核准的完整旧部署及可移植包。不得用更换 SDK、抄入桥脚本或沿用旧资格规避审核。
+
+## W10 的工具和运行库授权
+
+本地锁文件对应的 13 个 NuGet 包须分开归档。SharpFlare、SharpFlare.Sdk 0.2.1 声明 MIT。NetWasm 0.17.1 的 App.Ref、App.Runtime、Hosting、Ref、Runtime.Wasm32 声明 MIT。Compiler.Tasks、Hosting.Build、Sdk 和 Toolchain 携带 NetWasm Community License 1.0。HostTools.osx-arm64 含相同许可约束的编译器及独立许可工具。Runtime.Pack 区分运行支持、收集器及 Emscripten 6.0.7 系统归档。主包标签不能替代内含组件及传递项的检查。
+
+以[供应方许可说明](https://github.com/zion-sati/NetWasm#licensing)和锁定包 LICENSE.txt 为依据，分别记录内部构建主体及关联公司、受托开发者、构建服务、客户可调用的工具功能和实际生成产物。社区资格按原文核实组织类型、人数低于 250 和年收入低于 1000 万美元等条件，受托关系双方均须核验；限期内部评估不构成持续商用授权。向第三方交付工具或提供编译服务单列授权，不沿用内部使用结论。生成物适用第 8 节并保留各自携带的第三方许可。任一用途或依赖许可未确认，阻断对应发布。此处只列所需证据，不认定任何企业已获授权。
 
 ## 证据归属与不可测场景
 

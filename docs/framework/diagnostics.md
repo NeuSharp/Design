@@ -79,6 +79,29 @@ public sealed class Probes {
 * 有独立探针运维权限的内部调用仅执行 `var report = await probes.InspectReadyAsync(context)` 一次，以 report.Status 投影响应，按需把报告交给内部工单。外部调用仍走 ReadyAsync。两个公开入口共用一次执行算法，各次调用相互独立，普通路径不分配明细表。不为取报告再调用 ReadyAsync，不在实例中保存“最近一次”结果，不提供自动注册的诊断端点。
 * 先复查父停止，取一次宿主状态。初次读取的宿主状态非就绪立即 Down、HostReady=false、检查全部未运行。否则按 DG-09 的共同预算调用，外层取消或截止原样传播，无报告。仅子预算到达则 BudgetExpired=true，在途检查记 Unknown，尚未开始的保持 null。检查抛错或返回未知枚举也记 Unknown，但只在预算实际到达时置 BudgetExpired。Down 立即短路，已观察到的 Down 优先于后续超时。最后一次父停止与宿主状态复查决定是否允许交还结果，HostReady 取终态 Live 且 Ready，排空时即使所有检查已通过仍 Down。零检查时不启动子计时。
 
+### DG-12 · 追踪一次并行履约
+
+逻辑上的 Observability 由现有 Kx.Diagnostics 提供。应用在已核验入口启动 worker.invoke，实际分支分别登记 parallel.dispatch、queue.consume、d1.query、do.invoke、r2.get、model.call、api.call，拒绝、降级和补偿按受信目录登记 policy.reject、policy.degrade、job.recover。使用 DG-08 的 Observe.RunAsync 包住每次实际操作，包括枚举、尾片与释放。未发生的派发不造子 span。并行子任务分别借父级 Current，汇合后结束父项。父项 8 ms、两个并行子项 6 和 5 ms 可以同时成立，分项和 11 不能代替端到端时间或 CPU。
+
+调用者只能在可信服务边界传播单个合法 traceparent。公共请求和第三方回调先重建上下文，忽略上游强制采样请求。跨队列、重放或长时间等待时，以新会话和新 span 表示本次消费。保存的父链只在已验证来源、同租户且唯一父级时可用。合批跨多个父级建立新根，逐租户再开各自会话，禁止把第一项 TraceId 当整批的父。关联索引由宿主持有，按域隔离保存 (AttemptId,TraceId,SpanId) 与有限失效时间，仅允许具备排障权限的主体在该域内查询。禁用、无 Current 或不保留跟踪时允许索引缺失。封存后不再延长保留，撤权立即拒读。计量主键、钱包、用户、任务键、对象路径、队列正文、令牌和 Logpush 标记均不进入 Entry、Meter、OTLP 或公开探针。
+
+### DG-13、DG-14 · 读懂调用延迟和缺口
+
+主包新增下列纯聚合面，供手装的 IExporter 消费一批数据，不注册全局状态。只按静态操作与结果分桶。示例 `var rows = Latency.Summarize(batch, ["worker.invoke","model.call"]);`。宿主把结果附在同一导出尝试的受限运维记录中，另存 Flush 报告。
+
+```csharp
+public sealed record LatencyRow(string Operation, Outcome Outcome, bool Overflow,
+    int Samples, long? TotalMs, IReadOnlyList<int> Buckets);
+public static class Latency {
+    public static IReadOnlyList<LatencyRow> Summarize(IReadOnlyList<Entry> batch,
+        IReadOnlyList<string> operations);
+}
+```
+
+1. 每次传 0..32 项和同一会话的静态白名单。只消费 Duration，忽略其他信号。沿用构造时目录规则，未知名称折叠为 other。仅 Overflow=true 时使用 overflow 和 Ok 占位。非法列表、未知 Signal、Duration 负值或未知 Outcome、Overflow=true 却未带 overflow 与 Ok、Overflow=false 却使用 overflow抛 ArgumentException，不泄露输入值。仅返回有样本的行，按 Operation ordinal、Outcome 枚举序、Overflow 升序，列表及桶均为只读副本。桶边界为 1、10、100、1000 ms 和正无穷，非累计，命中第一个大于等于时长的上界。Samples 为这些桶之和，TotalMs 用 checked Int64，溢出则该行该列 null，仍保留桶和数量。
+2. 调用者按会话和批序号仅合并一次，窗口固定取该次导出首次收取的 UTC 分钟，跨分钟的迟到批单列，不把收取时刻当作事件时刻。对同标签按列 checked 合并，任一未知维持未知，汇总计数越界则停止发布该窗口。Count 与 Duration 可能跨批或分别被丢，不配对猜测。额外展示累计 Dropped、Unknown、溢出桶数量和采样配置。拒绝部分批后不补发已记录的 Meter。禁用、无监听器或不完整窗口不宣称零错误。仅按完整桶分布累计上界估计分位，若落在末桶只报超过 1000 ms，禁止平均各实例的 P99。
+3. 平台日志、跟踪与应用各自配置目的地、采样及保留期限，默认不外传。允许关闭、收紧采样或撤销目的地，下一会话按新配置，已开会话在每次外发前仍需复核出口授权。撤销即停止外发，按已有失败规则报告，禁止换目的地重试。导出异常不得改变业务、[资源尝试](usage.md)、并行预算、限流、已生效的商业账或探针。禁止用延迟、TraceId、抽样总数或 日志作扣款依据。
+
 ### 基础类型与规则
 
 ```csharp

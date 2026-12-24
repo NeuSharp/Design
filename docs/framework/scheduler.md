@@ -78,6 +78,23 @@ public interface IScheduleControl : IScheduleReader {
 
 复用原区名、键、版本和类别，不复制或清空行。以下字段顺序紧密排列，b、h、l 依次是无符号 8 位、无符号 16 位、有符号 64 位，整数均大端。布尔只取 00 或 01，枚举按声明从 0 起。s 和 d 均为大端 u32 字节数加原内容，s 必须严格 UTF-8、无 BOM、无规范化。?X 用 00 表示空，01 后紧随 X 表示有值。先校验剩余长度和字段上限再分配，截断、溢出、尾部或不合法标签均报 execution.corrupt，未知版本或类别报 execution.incompatible，保留原行且零写入。d(Request) 含完整 01 01 头，用 JobWire.EncodeRequest 和 DecodeRequest 处理。Missed 顺序 Skip=0、Coalesce=1、CatchUp=2。原 07 升级时先停止旧扫描者，核对每个游标、模板、检查时间和在途关联，由新桥按原 Version 继续，回退禁止重建低水位。
 
+### SC06 · 多入口补扫
+
+同一受信租户、计划和资源的持久 07 只有一个。普通请求按 IScheduleControl 安装后，宿主确认提交并调用 [JobAlarm.RefreshAsync](execution.md)。云事件可选的 Alarm、Cron 和队列提醒都要落入已登记分区，在各自事件域重建同一 JobRuntime 和 ScheduleStore，检查授权、停止与实际剩余预算，再走 IJobWorker.TickAsync。Cron 传入的计划时间和消息到达顺序只用于诊断。不得用旧事件的时间重新算 Fire 或在入口直接运行 Scheduled 方法。常规宿主仍可只调 TickAsync，单机 LocalSchedule 保持原语义。持久桥不引用云端或消息实现。
+
+以 `ScheduleId=w`、EveryMs=10000、模板 Due=10000、Coalesce、highWater=null、nextSlot=10000、07 版本 7 为初态。多个 Worker 在 now=35000 看见相同游标，唯一胜者写 `s.w.30000`、首事件、定义与 07 版本 8，activeJobId 指向该实例，highWater=30000、nextSlot=Due=40000。败者只重读，不把 stale 当成另一次触发。创建提交后、设置下一闹钟前退出，后继先查持久最小到期，由 Cron 补扫。若 Job 是过期 Running，按原实例的步骤租约恢复，不能让下一槽代替它。
+
+| now | 持久观察与选择 |
+| --- | --- |
+| 40000 | 前任仍 Waiting 或 NeedsReview，只顺延检查时间到 41000。highWater、activeJobId、nextSlot 保持 |
+| 39000 | 即使旧事件声称已到 50000，检查时间未到，零提交 |
+| 61000 | 前任已终态，从未消费槽 40000 开始。Coalesce 只创建 60000，Skip 消费至 60000 但零创建，CatchUp 只创建 40000。三组分别用相同初态验收 |
+| 61000 再触发 | CatchUp 若新前任未结束，不再创建 50000。前任已终态才可在新一轮领取下一槽 |
+
+时间选择不消耗步骤重试预算。一次扫描同计划最多选一槽，过载只留下积压，不调高并行度。报告到期滞后、跳过数、前任阻塞次数和争用次数。撤销入口权限先禁新安装和扫描，保留 07 及在途任务。恢复后按原模板和高水位重算，禁止降级至会遗失游标的本地入口。
+
+对照 Temporal [缓冲重叠处理](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/worker/scheduler/buffer.go#L57-L92) 与 [前任运行时保留全部候选](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/worker/scheduler/buffer_test.go#L94-L102)。Kx 通过 nextSlot 隐式保留积压，前任终止后再做 Misfire 选择，不维护无限队列。
+
 ## 行为依据
 
 [ScheduledAnnotationBeanPostProcessor.java · processScheduledTask](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/main/java/org/springframework/scheduling/annotation/ScheduledAnnotationBeanPostProcessor.java#L392) 与 [ScheduledAnnotationBeanPostProcessorTests.java · fixedRateTask](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/test/java/org/springframework/scheduling/annotation/ScheduledAnnotationBeanPostProcessorTests.java#L117) 验证声明只登记一次。[CronExpression.next](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/main/java/org/springframework/scheduling/support/CronExpression.java#L229-L250) 和 [leapYearSpecificDate](https://github.com/spring-projects/spring-framework/blob/6774ccd8e29d35898ef2fa47073e86ade0fc0501/spring-context/src/test/java/org/springframework/scheduling/support/CronExpressionTests.java#L412-L423) 用于核对排他后继和闰年。[CronTriggerImpl.java · updateAfterMisfire](https://github.com/quartz-scheduler/quartz/blob/25e4884408db5b862a86e202f0a526abb0f696aa/quartz/src/main/java/org/quartz/impl/triggers/CronTriggerImpl.java#L394) 与 [TimeBrokerMisfireTest.java · cronTriggerCalculatesNextFireTimeFromSuppliedSchedulingTime](https://github.com/quartz-scheduler/quartz/blob/25e4884408db5b862a86e202f0a526abb0f696aa/quartz/src/test/java/org/quartz/impl/triggers/TimeBrokerMisfireTest.java#L46) 提供可注入观察时刻的积压参照。Kx 的 Coalesce 保留最新到期槽的身份，禁止改用当前时间代替。

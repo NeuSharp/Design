@@ -18,7 +18,7 @@ MODULES = set("""
 core aop generators analyzers configuration validation security cache sqlite cloudflare
 providers http rpc signalr streaming messaging resilience reliability execution integration
 diagnostics usage ai harness testing wasm ci serialization boot data repositories
-routing sharding projection migrations scheduler batch mcp management
+routing sharding projection migrations scheduler batch mcp management parallel governance credits
 """.split())
 ROLES = {"portable", "compiler", "bridge", "host", "tool", "testing", "service"}
 
@@ -37,7 +37,7 @@ def catalog(packages, gates):
     require({p["module"] for p in packages} == MODULES - {"ci", "wasm"}, "Module coverage")
     by_name = {p["package"]: p for p in packages}
     roles = {name: p["role"] for name, p in by_name.items()}
-    require(len(names) == 76 and set(roles.values()) == ROLES, "Package coverage or roles")
+    require(len(names) == 84 and set(roles.values()) == ROLES, "Package coverage or roles")
     refs = {}
     for name, p in by_name.items():
         require(re.fullmatch(r"[A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)*", name), name)
@@ -106,12 +106,12 @@ def impact(changed, data):
 
 def flows(gates):
     rows = table("flows.tsv", "id owner gates name fixture cut assertion recovery")
-    require(distinct([r["id"] for r in rows], "flows") == {f"E{i:02}" for i in range(1, 23)},
+    require(distinct([r["id"] for r in rows], "flows") == {f"E{i:02}" for i in range(1, 27)},
             "Scenario roster")
     covered = set()
     owners = {g["id"]: g["owner"] for g in gates}
     leads = ("aop reliability rpc integration harness providers wasm execution ci boot repositories "
-             "data boot data boot http reliability sharding scheduler mcp management migrations").split()
+             "data boot data boot http reliability sharding scheduler mcp management migrations parallel governance credits usage").split()
     for row in rows:
         cases = distinct(row["gates"].split(","), row["id"])
         require(row["owner"] == leads[int(row["id"][1:])-1] and
@@ -145,6 +145,10 @@ def flows(gates):
         "E20": "38 21",
         "E21": "39 22",
         "E22": "35",
+        "E23": "40 01 10 11 15 16 17 19 26 36 37",
+        "E24": "41 40 10 16 18 19 21 26",
+        "E25": "42 41 40 05 10 16 17 19 22 26",
+        "E26": "22 10 11 16 17 19 21 23 26 30 39 40 41 42",
     }.items():
         require(["F" + step for step in required.split()] ==
                 next(r["gates"].split(",") for r in rows if r["id"] == flow), "Missing application path " + flow)
@@ -171,6 +175,7 @@ PRODUCT = (
     boot/BT11/E15/P0 data/DA14/E14/P1 repositories/RP17/E14/P1 routing/RT01/E18/P0
     sharding/SH01/E18/P1 projection/PJ01/E14/P1 migrations/MG01/E22/P0 scheduler/SC01/E19/P1
     batch/BA01/E19/P1 mcp/MC01/E20/P1 management/CM01/E21/P1
+    parallel/PL01/E23/P1 governance/GV01/E24/P0 credits/CR01/E25/P0
     """
 ).split()
 

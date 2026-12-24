@@ -6,9 +6,76 @@
 
 ### US-12 · 按需安装
 
-- 只采集时引用 `Kx.Usage` 与 Core，公开 Source、Receipt、Meter、Period、Observation、IUsageSink、IUsageReader、MemoryUsageStore 和 UsageWire。已授权的宿主直接执行 `await sink.RecordAsync(new Observation(meter, eventId, atUnixMs, 1, Source.Measured), context)`。不装价格、发票、导入器、AI 或诊断包。摄取按原键和发生时刻去重，缺测同样有记录。接模型时由 Kx.AI.Usage 调相同端口，不需要知道价格版本。
-- 查价、账单核对和按别名审阅增加 `Kx.Usage.Pricing`，直接引用 Usage、Core。下文其余类型由此包声明，包括 Alert、Tier、Tariff、Slice、Estimate、InvoiceLine、Comparison、IPricing、IInvoiceReader、Pricing、PricingWire、快照与集合接口、Review、SetReview 和 UsageClient。两个程序集均使用命名空间 `Kx.Usage`，避免类 Pricing 与子命名空间同名。写入路径只调 sink，管理员报价才打开快照。价表服务失效不应影响独立写入，禁用报价也不得清理原始记录。
+- 只采集时引用 `Kx.Usage` 与 Core，公开 Source、Receipt、Meter、Period、Observation、IUsageSink、IUsageReader、MemoryUsageStore、UsageWire、ResourceAttempt 和 AttemptUsage。已授权的宿主直接执行 `await sink.RecordAsync(new Observation(meter, eventId, atUnixMs, 1, Source.Measured), context)`。不装价格、发票、导入器、AI 或诊断包。摄取按原键和发生时刻去重，缺测同样有记录。接模型时由 Kx.AI.Usage 调相同端口，不需要知道价格版本。
+- 查价、账单核对和按别名审阅增加 `Kx.Usage.Pricing`，直接引用 Usage、Core。计价侧类型由此包声明，包括 Alert、Tier、Tariff、Slice、Estimate、InvoiceLine、Comparison、IPricing、IInvoiceReader、Pricing、PricingWire、快照与集合接口、Review、SetReview 和 UsageClient。两个程序集均使用命名空间 `Kx.Usage`，避免类 Pricing 与子命名空间同名。写入路径只调 sink，管理员报价才打开快照。价表服务失效不应影响独立写入，禁用报价也不得清理原始记录。
 - 不把供应商客户端、数据库或调度器接入上述两包。导入器由宿主提供，按下文原始分区、版本与发布事务契约交付快照，缺少完整性证据不得发布。录制样本由计价包的测试工程承接。变更价格重新报价时引用原始计量证据与新发布 ID，持续量按下文重验切点，原快照仍可复查。参照 [OpenCost 深拷贝](https://github.com/opencost/opencost/blob/96c67b0ce4223049ec94b44659123aa7b0f8c1b8/core/pkg/pricing/pricingset.go#L84-L100) 与 [独立性测试](https://github.com/opencost/opencost/blob/96c67b0ce4223049ec94b44659123aa7b0f8c1b8/core/pkg/pricing/pricingset_test.go#L165-L198)，在读取前固定每个 Tier 的值，不保留调用者持有的可变集合。
+
+### US-13 · 业务只履约一次，资源尝试逐笔保留
+
+只装主包即可把一次订单的原请求、两次外部派发和并行分片串起来。一次业务可以对应多次收费资源消耗，也可以完全没有派发。业务操作的幂等域、授权与最终结算在应用和商业账中。Usage 不持有钱包、用户或供应商令牌。新增声明属于 `Kx.Usage`，下列方法按签名列出。
+
+```csharp
+public sealed record ResourceAttempt(string OperationId, string AttemptId,
+    string? ParentAttemptId, long AtUnixMs);
+public static class AttemptUsage {
+    public static Observation Point(ResourceAttempt attempt, Meter meter,
+        long? quantity, Source source);
+}
+```
+
+* 宿主从已核验租户与业务回执取得 OperationId。每次物理派发前另登记一个不可复用的 AttemptId，首次进入 Worker 时即登记该 invocation。OperationId 和 AttemptId 必填。所有非 null ID 为 1..128 位 ASCII 字母、数字、点、下划线或连字符，保留大小写，禁止以 `cf.`、`seg.` 起始。父键只有根可空，禁止自指。业务原键不合此文法时由宿主持久登记不透明别名和反向唯一约束。按发行域统一分配 AttemptId，跨冷启动、租户和脚本唯一。余额确认、响应缓存命中、任务 fence 更新都不能重用旧派发键。只重送同一派发的计量回执则必须重用原键及原时刻。
+* Point 纯投影，校验键、非负的 UTC 毫秒和数量、Source 与 Meter，返回 `new Observation(meter, attempt.AttemptId, attempt.AtUnixMs, quantity, source)`。错单位报 usage.unit，其他输入非法报 usage.invalid。storage/byte_second 和 do.duration/gb_ms 是区间量，传给 Point 报 usage.invalid。父项必须已登记、同一归属和操作，按先父后子约束禁止环。一次批量 invocation 用专属批操作，逐项关联另存多对多关系，不改写各项业务操作。只有批本身可记整次 CPU。已登记尝试换父或同键异值报 usage.conflict，跨域报 usage.denied，父不存在或出现环报 usage.snapshot。
+* 生产组合根按受信域分别持久化尝试表（AttemptId 唯一，原四列、资源槽与版本、授权归属引用、预期 Meter 集）及证据表（来源版本、稳定来源键、原时刻、收取时刻、单位、原始数量文本和尝试外键）。不写请求、提示词或任意标签。先记意图再派发，结论独立记录为未发、已发待证、已证实或待核。已发不等于收费，失败不等于免费。派发与落结论之间失联，查原凭据或保持待核，恢复者零次重发业务。无法在入口前登记的崩溃按覆盖缺口处理，禁止把已登记集合宣称为全账户全集。
+* 证据交付前生成不可变工作项，保存 US-07 原字节、目标来源分区与每维确认位，按 Meter 六列再 EventId 的 ordinal 顺序依次等待 RecordAsync，AI 组保留 US-10 的既定次序。Inserted 或 Duplicate 才推进，冲突报 usage.conflict 并隔离该组。业务记录与待投递意图共事务或由同一不可变回执补建。关停后只恢复计量。父子、来源与确认位使用宿主持久列，不向版本 1 的 Observation 追加字段。
+
+### US-14、US-15 · 可选的 Cloudflare 调用证据
+
+`Kx.Usage.Cloudflare` 直接引用 Core、Usage、Cloudflare.Runtime，命名空间 `Kx.Usage.Cloudflare`。它投影经授权的回执，不部署日志作业，不提供 Worker 管理凭据，不引用 Pricing、Diagnostics、Management 或 SharpFlare。Runtime 的 Submission 仅说明提交结论。导入器先对独占的不可变行调 ReadNonce，从受信通道对应的登记表按唯一 nonce 解析 CpuLink，未匹配的行进入隔离计数，禁止逐个尝试最近的候选。CpuEvidence 是匹配后才可传给 Cpu 的内部业务数据，不接受公网反序列化。
+
+```csharp
+public sealed record CpuLink(string Account, string Script, string EventType,
+    string Nonce, string AttemptId);
+public sealed record CpuEvidence(CpuLink Link, long EventUnixMs, long ReceivedUnixMs,
+    long CpuTimeMs);
+public static class CfUsage {
+    public static string? ReadNonce(ReadOnlyMemory<byte> row);
+    public static CpuEvidence? ReadCpu(ReadOnlyMemory<byte> row, CpuLink link,
+        long receivedUnixMs);
+    public static Observation Cpu(ResourceAttempt invocation, Meter meter, CpuEvidence? evidence);
+    public static Observation? Submitted(ResourceAttempt attempt, Meter meter,
+        Kx.Cloudflare.Runtime.Submission submission, bool dispatched, long? measuredUnits);
+}
+```
+
+```csharp
+// 受信导入器已核对通道、槽、脚本版本和事件归属。缺测与补证使用不同快照分区。
+var item = CfUsage.ReadCpu(row, link, receivedUnixMs);
+var cpu = CfUsage.Cpu(invocation, cpuMeter, item);
+await stagingSink.RecordAsync(cpu, context);
+```
+
+1. **来源。** [官方 CPU 说明](https://developers.cloudflare.com/workers/platform/limits/#cpu-time)区分执行 CPU 与 I/O 等待。首版只解析 [Workers Trace Events](https://developers.cloudflare.com/logs/logpush/logpush-job/datasets/account/workers_trace_events/) 的 Logpush 完成事件，取 CPUTimeMs 原始整数毫秒。EventTimestampMs 是平台收到事件的 UTC 毫秒。ReceivedUnixMs 是收集端接收时刻，差值包含执行时间。字段单位与类型锁定，拒绝用位数猜秒或纳秒。Service Binding 调用按[平台规则](https://developers.cloudflare.com/workers/platform/pricing/#service-bindings)核入口请求和各脚本自己的 CPU，禁止叠加一个含子项的总量。Worker 内没有本桥可用的同步 CPU 读数。[Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) 的 invocation 记录及[事后触发的 Tail](https://developers.cloudflare.com/workers/observability/logs/tail-workers/)可独立复核，字段和授权另验，不作为第二笔用量。排除 WallTimeMs、Date.now、Stopwatch、SQL duration、处理器利用率、BridgeStats、日志样本和分析百分位。实测 0 表示该精度报告的零，不能反推精确的亚毫秒用量。CPUTimeMs 包含该次调用的框架和宿主工作，不能标成某段纯业务计算的耗时。
+2. **投递与关联。** 默认关闭。核验 [Workers Logpush](https://developers.cloudflare.com/workers/observability/logs/logpush/) 的账户资格、区域、脚本启用状态、受控目的地和读权限。仅专用、已审查全部控制台输出的部署可发标记。宿主为每次调用单独生成 32 位小写十六进制非全零随机 Nonce，在登记事务内唯一绑定 AttemptId、账户、环境、脚本版本、入口及部署时段，冲突拒绝。仅受信入口向平台控制台写一次单字符串 `kx.cpu.v1.<Nonce>`，与 Diagnostics 采样无关。禁止拼接用户数据或把标记回显、放入请求头或 OTLP。不能独占标记输出或不能阻止业务向控制台转储敏感数据时关闭该路径。按受信归档通道固定唯一账户、部署版本和脚本，跨版本混流须在宿主先用经实证的 ScriptVersion 区分，否则整批隔离。目的地只允许所需字段，不取 Event、Exceptions。解包端限流、解压后逐行限长，在受控内存中只提取匹配项，禁止持久化或外发自由文本。入库只保留规范字段与受保护的来源引用。[Ray ID 可能重复](https://developers.cloudflare.com/fundamentals/reference/cloudflare-ray-id/)，也禁止单用 TraceId、时间邻近、消息 ID 或数组位置关联。
+3. **单行。** ReadNonce 与 ReadCpu 共用解析器。ReadNonce 对合规单标记返回去掉前缀的 Nonce，缺标记或截断返回 null，标记冲突与结构错误遵守下述同一规则。ReadCpu 接收去掉行分隔符的单个 JSON 对象。1..1048576 字节，严格 UTF-8、无 BOM、深度至多 32、每对象至多 128 个字段，拒绝重名（含转义后重名）、坏代理项、注释及尾部数据。link 的 Account、Script、EventType 限 1..256 UTF-8 字节且无控制字符，AttemptId 和 Nonce 沿用登记规则，非法参数报 usage.invalid。按大小写严格匹配非空 ScriptName、EventType 与 link，EventTimestampMs 和 CPUTimeMs 按非负十进制 JSON 整数取 Int64，不经 double，JS 适配端超过安全整数须从原始字节读。Logs 数组至多 4096 项，只从对象中的 Message 单字符串数组精确提取上述前缀标记。无 CPU、无时间、无标记、缺日志或发现以 `<<<Logpush:` 开头或包含该段的日志消息返回 null。两个标记即使一样、保留前缀格式错或标记与登记不符均报 usage.conflict，归属不符报 usage.denied。结构或类型错报 usage.format，整数越界报 usage.overflow。未知字段只校验结构后跳过。先完整验证结构，再判归属、冲突、缺项。读取时间取首次接收的非负宿主 UTC 毫秒。重放沿用首次接收时间，延迟单独保留，不据此改换账期。
+4. **投影。** Cpu 要求 cloudflare、cpu/ms 和已授权的 Worker SKU，核对证据账户与尝试键，拒绝错绑，数量非负。按原 invocation.AtUnixMs 出点，保留供应商 EventUnixMs 两者对照。二者落在不同账期、价段或部署窗口时禁止自动归期。无证据投影 Estimated/null，有证据投影 Measured/CpuTimeMs。只有一个匹配标记对应一次 invocation。父子 Worker 须有各自证据且范围互斥；[Service Binding](https://developers.cloudflare.com/workers/platform/pricing/#service-bindings) 的子调用不能直接加收一个外部请求。批、并发或跨租户共用 invocation 时不得把同一个 CPU 值复制、均分或按 span 占比分账。纯计算段无独立可信计量时禁用按段用量收费。已获授权的固定履约套餐只按其独立合同与终局凭据结算，成本缺口留待核。
+5. **完整性。** [日志采样配置](https://developers.cloudflare.com/logs/logpush/logpush-job/api-configuration/#understanding-sample_rate-and-sampleinterval)与 Workers Logs 头采样、业务跟踪采样分别登记。逐项记录作业版本、过滤范围、作业 sample_rate、已知上游采样状态与覆盖窗口，禁止假定本数据集有 SampleInterval。抽样命中的行仅表明这一笔，禁止乘逆概率补明细。作业停用、丢批、账户受限、未知采样、截断、缺登记均使相关覆盖待核。[Logpush 异步分批且不能补历史](https://developers.cloudflare.com/logs/logpush/)，不存在本协议承诺的到达时限。按来源固定事件时间水位、收取时间和关窗政策版本。达到等待上限也只转待核。登记数、匹配数、重复数、孤行数、缺测数和独立账户汇总须逐窗对照，禁用或有过滤不能靠已匹配率宣称全量。
+6. **迟到与核对。** 来源已能逐项列清却有显式 null 时可发布含未知值的估算，缺少全集证明时仅展示内部尝试清单，账户报价报 usage.snapshot。缺证 A 与补证 B 分区隔离。迟到、乱序和更正先按同一来源键核对原字段，重复只确认，异值拒绝自动覆盖。获准补证从原始证据重建 B，全组确认、核对范围与授权后 CAS 切换，A 可重算。供应商账户日量、调用明细、实际发票和商业账分别保存，日量只作独立核对或整窗替代来源，不能与明细相加。缺乏互斥范围、舍入依据或时区对齐时保留差异，不把余额或差额摊回调用。
+7. **提交结论。** Submitted 仅用于本页 CF 点量，按 Point 验证键、计量和时刻，排除 CPU、模型、队列汇总视图与持续量，禁止用非 cloudflare 的 Provider。dispatched=false 只准 NotSubmitted 且 measuredUnits=null，返回 null，表示没有资源派发。其余未派发组合报 usage.invalid。已派发时三种 Submission 都不能单独推断消费，有同次可信单位时 Measured，缺单位时 Estimated/null，已确认未写入也可能发生读取或请求成本。非法枚举、负数或非法来源拒绝。检查取消、复核授权、登记、记录证据和提交工作项均由组合根负责，桥无网络与重试。
+
+### US-16 至 US-22 · 用同一份资源清单检查每个付费边界
+
+下表扩展 Meter 的维度和单位白名单。维度按实际受信 SKU、区域、计费账户分别存原值。只有独立计费项进入报价，共享池先按价目版本形成一套去重的计价视图。来源值缺失记 null，单位不兼容报 usage.unit。缺少必要明细、未知 SKU 或隐含重试不能定位时留待核。禁止为取计量再发一次业务请求。
+
+| 证据与单位 | 投影及冲突检查 |
+|---|---|
+| US-16 [D1 回执](https://developers.cloudflare.com/d1/worker-api/return-object/) 的 meta.rows_read、rows_written → db.read/row、db.write/row | 同次 batch 每条语句有独立稳定子键，只累加逐条证据。若只能取得整批实测，整批记一次，禁止并用。结果条数、changes、索引推断均不能替代，某语句缺字段只使对应维度未知。现有绑定未暴露时保持缺测，不改变 SQL 包。 |
+| US-16 [DO](https://developers.cloudflare.com/durable-objects/platform/pricing/) 的 request/count、do.duration/gb_ms、SQL 行和 storage/byte_second | DO 计费活跃区间按对象合并并排除可休眠时段，依供应商证据登记一次，GB-s 精确乘 1000 转 GB-ms，不能无损表示时拒绝换算。并发请求墙钟不能相加。持续量按 US-02 处理，计费周期、存储最低期限及舍入必须另核。 |
+| US-17 [R2](https://developers.cloudflare.com/r2/pricing/) 的 r2.a/count、r2.b/count、storage/byte_second、transfer/byte | 按存储类别和实际 API 划分，如 PutObject、ListObjects 属 A，HeadObject、GetObject 属 B。每次真实分段上传请求独立，流片与实际传输字节不直接变成请求数或收费流量。存储量与供应商日均量不能无依据互换。 |
+| US-17 [Queue](https://developers.cloudflare.com/queues/platform/pricing/) 的 queue.write/count、queue.read/count、queue.delete/count | 确认每条消息各阶段实际收费块。按含内部元数据的已核实总字节数逐条除以 64000 后向上取整。[每条上限](https://developers.cloudflare.com/queues/platform/limits/)为 128000 字节，内部约 100 字节不能当作固定常数，重投、过期删除与死信写入独立。仅按本地长度估计时标 Estimated，未知编码开销不推。共享操作池在独立视图以 queue.operation/count 汇合，每个来源键加固定阶段前缀区分，禁止再把三项或 message/count 加入报价。 |
+| US-18 AI 的 ai.*、[Workers AI](https://developers.cloudflare.com/workers-ai/platform/pricing/) 的 model.compute/neuron 与第三方 api.call/count、transfer/byte | 对可信模型回执沿用 TokenObserver.CreateObservations 的原 operationId 和时刻，由尝试表建立一对一来源映射，禁止 Point 再写同一回执。独立 Neurons 来源按原始非负整数记 model.compute，不强套 token 计价组。覆盖同一次调用的两种量只选实际价目的一种报价。供应商重试另收费但无独立 token 回执时记录缺口，整期禁止当已齐。第三方按实际供应商账户、模型或端点 SKU 分隔，网关转发与模型不能重复入账。包内无默认 token 换算、汇率或免费量。 |
+| US-19 并行分片、US-20 队列和恢复、US-21 账户核对、US-22 商业履约 | 宿主将 ParallelAttempt 的前述同名四列投影为 ResourceAttempt。分片重试使用新的 AttemptId，原调用、协调器、队列读写、DO、对象和数据库各自独立。Rows、ReadBytes、WriteBytes 和 Subrequests 是预算或性能记录。只合并互斥物理证据，保留失败、取消及结果未采用的尝试。固定一次业务终局，实际发票更正和成本回补均不得二次扣款。 |
+
+队列视图限定相同 Provider、Account、Sku、Region、账期和计费规则。每条原始点以 `qw.`、`qr.`、`qd.` 之一加原 EventId 变为视图键，保留原时间、数量和 Source，ordinal 归并，超长或重复拒绝发布。不能独立还原三阶段时直接选择供应商整窗操作数来源，禁止再生成分项。所有新增维度沿用 US-07 版本 1 字节。旧读者未识别新维度时保留新分区并停止切换。撤销日志权限后停止新增采集，撤销读权后不得再开租约，历史计量与商业账按各自保留策略受控归档。
 
 ### US-09 · 用业务别名记录、估算和核对
 
@@ -94,7 +161,7 @@ public interface IPricing {
 * US-02 导入器把原区间、Meter、来源行键、总量、实测子增量或恒速依据、分段算法与完整切点另存为不可变来源。新价界或账界落在任一旧子窗内部时，拒绝直接复用左端点观测。按原始证据在独立临时快照重做整组切分与余数分配，不能按旧分段已舍入的数量再分摊。只能证明旧窗增量时，无法拆分的细窗按缺测处理。无原区间或无法核对来源时报 usage.snapshot，指针不动。没有穿越子窗的新边界时可原样复用。新发布只选一套互斥的分段，与原观测隔离，按原分区读旧快照仍得旧报价。QuoteAsync 不解释 seg 键。
 * E21 的宿主导入先验证经审核的 (AccountId,SourceId,LineId) 与原始完整行绑定，三列均非空、重放稳定且同批唯一。与同账户同来源候选按全字段多重集合核对，不能以页码、序号、抓取时间、相同数值或内容摘要代替行键。原键为 `cf.` 后依次附三段，每段为 UTF-8 字节数的无前导零十进制、下划线和原串。点量用作 EventId，持续量再按 seg 切分。所有键含子键须在 256 字节内。先整批预检，缺键、同键异值、超长、单位或来源不明均转复核且零写。同值不同 LineId 分开保留，换序重放仍可逐行查重。管理 SDK 留在管理宿主。
 
-* 维度/单位固定为 request/count、cpu/ms、db.read/row、db.write/row、storage/byte_second、message/count、ai.input/token、ai.cached/token、ai.output/token、ai.input_total/token。单位不同拒绝 `usage.unit`，CPU 不由耗时推断。未知 Quantity 为 null，零为已知无消耗。ai.input_total 是缓存拆分未知的替代总量，不与 ai.input 或 ai.cached 相加，不允许套用缓存差价，Quote 返回未知。供应商 SKU、区域与计费单位不吻合时不可强行换算。新增维度需更新枚举表、导入器和向量。
+* 维度/单位白名单包括 US-16 至 US-22 资源表以及 request/count、cpu/ms、db.read/row、db.write/row、storage/byte_second、message/count、ai.input/token、ai.cached/token、ai.output/token、ai.input_total/token。单位不同拒绝 `usage.unit`，CPU 不由耗时推断。未知 Quantity 为 null，零为已知无消耗。ai.input_total 是缓存拆分未知的替代总量，不与 ai.input 或 ai.cached 相加，不允许套用缓存差价，Quote 返回未知。供应商 SKU、区域与计费单位不吻合时不可强行换算。新增维度需更新枚举表、导入器和向量。
 * Record 在单个事务内以 `(Meter,EventId)` 唯一。已存在且所有字段相同返回 Duplicate，任一不同抛 `usage.conflict`，保持原值。跨重启重放必须携带同一个时间戳。独立计数源不能把同一逻辑事件同时作为推算与实测重复写入。冲突需在导入器形成新快照并保存原证据。Invoice 侧独立按 `(Issuer,InvoiceId,LineId)` 唯一，更正使用独立行和有符号差额，引用同一张发票之前的原行，不覆盖历史。
 * 两种 Reader 均要求稳定快照，按上述唯一键严格升序（Invoice 更正行可先于原行，导入时核对引用）。越界、乱序、重复键和读到其他计量组均拒绝 `usage.snapshot`。同一快照不混入并发写。I/O 逐项消费，每次读取前后检查预算和取消，finally 异步释放，写后中断按同键重读。持久导入以原始行标识和精确十进制文本入库，JS 交互的 long 传十进制字符串，超域报 `usage.overflow`。不要求 BigInteger、反射或线程。
 

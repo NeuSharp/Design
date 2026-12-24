@@ -189,6 +189,47 @@ SQLite 在最后一个业务守卫后按键排序插入 `INSERT INTO kx_guard VA
 
 每次落库都校验状态和 fence，过期写者不能覆盖新结果。重复提交效果由目标按稳定键去重，fence 只防止本地过期写入。Relay 按静态 Destination 分发，队列用 `IMessageBus.SendAsync<byte[]>` 且 Envelope.Id=Effect.Key。普通意图按固定 Kind=`reliability.effect`、Version=1、空关联与父 ID 和持久化 created_ms 封装，重发复用全部原值。Integration 的帧意图按单独静态登记的目的地解码原帧（必须 ID=Effect.Key），直接转发，禁止双重封套。仅在已配 Inbox 的目标声明可重用键。外部请求由适配器保存供应商原生幂等能力、截止时刻与最终响应，默认不支持。LookupAsync 对未找到返回 null，Ready/Leased/NeedsReview 返回 SubmittedUnknown 并附区分状态的错误码，Dead 返回 NotSubmitted，Done 返回 Accepted。队列接受只证明已入队，不能据此唤醒等待业务回执的 Job。配合 [Execution](execution.md) 由宿主事件驱动 Pump，运行时无常驻线程。
 
+### REL24 · 失联发送者和过载
+
+冷启从同一租户与资源的持久 Journal 继续。用已有 PumpAsync，不创建第二种认领协议。宿主在独立受权事件中按分区轮询，队列提醒可丢。最小配置每轮每分区只 await 一次 PumpAsync(1,context)，已核实时间和内存预算才增大 limit。未通过 canClaim 的过载项只顺延 30000ms，不增 attempt 或 fence。先前有未知发送时即使后来容量恢复也要按剩余窗口重算，禁止刷新 created_ms。缺少目标、积压或并发不足只报告滞后与待核数，Worker 数量由平台控制。执行步骤、Relay、外层队列各自计算尝试，不能相乘成为业务重投额。
+
+| 断点 | 后继动作 |
+| --- | --- |
+| 意图已提交，尚未发送 | 新域按原键正常领取。无对应操作证据时只核对，不从日志或提醒创建意图 |
+| Leased 的持有者退出 | 到期前不抢，到期后统一按 Unknown。即便旧进程自报未发，也须满足既有窗口与目标能力。原持有者迟到回执写零行 |
+| 业务端已接受但本地未落回执 | 如果目标支持去重并且新截止严格早于有效期，按同键同原字节重投。否则 NeedsReview，VerifyAllAsync 核实全部尝试。只有单次未发证明不得清除 prior_unknown |
+| 已写 Done，消费端尚无业务结果 | 不重开 Done。发起者按原业务键查收件或任务状态。受控补投须保留原字节、同一去重域、目标确认可重投和独立处置记录，无证据保留待核。队列接单永不代替业务确认 |
+
+### REL25 · 有界有序收件
+
+在 Kx.Reliability 显式组装以下类型，使用 [SequencedBody](messaging.md)。每个 consumer 唯一绑定单个受信 Source、Kind、Version、Stream、处理语义和权限策略。由宿主维护固定分区和流清单。只需无序去重时继续用 InboxHandler。无需 Execution、Scheduler 或云桥。
+
+```csharp
+public sealed record InboxPosition(long Applied,uint PendingMask);
+public sealed class OrderedInbox : IMessageHandler<SequencedBody> {
+    public OrderedInbox(string consumer,string stream,IAtomicStore store,IClock clock,
+        Action<SequencedBody,IAtomicWriter> apply);
+    public Task<Settlement> HandleAsync(Delivery<SequencedBody> delivery,KxContext context);
+    public Task<int> DrainAsync(int limit,KxContext context);
+    public Task<InboxPosition> ReadAsync(KxContext context);
+}
+```
+
+```csharp
+var inbox = new OrderedInbox("stock.x","x",store,clock,
+    (body,w) => w.Put(new RecordKey("stock", "x." +
+        body.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)),0,body.Data,null));
+int count = await inbox.DrainAsync(8,verified);
+InboxPosition position = await inbox.ReadAsync(verified);
+```
+
+1. consumer 为长度≤48 的逻辑名，独占 consumer 和其后缀 `.apply` 两个 Scope，全量装配检查冲突。先验证当前分区及该流权限，逐次检查停止。只由已验证来源的 MessageTable 绑定 HandleAsync。宿主为每次 Drain 和读取重新核权开域，不能保存原请求域或凭据。ReadAsync 强读 `reliability.sequence`，Id=consumer。无行等价 (0,0)。固定格式为 `01, i64 Applied, u32 PendingMask`，大端，位 0 表示 Applied+1 已收，位 31 表示 Applied+32 已收。范围或置位越过 Number 上限为 reliability.corrupt，终点不回卷。所有本节 Cell.Due=null。已收 2 而缺 1 的页为 `01000000000000000000000002`。
+2. 只收指定 Stream 且 Id 等于规范键。错流、错号按 Quarantine(reliability.conflict)。先查 `Operation(consumer,Id,Original)`，按完整帧逐字节比较。相同已收 Ack，异帧隔离，未知 Retry(5)。未命中才强读游标。若号已应用或已置位，重查原操作排除并发，仍缺则报损坏、告警并 Retry(5)。超出后 32 位窗口时 Retry(5)，不得写收件键，重试耗尽交独立死信。其余按当前版本 CAS 置位，同时插入 `reliability.pending` 不可变 Cell，Id 为 consumer 和 Id 的长度前缀组合，Data 为 SequenceCodec 原正文。Response 空字节。只在本次提交确定或同帧重复时 Ack。CAS 失败先重查原操作，同帧 Ack、异帧隔离、未命中 Retry(5)，不得把流并发误判成冲突帧。PendingParent 仍须外层确认。此入口不执行 apply。
+3. 在单独的受权维护事件按已登记流轮转，冷启动和通知丢失后也执行。DrainAsync 的 limit 为 1..32。每次强读游标，低位 0 立即停止。若仍有其他位置位，报告缺号 Applied+1，按 MSG21 恢复。低位 1 只读这一号的不可变页，校验流、号和格式。使用 `Operation(consumer+".apply",Id,页正文)`，同一 writer 核对该页版本 1、Put 游标 Applied+1 且无符号右移一位、同步 apply 一次。apply 只准业务区与意图，禁止改技术区、I/O 或保留 writer。含两项内部守卫总计不超过 16，Response 为空字节。提交确定才继续，最多 limit 次提交尝试，返回本轮直接 Committed 的个数。其他结果停止，Duplicate 或竞争交下一轮从持久游标继续，Unknown 先按相同 Operation 核对。计数不作持久进度。异常传播，禁止跳过出错项。业务更新、意图和游标同存同撤，即使回调并发运行也只有一次有效提交。
+4. 不可变页和操作键沿用现有保留策略，32 是单流未应用数量上限，历史存储另计。生产端以同一事务分号和保存完整帧，流身份和线路一经启用不得复用。恢复单须同时强读原收件 Operation 判定 Duplicate 及 ReadAsync 确认 Applied≥目标号。切换前停止新生产、补齐缺号、核对所有已分配号、排空掩码并保留原读者和回退键。不能凭掩码为零判定未投递的尾号已完成。
+
+参照 Temporal [连续确认边界](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/matching/pri_task_reader.go#L483-L511) 与 [先完成 2、3 再完成 1](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/matching/backlog_manager_test.go#L706-L735)。上游按完成前缀推进确认，Kx 另把业务提交也限制在已收的连续前缀。
+
 ## 持久列编码与迁移
 
 技术状态按上面的五张表直接映射，不序列化 CLR 对象图。外层表版本使用独立元数据表 `kx_reliability_schema(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL)` 的 (1,1)，避免占用共享数据库的全库版本号。主键 TEXT 按 UTF-8 严格往返，BINARY 比较，禁止 NUL、类型亲和转换和隐式数字主键。请求、响应、数据与载荷非空 BLOB；空字节写长度零的 BLOB。effect.response 在无回复时为 SQL NULL，与已收到空回复不同。error 保存白名单静态码 TEXT 或 NULL，不存异常。状态 TEXT 使用 Ready、Leased、Done、Dead、NeedsReview 的准确拼写。reusable 为 INTEGER 0/1。due、until_ms、valid_until_ms 无值用 SQL NULL；时间写精确 Unix 毫秒，0 为合法时刻。已损坏或未知状态报 `reliability.corrupt` 并停止派发，不能当空表重建。

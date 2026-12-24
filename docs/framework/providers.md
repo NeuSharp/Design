@@ -43,7 +43,7 @@ if (saved.Status == WriteStatus.Committed)
 
 **P-Isolation · 存储能力与宿主分开。** Kx.Providers 拥有下列逻辑键、选择表、对象读写和能力判定。可直接注入已经限定租户与用途的 IObjectStore 并构造 ObjectClient，只有同一入口需要按租户或用途选择时才建立 ProviderMap。该表只匹配闭合 T，不调用 DI、扫描实现或协调跨资源事务。可替换存储独立声明能力，R2Store 的包装、前缀、条件比较与上传泵只在 Kx.Providers.Cloudflare。宿主绑定、薄桥和 JS 由 Runtime 适配包管理。列账户下所有桶归 [Management](management.md)，列已授权桶内的对象归本模块，二者的游标、错误与权限不能互换。业务未选择云存储时不加载任何云类型。
 
-对象接口只描述可调用的形状。注册前校验每个用例要求的 Features，调用前仍复核能力、身份和上下文。CreateOnly 和 Section 还须具备各自的扩展接口。自定义实现声称能力但不满足接口时拒绝相应操作，抛出编码为 providers.unsupported 的 KxException，禁止尝试无条件覆盖或全量下载。能力缺失不影响其它已通过的读取。应用在同一请求内借用 store，适配器不得把绑定缓存到下一请求。
+对象接口只描述可调用的形状。注册前校验每个用例要求的 Features，调用前仍复核能力、身份和上下文。CreateOnly、Section 和 Multipart 还须具备各自的扩展接口。自定义实现声称能力但不满足接口时拒绝相应操作，抛出编码为 providers.unsupported 的 KxException，禁止尝试无条件覆盖或全量下载。能力缺失不影响其它已通过的读取。应用在同一请求内借用 store，适配器不得把绑定缓存到下一请求。
 
 ```csharp
 namespace Kx.Providers;
@@ -51,7 +51,7 @@ namespace Kx.Providers;
 [Flags] public enum StoreFeatures {
     None = 0, Range = 1, ConditionalRead = 2, ConditionalWrite = 4,
     Paging = 8, StrongReadAfterWrite = 16, AbortBeforeCommit = 32, CreateOnly = 64,
-    Section = 128
+    Section = 128, Multipart = 256
 }
 public sealed record ObjectInfo(string Key, string ETag, long Size);
 public sealed record ObjectPage(IReadOnlyList<ObjectInfo> Items, string? Cursor);
@@ -92,11 +92,58 @@ public interface IProviderMap<T> where T : class {
 * R2Store 实现 ISectionObjectStore，在绑定提供 ICfR2Section 且同槽 r2.get、body.read、r2.section 和 r2.conditional_read 资格有效时才公开 Section。加一次受信租户前缀，按 [CF17](cloudflare.md) 调用一次 GetSectionAsync，返回前复核前缀再剥去。null 为 Missing 且 Info、Body 均空。合法异标签元数据且无 body 为 PreconditionFailed，返回当前逻辑 Info。命中必须有原 Info 与唯一 body。复用常规读的长度校验器，在读完目标长度后以一字节探针核对 EOF，短读、超读与释放遵循原规则。不得以新版自动续传。调用者读取后显式 await DisposeAsync，提前中断不再读。
 * 对外 HTTP 下载的组装由应用负责。使用 [H-Product](http.md) 的闭包捕获本次可信 info，Found 适配为 IHttpBody，读和释放原样转发，其他两种状态返回 null 表示旧表示已不可用。入口先授权，再查 Head。最初 Head 缺失走 404。版本不稳的请求不交付部分成功。同一 Handler 中不保存上一次调用的资源，Providers 包不引用 Http。
 
+### P11 大对象按片保存
+
+例如归档作业从稳定源按需读取 5 MiB，收到本片回执后保存进度，下一次事件可在相同存储上接着写。单个小回执仍用 P9，普通固定长度一次写仍用原上传泵。仅需断点上传时选择这个扩展。Kx.Providers 定义下列接口，StoreFeatures 中 `Multipart = 256` 独立判定。Kx.Providers.Cloudflare 的 R2Store 额外实现该接口，只有绑定同时实现 [ICfR2Multipart](cloudflare.md) 并通过 multipart 资格才置位。装配缺项为 providers.unsupported。主包不引用宿主、SQL、消息或任务模块。
+
+```csharp
+namespace Kx.Providers;
+
+public sealed record ObjectUpload(string TenantId, string SubjectId, string Key,
+    string UploadId, long Length);
+public sealed record ObjectPart(string UploadId, int Number, int Length, string ETag);
+public interface IMultipartObjectStore : IObjectStore
+{
+    Task<ObjectUpload> CreateMultipartAsync(string key, long length, KxContext context);
+    Task<ObjectPart> UploadPartAsync(ObjectUpload upload, int number,
+        ReadOnlyMemory<byte> bytes, KxContext context);
+    Task<ObjectWrite> CompleteMultipartAsync(ObjectUpload upload,
+        IReadOnlyList<ObjectPart> parts, KxContext context);
+    Task<WriteStatus> AbortMultipartAsync(ObjectUpload upload, KxContext context);
+}
+```
+
+* 只允许为每次新尝试分配**独占且不重复的逻辑键**，例如归档记录内原子分配的 `archive/42/attempt/3`。最终写是无条件的，已有键、条件创建、可见旧版本更新都不走此路径。应用须独占写前缀，无独占资格就关闭该用途。一次 create 不隐含 list、head、条件写或 abort_before_commit。主包不保存绑定，部署信息由调用者随检查点持久化。
+* 每次先按 Core 检查停止，绑定复核租户、主体和效果权限。上传记录只来自该部署可信检查点，不能将客户端传来的 UploadId 或 record 当作权限。R2Store 复核原身份、逻辑键、长度与 UploadId，使用当前租户固定前缀构造 CfMultipart，回程核对完整键再去前缀。不同身份报 providers.identity，非本次上传的部件、非法片号、长度、标签或顺序报 providers.invalid，零派发。原绑定、别名、前缀和部署代必须由恢复方核对后才能取 store。
+* 令 B=5242880，要求总长 L 在 1..52428800000，N=(L−1)/B 向下取整再加 1。片 i 从 checked((long)(i−1)*B) 开始，长度为 min(B,L−起点)，i 取 1..N。调用方保持有效切片到 await 返回。每次调用只处理一片，不能等待整个文件。UploadId 按 CF21 原样往返。ObjectPart 的 UploadId 取已核准的会话，Number、Length 必须与本次相符，ETag 沿用本页精确语法。Complete 前快照并逐项验证同一 UploadId、1..N 升序、逐片长、有效标签和总长。不可将一片的 ETag 当成全件版本。
+* 发送前 CfPortException 按本页同后缀转译。create 或 uploadPart 已发后失联、取消且无最终证据、收到不合法的回执均抛 `providers.submission_unknown`，不返回伪造 UploadId 或 ObjectPart。Complete 成功时 ObjectWrite 为 Committed 且 Info 的逻辑键和全长完全相符，损坏或未决为 Unknown 且 Info=null。Abort 成功为 Committed，未决为 Unknown。两者没有 PreconditionFailed。保留已确认结果，不补发、不以 Delete 模拟中止。Dispose 只释放事件资源。
+
+### P12 恢复到已确认的一片
+
+调用方持久化每次尝试的状态，盘点后才允许发布业务引用。每个上传单写者，由应用在自己的强一致记录上以版本 CAS 领取下一步。保存版本 1、业务操作号、尝试序号、租户、主体、存储别名、部署代及前缀标识、逻辑键、不可变源版本、总长、阶段、待办片号、UploadId 与逐片回执。身份和别名逐字段按 Ordinal 比较。每个部件按尝试和片号单独索引，回执与进度在同一事务写入，不能把 10000 个回执硬塞入单条 KV。日志只记录阶段、片号和长度。未配持久记录时不得声称支持跨事件恢复。
+
+| 已持久化阶段 | 恢复与下一次合法动作 |
+| --- | --- |
+| Creating | 分配新键并写此阶段后，获胜者调用一次 Create。拿到有效 UploadId 后 CAS 为 Open，下一片为 1。重启仍在 Creating 视为结果不明，不再创建同一键，交给隔离清理 |
+| Open | 校验授权、绑定、原始源版本和已确认连续前缀。若下一片 ≤ N，用 CAS 进 Sending(i)，获胜者读源的准确区间并发送一次，保存回执并回到 Open(i+1)。若为 N+1，则校验全表并 CAS 到 Completing。只有 Open 能主动取消并进入 Aborting |
+| Sending(i) | 有证据未发出时可回到 Open(i)。挂起、进程丢失或失联均冻结尝试，禁止二次写同一片。确认发送者已退场且从未启动 Complete 时才可安排一次受控 Abort，否则等待桶生命周期清理 |
+| Completing | 只有获得本次转换的执行者发送一次 Complete。确定成功保存 Committed 和 Info。丢回复或重启时不补发、不 Abort。由独立授权读取者按唯一键取元数据，固定版本逐段与完整稳定源逐字节比对，全部匹配才记为已核实，缺失、失配或无法证明独占时保持待核对 |
+| Aborting | 获胜者只中止原会话一次，确认后 Aborted。丢回复时冻结；单凭 resume 成功或对象缺失不能判已中止。到期后核对清理证据 |
+| Committed 或已核实 | 用原操作号与版本对业务引用做一次幂等 CAS，冲突不得替换已发布版本。中断后先查引用。Aborted 和被冻结的未决尝试都不能发布，新的批准尝试必须分配新键 |
+
+片事件中的最小业务调用如下。store 和 upload 已通过本次审核，片 1 已持久确认，示例文件共 5242883 字节。后续另一次已领取 Completing 的事件才将两片交给 CompleteMultipartAsync。
+
+```csharp
+static Task<ObjectPart> SaveTailAsync(IMultipartObjectStore store, ObjectUpload upload,
+    KxContext context) =>
+    store.UploadPartAsync(upload, 2, new byte[] { 0, 255, 128 }, context);
+```
+
 ## 云端边界
 
-[Runtime 对象端口与能力键](cloudflare.md#可移植签名) 是 ICfR2、ICfR2Create、ICfUpload、CfObject、CfRead、CfPage 及 ICfR2Section 的唯一声明，随 Cloudflare 适配包公开依赖交付。Providers 枚举未显式编号时从零递增。以下 providers.* 错误统一抛 KxException，Error.Code 取对应码，Message 只用固定安全文本，Retryable=false。
+[Runtime 对象端口与能力键](cloudflare.md#可移植签名) 是 ICfR2、ICfR2Create、ICfUpload、CfObject、CfRead、CfPage、ICfR2Section、ICfR2Multipart、CfMultipart 和 CfPart 的唯一声明，随 Cloudflare 适配包公开依赖交付。Providers 枚举未显式编号时从零递增。以下 providers.* 错误统一抛 KxException，Error.Code 取对应码，Message 只用固定安全文本，Retryable=false。
 
-1. Supports 的键依次为 `range`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，按位映射。第八位 section 独立核对 ICfR2Section 和 conditional_read。缺少所需能力直接报 `providers.unsupported`，禁止以先 HEAD 再 PUT 模拟 CAS。云端 GET 返回 null 表示缺失，返回 metadata 但无 body 表示条件失败，非空 body 即使零字节也是命中。只有 Found 包含由消费者释放的 body，异步读取不可并发。元数据 Size 为对象全长，范围读取按实际 EOF 结算。合法范围仅发一次 Get。先判缺失、再判条件失败，二者都不按起点报错。只有确证无交集的 `CfPortException("cloudflare.range", Submission.NotSubmitted)` 映射 providers.range，普通 invalid、transport 分别映射 providers.invalid、providers.transport。范围命中返回有 body 却 Size≤offset 属于矛盾响应，关闭并报 providers.malformed。无法区分结果则关闭 range，零 Head，零全量回退。
+1. Supports 的键依次为 `range`、`conditional_read`、`conditional_write`、`paging`、`strong_read_after_write`、`abort_before_commit`、`create_only`，按位映射。第八位 section 独立核对 ICfR2Section 和 conditional_read。第九位 multipart 核对 ICfR2Multipart 与四项操作。缺少所需能力直接报 `providers.unsupported`，禁止以先 HEAD 再 PUT 模拟 CAS。云端 GET 返回 null 表示缺失，返回 metadata 但无 body 表示条件失败，非空 body 即使零字节也是命中。只有 Found 包含由消费者释放的 body，异步读取不可并发。元数据 Size 为对象全长，范围读取按实际 EOF 结算。合法范围仅发一次 Get。先判缺失、再判条件失败，二者都不按起点报错。只有确证无交集的 `CfPortException("cloudflare.range", Submission.NotSubmitted)` 映射 providers.range，普通 invalid、transport 分别映射 providers.invalid、providers.transport。范围命中返回有 body 却 Size≤offset 属于矛盾响应，关闭并报 providers.malformed。无法区分结果则关闭 range，零 Head，零全量回退。
 2. PUT 使用固定长度的宿主写流，最多一个在途 64 KiB 缓冲，长度 0 也必须读出 EOF。调用方拥有 source，桥只释放 upload。Begin 后循环检查停止条件，读取一片、验证累计长度、等待对应 WriteAsync，再读取下一片。实际长度不匹配报 `providers.length`。EOF 后确认未停止才允许 Complete。AbortBeforeCommit 要求发出 Complete 之前宿主不得暴露新结果。若实现不能保证，关闭该位并拒绝这类上传。按声明长度保留最后一片到 Complete，空对象只在 Complete 时提交。严禁先发全部字节再试图撤销可见对象。
 3. 正常提交为 Open → Completing → Committed / PreconditionFailed / Unknown。提前拒绝走 Open → PreconditionFailed，缺少确证走 Open → Unknown。Open 期间失败、取消或 Dispose 只发一次 Abort，等待其结算并释放。Abort 失败须保留原始错误与辅助观察；无法证明未提交时返回 Unknown。Complete 返回 null 只在附条件且确认失败时表示 PreconditionFailed，成功含 metadata；已发送后失联、错误响应无法解析或提交确认丢失均为 Unknown。未知写入不重放，留给调用者用独立证据核对。Delete 未附条件，已确认缺失也算完成，超时后保持 Unknown。绝不补发删除来“回滚”。
 4. List 的 limit 为 1..1000，按单页拉取。Truncated 必须有非空新 cursor，结束时 Cursor=null，不以返回条数判断终止。单页相同 token 报 `providers.cursor`。公开静态 `ObjectListings.Pages(IObjectStore store, string prefix, int limit, KxContext context)` 返回 `IAsyncEnumerable<ObjectPage>`，从空 token 开始，保存本次序列的已见 token，拒绝环和超过 1024 页的继续读取，退出时释放集合。游标仅由原调用在同租户、资源和查询范围内复用。跨页不提供并发写入时的快照保证。

@@ -127,6 +127,15 @@ return result.Value;
 
 参照 [Resilience4j Spring FallbackExecutor.execute](https://github.com/resilience4j/resilience4j/blob/f1c3be8e79d09c70d457b2f89c3f89d03f1b5720/resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/FallbackExecutor.java#L24-L40) 及 [testPrimaryMethodExecutionWithFallback](https://github.com/resilience4j/resilience4j/blob/f1c3be8e79d09c70d457b2f89c3f89d03f1b5720/resilience4j-spring6/src/test/java/io/github/resilience4j/spring6/fallback/FallbackExecutorTest.java#L26-L42)。保留显式选用兜底的体验，静态泛型委托取代按名反射，保留原管道回执。
 
+## RS17 · 在共享执行槽内做一次传输
+
+[Governance](governance.md) 的池跨入口保留租户计数、分区和已分配资源。这里的管道只负责一个进程内的调用。普通只读用户继续直接调用 RunAsync。需要在共享分片上应用熔断时，由应用组合两个独立接口，Resilience 仍只引用 Core，不能从 Snapshot、熔断代数或本地排队长度推断整个池有空位。
+
+1. 在任何本地许可之外申请分布式容量，等待时零 RunAsync、零回调、零本地队列。只有拿到唯一启动回执才进入本地管道。先核实平台预算、剩余时间和父取消。该路径的上游策略为 `new Options(MaxAttempts: 1, QueueSize: 0, QueueWaitMs: 0)` 与 `new CallSpec(ReplaySafety.Never, null)`。每租户的本地保护值仍生效。不得在本地槽里等另一个池，也不能在本地再排一条等待队列。
+2. 若开路、繁忙或停止接收，调用方取得 NotSubmitted，无业务回调，已成功启动的容量在证实未向目标派发后按原票结束。已确认的上游拒绝只按适配器证据判断是否提交。遇到可信的资源限流且证实没有受理，可返回 Retryable=true、NotSubmitted 和非负 RetryAfterMs。携带相同 HTTP 状态却没有这份证据时保持 Unknown。管道均不睡眠、不替换目标、不开第二次尝试。外部持久所有者先核对再决定延期，下一次物理尝试仍使用原业务幂等键。
+3. 本地计时器响起只触发取消，在途回调未退出前保持本地槽。传输返回后可以交回本地槽。若远端任务仍在运行或停止证据缺失，跨入口容量继续占用，即使本地 Active 已为零。确认所有受控工作停止后由授权核对事件归还一次。未决商业效果另行保留，不从槽的释放推断是否要扣费。应用不以重建本地实例、换区或开启只读兜底抵消这项占用。
+4. 一次本地授权期间若授权主体或租户不匹配，必须在派发前终止。传输不能把调用子上下文保存给后继事件，后继事件重新验证并受原业务截止约束。队列的确认与再投归持久层。关停时依次停收新工作、处理已授权调用、保存核对记录、清理本地管道和依赖，未确认停止的占位保留。
+
 ## 研究对照
 
 2026-12-23 读取 Polly 稳定 [8.9.1](https://github.com/App-vNext/Polly/tree/8c62032728ca06347daea183d1b45792cbf47216) 及 main，[RetryResilienceStrategy.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/src/Polly.Core/Retry/RetryResilienceStrategy.cs)、[RetryResilienceStrategyTests.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/test/Polly.Core.Tests/Retry/RetryResilienceStrategyTests.cs) 和 [TimeoutResilienceStrategyTests.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/test/Polly.Core.Tests/Timeout/TimeoutResilienceStrategyTests.cs) 抽查同版。`ExecuteAsync_CanceledDuringDelay_EnsureNotExecutedAgain`、`Execute_CallerCancellation_EnsureExceptionCarriesCallerToken` 对应 RS03/04。[RetryHelperTests.cs](https://github.com/App-vNext/Polly/blob/2f2627dd1dc7e28d3112aef375ad55f4152c45fb/test/Polly.Core.Tests/Retry/RetryHelperTests.cs) 的溢出与最大延迟对照 RS02。这里使用有界全抖动，未复刻 Polly 的具体随机分布。

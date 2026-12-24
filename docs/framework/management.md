@@ -116,6 +116,25 @@ public interface IWorkerAnalytics {
 
 * GraphQL 不使用 REST success 外层。HTTP 成功仍检查 errors，非空时丢弃部分 data 并报 cloudflare.provider。只接受 data.viewer.accounts 恰有一项且包含上述数组；空数组仅表示没有样本。校验脚本完全匹配、时刻在窗口内，计数为非负且不超过 9007199254740991 的整数。达到 100 条时不直接交付，以 start + floor((end−start)/2) 二分半开窗口，深度优先先左后右。整次 ReadAsync 共享 63 次查询额度，含根和未饱和叶。下次发送前额度耗尽或饱和窗口只剩 1 ms 报 cloudflare.cursor，丢弃所有暂存叶。第 63 次恰好遍历完可成功。按时刻、脚本、状态排序，重复维度拒绝。未知 status、type、kind 和 phase 原样保存，不赋予成功、放行或激活语义。自适应统计不作为可结算用量。
 
+### CM02 · 在授权范围内复核活动与费用缺口
+
+操作员先在独立管理宿主阅读 CF14 的活动趋势，再按另一项资格读取 CF15 的账户日量。默认七项权限互相独立，日志作业配置权、归档读取权、开票读取权和商业账权限均在此表之外。此流程只用已有 WorkerAnalytics.ReadAsync、ResourceAdmin.UsageAsync 与传输接口。它不增设可执行任意 GraphQL 或 Logpush 配置的通道。
+
+```csharp
+var activity = await analytics.ReadAsync(account, script, startMs, endMs, verified);
+var accountDays = await resources.UsageAsync(account, day, day, verified);
+```
+
+* account、script、day、startMs、endMs 来自经审核的排障任务。两次调用分别复核资格与停止，先缓存本次受控结果。交付前由宿主按原任务、操作员、当前资格、账号与环境再授权。没有同时获准或已撤权时不交付合并视图，禁止跨账号兜底。两种单项查看按各自权限独立提供。管理取数不自动触发限流、伸缩、重试付费操作或扣款。
+* [Workers Metrics](https://developers.cloudflare.com/workers/observability/metrics-and-analytics/) 有聚合延迟。GraphQL 的请求、错误和子请求按 UTC 窗口、脚本和状态分别展示，按原维度严格去重，禁止把请求与子请求相加后当作可收费请求。未返回样本与返回 0 区分，未知状态单列。P99、抽样计数或聚合脚本名不能复原一次调用。运维日志只记静态操作、资格结果、窗口跨度、样本数、观测延迟与状态，禁止输出脚本、账户、头和原始正文。
+* [Usage v2](https://developers.cloudflare.com/api/billing/usage/methods/get-account-usage-v2/) 是账户级消费明细。导出原始数量词法、时段、单位与更正类别，不能由单天记录反推租户或脚本。按同来源、账户、计费范围、时区、版本与单位核准映射后才与外部汇总比较。真实账单由获准的核对宿主另取。未实证可用的账户保持 unsupported，不能自动换用更高权限、旧 API 或有价 POST。
+
+### CM03 · 管理读取与调用证据分离
+
+[Workers Trace Events](https://developers.cloudflare.com/logs/logpush/logpush-job/datasets/account/workers_trace_events/) 的 CPUTimeMs 是异步调用级数据。[Usage 的 US-14、US-15](usage.md) 在单独的受信导入器中按标记及来源关联。WorkerSample 与 UsageLine 均没有可供逐次调用使用的唯一键。管理端不得混入日志正文、以接收时刻冒充消费时刻或根据日期与 Ray ID 补关联。管理客户端停用不会阻塞资源尝试记录，日志关闭也不授权用 CF14 的统计值补 CPU。
+
+联合核对仅交付已授权账户各自的日量、来源时间区间、读取时刻、配置版本、完整性状态及缺口数量。保留每日原始重复次数和未知单位，禁止先合并再判断完整性。跨日边界、舍入或共享额度规则未核准、日量缺失、出现 Correction、日量与独立明细不一致都进入受限复核。不得自动修补调用、改写已发布分区或重收费用。管理侧归档从别名访问，送入独立消费者前和实际发布前均按当前授权复查。撤权、超时、进程中断或分页失败时废弃本次暂存结果，保留上一份已核验快照，从头重读，不能免授权复用。
+
 ### 管理端跨页一致性
 
 对外的 NumberPage 不暴露供应商总数。另由 ResourceAdmin 提供 `Task<IReadOnlyList<DnsEntry>> AllDnsAsync(string zoneId, KxContext context)` 和 `Task<IReadOnlyList<AccessApp>> AllAccessAsync(string accountId, KxContext context)`。内部共用解析器同时返回单页、可空 total_pages、可空 total_count 和解压字节数。每次扫描新建状态，独立单页调用无副作用。首个非空总数固定，后续提供时必须相等。任何总数非整数或负数、页内 count 与实际行数不符、总页数缩小、末页累计行数与已知 total_count 不同均报 cloudflare.malformed。仅有 total_count 时先以累计行数决定是否继续，不凭短页提前结束。到已知总页数时不再探测额外空页。没有总数时满页才继续。声称还有后页却返回空页、重复 ID、页数超界为 cloudflare.cursor。DNS 与 Access 两种全表扫描均限累计解压 8 MiB，超限报 cloudflare.limit，失败时丢弃临时清单。通过只证明扫描过程内部一致，不提供供应商时间点快照。

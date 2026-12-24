@@ -75,3 +75,11 @@ ai	AI.Retrieval.Cloudflare	bridge	AI.Retrieval,Core,Cloudflare.Runtime
 diagnostics	Diagnostics.Health	portable	Core
 usage	Usage.Pricing	portable	Core,Usage
 harness	Harness.Approvals	bridge	Harness,Harness.Execution,Execution,Reliability,Core,Messaging
+parallel	Parallel	portable	Core
+parallel	Parallel.Execution	bridge	Core,Parallel,Execution,Reliability,Messaging
+parallel	Parallel.Cloudflare	bridge	Core,Parallel,Parallel.Execution,Cloudflare.Runtime,Messaging,Messaging.Cloudflare,Providers,Providers.Cloudflare,Execution,Reliability
+governance	Governance	portable	Core
+governance	Governance.Cloudflare	bridge	Core,Governance,Cloudflare.Runtime
+usage	Usage.Cloudflare	bridge	Core,Usage,Cloudflare.Runtime
+credits	Credits	portable	Core
+credits	Credits.Cloudflare	bridge	Core,Credits,Cloudflare.Runtime

@@ -158,9 +158,77 @@ public interface IStagedStep : IJobStep {
 
 参照 [SimpleJobExplorer.findRunningJobExecutions](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/SimpleJobExplorer.java#L205-L216) 及 [testFindRunningJobExecutions](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/test/java/org/springframework/batch/core/repository/JobRepositoryIntegrationTests.java#L41-L52)。保留 Spring Batch 查询与控制分离，限已授权分区的给定键或按定义分页发现。
 
+### EX30 · 活步骤心跳与中断
+
+`JobLease` 增加 `public Task HeartbeatAsync(int ordinal,KxContext context)`。仅在本轮受权步骤内显式 await，ordinal 是本次租约内从 1 连续递增的报告序号，取 1..4，禁止并发调用。没有定时器或自动续租。长工作在可恢复边界返回 Repeat，或 Wait 等待外部工作完成。例中处理两段可重算数据，第一段结束执行 `await input.Lease!.HeartbeatAsync(1,context)`，两段都结束才交 StepResult。崩溃时允许两段重算。可独立提交的每段应各返回一次 Repeat。
+
+```csharp
+public sealed record JobHeartbeat(long JobRevision,long Fence,int Ordinal,long AtUnixMs);
+public sealed class JobHeartbeatReader {
+    public JobHeartbeatReader(IAtomicStore store,IJobAccess access,IClock clock);
+    public Task<JobHeartbeat?> ReadAsync(string jobId,KxContext context);
+}
+```
+
+- 按当前域重新核对 run、租户和停止条件。取时钟 t，校验 0≤t<UntilUnixMs。用原 JobLease.Require(writer,t,context) 及独立技术操作 `execution.pulse`、IIdSource 新键，CAS 单独的 `execution.pulse` Cell，Id=JobId、Due=null。Request 为 s JobId 后跟本次完整页，Response 为空字节。页为 `01 0d, l JobRevision, l Fence, b ordinal, l AtUnixMs`。同租约必须接上前号，后继首次报告可覆盖较旧租约的页并将号重置为 1，不能覆盖更新租约。先强读页取得版本，首次按 0 插入。Ordinal 只描述本租约内顺序，报告时间不用作抢占依据。例 (3,1,1,5000) 为 `010d00000000000000030000000000000001010000000000001388`。本页不带正文，永远不改 Job、槽、事件、截止或检查点。每次计一次技术提交与一个操作键，未用此功能的执行零额外读写。
+- 参数越界或本域乱序报 ArgumentException，重入报 InvalidOperationException。持有者被暂停、取消、替换或截止，守卫失配报 execution.stale。提交未知只核对本次 Operation，未能确定报 execution.heartbeat_unknown。两种情况均令该次租约在本地失效，步骤即使捕获异常也不能再提交，运行器丢弃结果、不开新意图。若仍 Running，按原截止恢复。撤权按既有暂停规则。客户端取消只影响本次调用，持久取消必须显式 ChangeAsync。并发控制命令先提交时，迟到步骤和心跳均不得覆盖命令。
+- Reader 在 read 授权下强读 06、0d、06。修订变更报 execution.stale，未运行、已到期、没有报告或仅有旧租约报告返回 null，只有当前 Running 且两标识相等返回副本。未来修订、同版错 Fence、越界字段或 AtUnixMs≥该租约截止报 execution.corrupt。无权、存储失败不能当 null。监控不可根据漏报直接改派或认定外部操作未发。
+
+### EX31 · 分页核对、重放范围与补偿
+
+```csharp
+public sealed record HistoryPage(long ThroughRevision,long After,IReadOnlyList<JobEvent> Events);
+public sealed class JobHistory {
+    public JobHistory(IJobStore jobs);
+    public Task<HistoryPage?> ReadAsync(string jobId,long after,long? throughRevision,
+        int limit,KxContext context);
+}
+```
+
+调用 `await history.ReadAsync("j",0,null,16,context)`，后续传回前页 After 和 ThroughRevision。每页重走 GetAsync 的 read 授权。首轮取该 Job 当前 Revision 冻结上界，续页不得超过读到的 Revision。after 在 0..上界，limit=1..64，数值域错报 ArgumentException。首轮未找到返回 null，续页目标丢失或上界倒退报 execution.stale。恰到上界返回空页。其余调用一次 ReadEventsAsync，取 min(limit,上界−after)。数量必须足、编号从 after+1 逐一连续，逐条按 04 校验 Kind、Data、首项 job.started 只在 1 出现。缺页、重复、跳号、错键或尾字节均报 execution.corrupt 并丢整页。After 为交付末号，空页保持入参。返回独立只读快照。宿主将游标与租户、资源代际、JobId、权限视图一起保存，换域废弃。业务投影按这些标识和 Number 去重，整页确认后推进，失败重读原页。新事件另开一轮，从旧上界开始。
+
+只可回放已提交的调度元数据。04 不包含业务输入、等待回复或结果，不能重建完整 06、复跑步骤或重发意图。恢复依次核对 06、0b、被引用的 03 与仍在等待的 0c，损坏隔离，历史不得填补缺失证据。步骤依赖由同一 Job 的 Advance 或受信号约束的 Wait 表达。正向 A、B 已完成，C 发起补偿后先执行 undoB，确认后才运行 undoA。反向 Wait 的有效 Signal 使同一反向步骤再次可领取，保留 compensating 和 reverseOrdinal，不能误走 C。B 的补偿位和新游标同批提交，重放此前事件不改变位图。反向失败进 NeedsReview，禁止用正向 Retry 跳过。取消有未决意图时先核实终局，绝不暗中触发补偿。补偿若需外调，同样用独立稳定 Effect.Key 和 Outbox。
+
+### EX32 · 冷启动和多个 Worker 投递
+
+```csharp
+public sealed class JobRequestCodec : IMessageCodec<JobRequest> {
+    public JobRequestCodec();
+    public byte[] Encode(JobRequest body);
+    public JobRequest Decode(ReadOnlyMemory<byte> bytes);
+}
+public sealed class JobStartHandler : IMessageHandler<JobRequest> {
+    public JobStartHandler(IJobScheduler jobs);
+    public Task<Settlement> HandleAsync(Delivery<JobRequest> delivery,KxContext context);
+}
+```
+
+以上两类归 Kx.Execution，组合宿主显式引用 Messaging、Execution、Core。接收 Worker 的 JobRuntime 还要装配既有的 Reliability、Resilience 和已验证的存储，使用云队列和 Alarm 才加各自桥和 Cloudflare.Runtime。绑定例中 inbound、outbound 来自受信部署连线，resolve 为本条域的 `Func<KxScope,IJobScheduler>`。
+
+```csharp
+var codec = new JobRequestCodec();
+var table = MessageTable.Create(b => {
+    b.Reason("execution.conflict");
+    b.Input<JobRequest>(inbound, "execution.start", 1, codec,
+        scope => new JobStartHandler(resolve(scope)));
+    b.Output<JobRequest>(outbound, "execution.start", 1, codec);
+});
+```
+
+1. 发送端按稳定租户、分区和业务键固定 JobId、全量 JobRequest 与完整封套。Codec 只委托 JobWire 的 01，坏输入解码抛 FormatException 供隔离。接收者只接受上述 Kind 和版本，Envelope.Id=JobId，保留 `s.` 不对外开放。错头、错号或保留键按 messaging.malformed 隔离。入口先验证分区、来源和租户，正文不能决定路由。一次只 await StartAsync，确认初始提交或相同重复才 Ack。相同租户 JobId 异请求走 Quarantine(execution.conflict)，未决和暂缺定义 Retry(5)，PendingParent 先过外层门，权限失败按拒权终止本次处理。不会将重投当 Retry 命令，也不会在 Handler 内 Tick。既有 Batch 的直接启动 Effect 仍用独立键、01 请求和 09 回复，不套这个队列封套。
+2. 每次冷启按同一受信分区重建资源、授权和定义表，读取持久状态。队列入口确认启动后由宿主刷新 Alarm，失败保留已提交结果，用静态分区的 Cron 补扫。扫描事件和 Relay 发送事件分别开域。外部控制者只对已登记分区分派，JobRuntime 只管本分区四槽，不转移租约。重复通知只会争用同一 Job/Slot/事件写集。满槽停止新领取，不推高 Attempt 或阻塞等待，不影响核对已有等待项。控制面按已知 JobId 强读 ReadStatusAsync，核实终态及业务结果后自行推进依赖。扇出和跨分区汇合由上层持有，Execution 不解析依赖图、不扩容、不从平台接单回执推断已完成。
+3. 当生产端只见 Accepted 或提交未知且始终找不到 Job，先验证原线路、授权和读取资源。用保存的原封套在同一去重域补投，重发时仍允许旧投递到达。丢失原字节、分区代际变化或旧键已退役则进入人工核对。已存在 Running 的孤儿按原到期条件收回，已存在 Waiting 则只核对原 Effect。终态重复只读，失败不得自动另起 ID。记录领取数、过期数、冲突数、最老到期延迟和待核数，不用租户、任务或载荷作指标标签。
+
+**队列到 DO 的装配。** 本地已持有同一原子资源时直接用 MessageDispatch。队列事件需要进入另一对象时，组合宿主再直接引用 Messaging.Cloudflare、Execution.Cloudflare 和 Cloudflare.Runtime。宿主实现 IMessageDispatch 装在 QueueConsumer 与对象内的真实 MessageDispatch 之间。每个受信 Source 在部署清单中绑定唯一租户、工作分区、对象名、入口策略和资源代际，不根据帧正文选对象。按 [CF18](cloudflare.md) 用私有 ICfObjectRoute.InvokeAsync 做一次分派。DO 的业务账本仍是已验证的 IAtomicStore 与 IRelay，不把 ICfAtomicObject 当作 IAtomicStore，禁止对同一存储再注册第二写入协议。
+
+- 应用命令由专用工作对象入口识别，按下文大端编码 `01 01, s source, s receiptId, u32 attempt, l deadline, d original`。来源用逻辑名，receiptId 和 attempt 同 Messaging，attempt≤Int32.MaxValue。deadline 取传入校验期限与本事件预算的较早绝对 UTC 毫秒。原帧限 120000 字节，命令还受实际路由上限约束。deadline 在 UTC 毫秒范围内，有界预算缺失时拒绝转发。非规范长度、非法字段和任何尾字节都不得进入分派。由受信入口按事件生成，永不作为 JobRequest 或去重比较字节。对象先验证私有线路、时限及本对象的分区授权，开新事件域后以原参数调用本地 DispatchAsync。确认操作后根据当前最小到期刷新本对象 Alarm。PendingParent 只允许作为尚待输出门的结果交本次对象响应，未能得到可核对的确认时返回重试，后继重投先核对原操作。
+- 响应限定 `01 01` 为 Ack 或 `01 00` 为 Retry(5)，只有本地分派已完成相应处理或隔离且输出门通过才在队列侧兑现 Ack。其他字节、响应丢失及提交未知保留未确认状态，队列侧只决定 Retry(5)，不在本次处理里重调。父取消继续按 QueueConsumer 规则终止未结算条目。可恢复性依赖同一线路重投、原键查重和独立 Cron。若不能验证来源、存储能力或预算则关闭该分区入口。以上转接代码属于应用组合，不增加运行包反向引用。
+
+对照 Temporal Server [心跳检查与进度](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/history/api/recordactivitytaskheartbeat/api.go#L73-L87)、[重试时读取心跳详情](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/tests/activity_test.go#L1214-L1238) 及 [缺段历史测试](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/frontend/workflow_handler_test.go#L2812-L2854)。Kx 固定步骤预算，恢复依据为已提交检查点，心跳只暴露租约内存活情况。
+
 ## 持久执行算法
 
-`IAtomicStore` 的 Area 分为 `execution.job`、`execution.event`、`execution.step`、`execution.schedule`、`execution.slot`、`execution.partition`、`execution.definition`、`execution.effect`。记录使用显式版本前缀 1，网络字节序整数、u32 字节长度加 UTF-8 文本或原字节，nullable 用独立 0/1 标签，枚举按声明顺序从 0 编号，未知值拒读。复合键按 Reliability 长度前缀组合。Job 内保存最后已提交的步骤记录键、不可变定义标识、初始载荷、当前输入、优先级、状态、暂停前状态、步号、尝试、最近检查点、等待键、下一到期、租约截止、fence、是否补偿和反向游标。每次状态变化写 Job Cell（Version 即 Revision）和同版本事件 Cell（Number=Revision，Kind 为 `job.started`、`job.claimed`、`job.progress`、`job.waiting`、`job.resumed`、`job.paused`、`job.failed`、`job.review`、`job.compensating`、`job.completed` 或 `job.cancelled`；Data 只编码 StepId、Fence、Attempt 和可空 ErrorCode）。不得写入载荷。可按完整事件重建外部进度，恢复执行读取已提交状态，不重跑历史程序。
+`IAtomicStore` 的 Area 分为 `execution.job`、`execution.event`、`execution.step`、`execution.schedule`、`execution.slot`、`execution.partition`、`execution.definition`、`execution.effect` 和按需使用的 `execution.pulse`。记录使用显式版本前缀 1，网络字节序整数、u32 字节长度加 UTF-8 文本或原字节，nullable 用独立 0/1 标签，枚举按声明顺序从 0 编号，未知值拒读。复合键按 Reliability 长度前缀组合。Job 内保存最后已提交的步骤记录键、不可变定义标识、初始载荷、当前输入、优先级、状态、暂停前状态、步号、尝试、最近检查点、等待键、下一到期、租约截止、fence、是否补偿和反向游标。每次状态变化写 Job Cell（Version 即 Revision）和同版本事件 Cell（Number=Revision，Kind 为 `job.started`、`job.claimed`、`job.progress`、`job.waiting`、`job.resumed`、`job.paused`、`job.failed`、`job.review`、`job.compensating`、`job.completed` 或 `job.cancelled`；Data 只编码 StepId、Fence、Attempt 和可空 ErrorCode）。不得写入载荷。可按完整事件重建外部进度，恢复执行读取已提交状态，不重跑历史程序。
 
 1. Start 用 `execution.start` + JobId 做 Operation 去重，Request 为完整规范化 JobRequest。相同输入返回相同初始视图，当前状态另查；相同 ID 不同输入报 `execution.conflict`。新建前须找到定义，否则 execution.incompatible 且零写入。普通与周期创建同事务插入类别 0b。立即或延期任务初态 Ready，首次 Revision=1、Fence=0、Attempt=0。消息入口 `IMessageHandler<JobRequest>` 仅在创建已确认或相同重复时 Ack。瞬时任务直接 await 同一 IJobStep、Attempt=1、Fence=0、Prior=null，限 Complete/Fail，不进入调度器，不得返回 Effect。
 2. TickAsync(1..32) 对当前租户仅在装有 source 时先处理至多 8 个到期 Schedule，再从 DueAsync 取最老 64 个候选，按每等待 60 秒优先级加 1、最高 9 降序，再按到期和 ID 升序。每个候选本轮最多推进一步，返回实际获得的 job 租约数。每租户每分区固定 4 个持久槽。一次 CAS 同时写 Job、可用 Slot 与事件，设 Running、Fence+1、Attempt+1、租约 30000ms，Due 为租约截止。到期槽可被新任务取得。抢占以 RequireWindow(max(所有被替换的旧租约截止，任务原 Due),新截止) 在存储端验证，恢复耗尽的终止写以旧截止为下界、无上界。过期任务恢复按旧 Revision 和新槽的当前版本分别 CAS，不修改已被其他任务占用的槽。Slot 保存 JobId、Fence、截止和版本，后续更新同时 CAS 两份记录防止过期所有者覆盖。无法获得不阻塞。实例内通过 Resilience 仅调用一次，限时 20000ms，剩余预算小于 1000ms 不抢占。租约仅用于排他推进，禁止直接在可能重做的步骤中执行无保护写入。
@@ -197,6 +265,7 @@ public interface IStagedStep : IJobStep {
 | 0a / Signal | `s JobId, s EffectKey, d Payload`，用作信号请求比较。调用方不能反序列化整个 StepResult 控制下一步 |
 | 0b / execution.definition | 主键 JobId，字段为 `s JobId, s Definition, h Version, h count`，按普通 ordinal 顺序写 count 组 `s StepId, h Schema, b hasCompensation`，标志 01 时追加 `s CompensationId, h CompensationSchema` |
 | 0c / execution.effect | 主键 Effect.Key，字段为 `s EffectKey, s JobId, s Destination, h replyVersion`。与 Relay 使用相同目标，回复版本与 Job 版本独立 |
+| 0d / execution.pulse | 主键 JobId，字段为 `l JobRevision, l Fence, b ordinal, l AtUnixMs`。独立观测页，不作为 Job 引用或恢复输入 |
 
 `completed` 和 `compensated` 各恰好 16 字节，步骤 k 映射到第 (k-1)/8 字节的低位起第 (k-1)%8 位，未使用位为零。补偿集合是完成集合的子集。非补偿时 reverseOrdinal=0。只有 Running 允许持有非空 slot 和 until；二者必须同时存在，且 Cell.Due 等于 until。每个已完成步骤还需保留最后成功的步骤引用，在 `completed,compensated` 两字段之后按 completed 置位顺序追加每步的 `l committedRevision`，无额外项数。latestStepRevision 是给外部读取的快照，priorRevision 是下次本步的恢复依据；两者允许不同。加载时按键精确取一条，不扫描历史。读取当前指针后并发出现更高 Revision 不改变所读不可变页。引用缺失、引用跨 Job 或指向未来为损坏。sourceVersion、outputRef 至多 128 字节；errorCode 限 64 ASCII 字节。`start≤next≤end`、`succeeded+failed=next-start`，记录索引严格递增且属于已推进区间，failed 必须等于 skippedCount。保留最多 10 项固定错误码，无原始输入。
 

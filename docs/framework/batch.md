@@ -125,6 +125,21 @@ var page = await App.Progress(scope).ReadAsync(created.JobId, 0, scope.Context);
 
 复用原区名、键、版本和类别，不复制或清空行。以下字段顺序紧密排列，b、h、l 依次是无符号 8 位、无符号 16 位、有符号 64 位，整数均大端。布尔只取 00 或 01，枚举按声明从 0 起。s 和 d 均为大端 u32 字节数加原内容，s 必须严格 UTF-8、无 BOM、无规范化。?X 用 00 表示空，01 后紧随 X 表示有值。先校验剩余长度和字段上限再分配，截断、溢出、尾部或不合法标签均报 execution.corrupt，未知版本或类别报 execution.incompatible，保留原行且零写入。类别 08 开头两个字节是十六进制 01 08，JobId 与 partition 按 “十进制字符数_段值” 拼接，整数段不补零。例如 load.7 的第 0 区键为 `6_load.71_0`。分区首次提交 Version=1，后续跟随 Cell 版本递增。旧库切换时逐项比对 08 与对应最后一次分块步骤的 State.Data，末步完成不改变分区页。
 
+### BA06 · 分区先后完成与孤儿恢复
+
+沿用现有父步骤与 BatchMonitor。父检查点的“当前汇合号”取 0 起的第一个未累计分区。所有启动得到合法 09 之前，当前汇合号、累计数均为 0。完成数严格取已连续确认的区间 [0,当前汇合号)。一轮从该号开始按序 await InspectBatchAsync，最多 16 个。只有同版 Completed 且页号、总分区数、SourceVersion、Start、End 与初始分区相符、Next=End、成功与跳过之和恰等本区长度，才累加并前移。已确认完成却缺页、越界或累计溢出报 execution.corrupt，零新检查点，隔离受损记录。跨修订只丢本轮观察，下一轮从已提交号再读。先完成的后续区无需重跑，也不能填补前面的缺口。
+
+| 三个子任务均已确认启动，源 s7 长 6，每区 2 项 | 下一次父检查点 Data，固定 20 字节 |
+| --- | --- |
+| 2 已完成，0 未完成 | `0003000000000000000000000000000000000000` |
+| 0 已完成且跳过 1，1 仍在运行 | `0003000100000000000000010000000000000001` |
+| 1 和 2 均成功且未跳过 | `0003000300000000000000050000000000000001` |
+
+- 已有启动意图而父尚无回执，只核对原效果，须由原启动端按相同请求查重取回初始 09。当前 JobView 不能合成首次响应。若子已执行而父失联，子提交仍有效。父恢复从已提交游标重读，未收到授权确认前不累计。09 已确认却查不到子时先核验资源与租户，仍缺视为损坏，禁止重建空子任务。暂停、取消父任务不隐式撤销独立子任务或外部输出。需要终止子时授权控制者按清单逐个 ReadStatusAsync、ChangeAsync(jobId,revision,Command.Cancel,null,context) 和复查 CancelPending，保留已提交页，竞争后重新判断，未决意图交既有核对流程。
+- 旧持有者在读取、构造输出或提交回执之前失联，后继只根据已提交 08 与 03 选择下一页。心跳、临时输出、内存页计数均没有写权。分区内恢复依赖同资源强读与原租约 CAS。资源不同的子任务由上层提供指向已核验分区的组合适配，单区 08 只由当地运行器写，父只消费已确认的观察。普通多区 Batch 不安装跨分片控制器，不在 Batch 中另建依赖图或跨库事务。
+
+参照 Temporal [完成前缀记账](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/worker/batcher/activities.go#L150-L166) 和 [第 3 页先结束的恢复测试](https://github.com/temporalio/temporal/blob/3d5633b060526deb3c357ed5158a7518b1004c45/service/worker/batcher/activities_test.go#L1774-L1815)。Kx 以持久子进度和父检查点保留同一前缀约束。
+
 ## 行为依据
 
 [ChunkOrientedStep.java · doRead](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java#L913) 与 [ChunkOrientedStepTests.java · testReadNoMoreThanAvailableItemsInSequentialMode](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java#L199) 对照有限末页。[doSkipInProcess](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java#L1034-L1042) 与 [testProcessSkipCountAccuracyInSequentialMode](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java#L577-L612) 对照累计跳过。[ChunkOrientedStep.java · doWrite](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java#L1133) 与 [ChunkOrientedStepTests.java · testItemStreamUpdateStillOccursWhenChunkRollsBack_bugReproduction](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java#L424) 按回滚时零更新的断言裁定进度。[PartitionStep.java · withCompletedPartitions](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/main/java/org/springframework/batch/core/partition/PartitionStep.java#L150) 与 [PartitionStepTests.java · testRestartWhenSomePartitionsAlreadyCompleted](https://github.com/spring-projects/spring-batch/blob/c6d67d9c8cf287f4f86932c6593f58d29c0b41f6/spring-batch-core/src/test/java/org/springframework/batch/core/partition/PartitionStepTests.java#L278) 对照重启后继续汇合已完成分区。Kx 限制读写页长，按确认的偏移与版本恢复。
