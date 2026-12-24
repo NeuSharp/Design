@@ -1,0 +1,43 @@
+id	owner	participants	stimulus	oracle
+F01	core	core,security	anonymous T=100 gets deadline 105, identity A/u, child asks 200, then tries B/u	child still 105, rebind refused, at 105 no invocation, simultaneous cancellation wins
+F02	aop	aop,core,security,validation,resilience,cache,diagnostics,usage,boot	unauthorized call hits populated cache, then authorized invalid DTO, then one valid cache miss	deny and invalid each read cache zero times, valid path invokes target once, three traces close, one audit per call, usage only for actual dispatches
+F03	configuration	configuration,validation,security,boot,testing	refresh snapshot 8 contains app.port=70000 and a synthetic non-secret app.probe canary while 7 is leased	no partial 8 publication, old lease still 7, no canary in errors or traces
+F04	validation	validation,rpc,http,signalr,aop,boot	send nested key a/b~c with invalid element 2 over both bindings	same JSON Pointer /a~1b~0c/2 and rule code, zero service calls
+F05	security	security,signalr,execution	after connection sleep revoke subject before hub invocation and queued resume, separately replace the protected policy with Public	recheck revoked access, refuse Public downgrade before Gate, stop stream and pause protected job without stale identity
+F06	cache	cache,security,configuration,aop,boot	same key in two tenants, A invalidates during fill, B has partial provider outage	A stale value cannot become authoritative, B never returns A data, declared consistency recorded
+F07	generators	generators,core,aop,configuration,validation,security,cache,serialization,http,signalr,rpc,messaging,integration,execution,ai,harness,boot,repositories,reliability,scheduler,batch	install all 17 generation features separately and together, change trivia then a shared DTO and export a slot to HTTP and Hub	one owner per output, only affected emitters invalidate, both consumers compile and run without Roslyn runtime
+F08	analyzers	analyzers,generators,aop,security,serialization,rpc,core,resilience,reliability,data,repositories,projection	reference service via alias, add unsupported method and a generated file with same signature	one located source diagnostic, no generated duplicate, fixed edit clears it
+F09	sqlite	sqlite,reliability	stale conditional write and outbox insert, then precision probe 9007199254740993	zero stale event after guarded operation, exact round trip or typed rejection before loss
+F10	cloudflare	cloudflare,sqlite,wasm,usage	use a DO handle in the next invocation and inject throw after sync write	no stale I/O, no committed write on throw, rerun in fresh instance reads prior state
+F11	providers	providers,cloudflare,streaming	cancel after chunk two for 196609 bytes and after receiving the tail before EOF for 65537 bytes, then repeat a list cursor	abort once, no completed object, repeated cursor terminates as error
+F12	http	http,streaming,security	cancel SSE after first committed event and make upstream throw on disposal	no second HTTP response, release producer once and record terminal failure
+F13	rpc	rpc,http,signalr,validation,security,streaming	dispatch same request over both adapters and inject unknown operation	equivalent success payloads, unknown never enters service, errors retain transport mapping
+F14	signalr	signalr,cloudflare,streaming,security	split handshake at record separator, sleep connection, cancel stream before next item	single handshake, reauthorize after wake, no post-cancel item, release once
+F15	streaming	streaming,core,ai	stall reader then cancel parent and enumerator simultaneously	no unbounded read ahead, one terminal path and released linked cancellation
+F16	messaging	messaging,cloudflare,reliability	batch A succeeds, B fails, C duplicates A logical event	per-delivery outcomes, only B retried, one inbox effect for A
+F17	reliability	reliability,sqlite,messaging,data	kill relay after successful send before marking delivered, restart twice	repeat delivery permitted, single committed consumer effect, terminal row readable
+F18	resilience	resilience,core,execution,reliability	retryable timeout with unknown external effect and no idempotency proof	one call, no speculative retry from scheduler or nested policy
+F19	execution	execution,reliability,messaging,cloudflare	lease 4 expires during batch at 30100, first with no successor, then lease 5 checkpoints before stale writer returns	epoch 4 cannot advance cursor, restart reads epoch 5, no duplicate progress
+F20	integration	integration,messaging,reliability,execution,resilience	two-part group receives 2,2,1 then late 1 across restart, change only the scanner slot before expiry CAS	one ordered aggregate, duplicate suppressed, closed group does not reopen
+F21	diagnostics	diagnostics,core,usage,boot	canary in exception and exporter fails during cancel	no canary in output, no recursive logging, original cancellation observed
+F22	usage	usage,ai,diagnostics	duplicate observation across price boundary then settlement with different value	dedupe at source identity, retain original price version, preserve settlement difference
+F23	ai	ai,streaming,usage,cloudflare	split multibyte tool arguments, complete once then repeat with truncated JSON	one explicit call on complete input, no partial call or fabricated token count, cancellation disposes reader
+F24	harness	harness,ai,execution,reliability,security,streaming	disconnect after dispatch then crash before acknowledgment, separately confirm approved child never sent	observer detached only, recover pending effect without unguarded tool reissue, close confirmed non-delivery once, pause missing v1 without blocking v2
+F25	testing	testing,core,wasm	reuse compiled fixture across tenants, inject crash at checkpoint then repeat with fresh state	zero shared mutable state, deterministic schedule, host identities reported separately
+F26	wasm	wasm,sqlite,cloudflare,streaming	按受审的当前 NetWasm 主机锁清洁复建两次，破坏一个导入	缺锁或 ABI 错误时零试写，恢复后运行同一向量，远端必须对应已核对原件
+F27	ci	ci,generators,sqlite,core	rename across module documents, delete a required declaration and replay a stale Design lock	select both owners, reject missing declarations and stale hashes, clean rerun succeeds
+F28	serialization	serialization,generators,rpc,messaging,cache,http,signalr,streaming,boot,testing	same exact amount and Int64 via three codecs, inject escaped duplicate field	identical DTO bytes, reject duplicate before dispatch, cache frame and message metadata remain separate
+F29	boot	boot,core,generators,analyzers,aop,testing	创建 Shop，替换时钟，再制造两个同名手工候选，重建并停止两次	唯一手工项覆盖缺省，冲突编译拒绝，作用域清空，测试替身不进入生产
+F30	data	data,core,sqlite,cloudflare,reliability,cache	同键分租户，按 v1 写两次并跨请求读回，暂停写入再恢复	单次扣减和单事件，失败不发布缓存或新书签，恢复后对账才准开写
+F31	repositories	repositories,data,sqlite,generators,boot,reliability	从独立 schema 编译订单仓库，跨仓提交后以相同时间戳翻页	只提交一次，游标无重漏，异租户与失效版本拒绝，冲突不留订单或事件
+F32	routing	routing,core,data	注册 A 和 B 的 orders 后分别解析。删除租户或在已绑定工作单元中换代	正常请求各命中唯一资源，缺少租户与混代请求新增写入均为零
+F33	sharding	sharding,routing,data	按同一订单标识解析分片，再迁移其所在桶。在切换后递交旧代写入	同一代定位稳定，旧代不能跨越写屏障，新代只写一个权威槽
+F34	projection	projection,data,sqlite,reliability,messaging,cache	向独立查询库投递版本 2、1、2、删除 3。重投旧帧并在换代前中断复制	新版本不倒退，墓碑未复活，断点期间不发布未核对的新代
+F35	migrations	migrations,sqlite	用本地工具检查两份有序迁移和历史账本。改写已应用脚本后重跑	同一输入计划可复核，已应用脚本摘要变化时不再派发 DDL
+F36	scheduler	scheduler,execution,reliability	从 UTC 声明算出到期槽并触发一次。在持久夹具对相同槽重送并撤换租约	本地只交付到期槽，持久组合对同一逻辑槽只接受一次提交
+F37	batch	batch,execution,reliability	读入 101 条，按 50 条一页执行变换与写入。在持久组合第二页提交前中断进程	正常页长为 50、50、1，中断只承认首批 50 条，旧持有人不能修改进度
+F38	mcp	mcp,ai,harness	读取分页工具目录并批准一次固定调用。替换已批准 schema，或追加一页同名工具	漂移和重名均零调用，同一授权和定义只发一次，拒绝隐式续调
+F39	management	management,cloudflare	安装只读管理客户端并通过受控传输读取清单。令下一页重复游标，再尝试装配至 Worker	分页循环终止，写请求为零，Worker 清单没有管理端依赖
+F40	parallel	parallel,execution,reliability,messaging,cloudflare,providers,core	两槽先发 0 和 1，报告按 1、1、2、0 到达，首次 1 已核销后丢确认。重开后只改第 51 行金额	一片一个胜出结果，首版总和 5151，次版 5161。拒绝旧代发布，旧结果仍可读
+F41	governance	governance,resilience,cloudflare,core	两个租户共享两槽，单键并发申请并启动。断开一项执行，重开控制对象	每代至多启动一次，未证实停止仍占槽。归还只生效一次，另一租户有界前进
+F42	credits	credits,core,cloudflare	两个 Hub 共用 100 Credits，各争 80。成功一方实扣 60，结算后丢确认并重启	只准入一笔，余 40。重放不能重复扣费，未决不可盲退，独立商户余额不变
